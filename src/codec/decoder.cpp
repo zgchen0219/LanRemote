@@ -1,0 +1,219 @@
+#include "codec/decoder.hpp"
+
+#include "codec/ffmpeg_utils.hpp"
+
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdlib>
+#include <spdlog/spdlog.h>
+
+namespace lanremote {
+namespace {
+
+using namespace ffmpeg;
+constexpr AVRational microseconds{1, 1'000'000};
+constexpr auto softwareBackend = "h264_sw";
+
+struct HardwareBackend {
+    AVHWDeviceType device;
+    const char* name;
+};
+
+#if defined(__APPLE__)
+constexpr std::array hardwareBackends{HardwareBackend{AV_HWDEVICE_TYPE_VIDEOTOOLBOX, "h264_videotoolbox"}};
+#elif defined(__linux__)
+constexpr std::array hardwareBackends{HardwareBackend{AV_HWDEVICE_TYPE_VAAPI, "h264_vaapi"},
+                                      HardwareBackend{AV_HWDEVICE_TYPE_CUDA, "h264_cuda"}};
+#else
+constexpr std::array<HardwareBackend, 0> hardwareBackends{};
+#endif
+
+} // namespace
+
+struct Decoder::Impl {
+    explicit Impl(std::optional<PixelFormat> format)
+        : forced_format(format),
+          frame(allocated(ffmpeg::Frame(av_frame_alloc()))),
+          downloaded(allocated(ffmpeg::Frame(av_frame_alloc()))),
+          packet(allocated(ffmpeg::Packet(av_packet_alloc()))) {
+        if (!codec) {
+            throw std::runtime_error("FFmpeg H.264 decoder is unavailable");
+        }
+        const char* hardware = std::getenv("LANREMOTE_HW_DECODE");
+        if (!hardware || std::string_view(hardware) != "1") {
+            openSoftware();
+            return;
+        }
+        for (const auto& backend : hardwareBackends) {
+            for (int index = 0; const auto* config = avcodec_get_hw_config(codec, index); ++index) {
+                if (config->device_type == backend.device && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                    if (openHardware(backend, config->pix_fmt)) {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        openSoftware();
+    }
+
+    Context newContext() const {
+        auto result = allocated(Context(avcodec_alloc_context3(codec)));
+        result->pkt_timebase = microseconds;
+        result->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        return result;
+    }
+
+    bool openHardware(const HardwareBackend& backend, AVPixelFormat pixelFormat) {
+        AVBufferRef* device{};
+        const int status = av_hwdevice_ctx_create(&device, backend.device, nullptr, nullptr, 0);
+        Buffer owned(device);
+        if (status < 0) {
+            return false;
+        }
+        auto candidate = newContext();
+        hardware_format = pixelFormat;
+        candidate->hw_device_ctx = owned.release();
+        candidate->thread_count = 1;
+        candidate->opaque = this;
+        candidate->get_format = [](AVCodecContext* context, const AVPixelFormat* formats) {
+            const auto selected = static_cast<Impl*>(context->opaque)->hardware_format;
+            for (auto current = formats; *current != AV_PIX_FMT_NONE; ++current) {
+                if (*current == selected) {
+                    return selected;
+                }
+            }
+            return avcodec_default_get_format(context, formats);
+        };
+        if (avcodec_open2(candidate.get(), codec, nullptr) < 0) {
+            return false;
+        }
+        context = std::move(candidate);
+        hardware_backend = backend.name;
+        return true;
+    }
+
+    void openSoftware() {
+        auto candidate = newContext();
+        candidate->thread_count = 0;
+        candidate->thread_type = FF_THREAD_SLICE;
+        check(avcodec_open2(candidate.get(), codec, nullptr), "Open software H.264 decoder");
+        context = std::move(candidate);
+        hardware_backend = nullptr;
+        backend_name = softwareBackend;
+    }
+
+    std::vector<RawVideoFrame> receive() {
+        std::vector<RawVideoFrame> output;
+        int result;
+        while ((result = avcodec_receive_frame(context.get(), frame.get())) == 0) {
+            const auto* source = frame.get();
+            const bool hardware = frame->hw_frames_ctx != nullptr;
+            if (hardware) {
+                av_frame_unref(downloaded.get());
+                // Where supported, copy the mapped planes straight into the packed output.
+                // CUDA and older drivers may require a transfer through a software AVFrame.
+                if (av_hwframe_map(downloaded.get(), frame.get(), AV_HWFRAME_MAP_READ) < 0) {
+                    av_frame_unref(downloaded.get());
+                    check(av_hwframe_transfer_data(downloaded.get(), frame.get(), 0), "Download H.264 hardware frame");
+                }
+                source = downloaded.get();
+            } else if (hardware_backend) {
+                // Give the packet to our software context so its slice threading also covers the fallback.
+                throw std::runtime_error("Decoder returned a software frame during hardware probing");
+            }
+            const auto format = forced_format.value_or(source->format == AV_PIX_FMT_NV12
+                                                       ? PixelFormat::NV12 : PixelFormat::YUV420P);
+            const auto target = pixelFormat(format);
+            if (source->format != target) {
+                if (!converted || converted->width != source->width || converted->height != source->height ||
+                    converted->format != target) {
+                    converted = image(target, source->width, source->height);
+                }
+                convert(scaler, *source, *converted, frame->colorspace);
+                source = converted.get();
+            }
+            const auto size = av_image_get_buffer_size(target, source->width, source->height, 1);
+            check(size, "Size decoded image");
+            const auto pts = frame->best_effort_timestamp;
+            RawVideoFrame raw{pts == AV_NOPTS_VALUE ? 0 : pts, source->width, source->height,
+                              format, buffers.acquire(static_cast<std::size_t>(size)), colorMatrix(frame->colorspace)};
+            check(av_image_copy_to_buffer(raw.data.data(), size, source->data, source->linesize,
+                                          target, raw.width, raw.height, 1),
+                  "Copy decoded image planes");
+            output.push_back(std::move(raw));
+            backend_name = hardware ? hardware_backend : softwareBackend;
+            av_frame_unref(frame.get());
+            av_frame_unref(downloaded.get());
+        }
+        if (result != AVERROR(EAGAIN) && result != AVERROR_EOF) {
+            check(result, "Read H.264 decoder frame");
+        }
+        return output;
+    }
+
+    std::vector<RawVideoFrame> submit(AVPacket* input) {
+        check(avcodec_send_packet(context.get(), input), "Send H.264 decoder packet");
+        return receive();
+    }
+
+    FrameBufferPool buffers;
+    std::optional<PixelFormat> forced_format;
+    const AVCodec* codec{avcodec_find_decoder(AV_CODEC_ID_H264)};
+    ffmpeg::Context context;
+    ffmpeg::Frame frame;
+    ffmpeg::Frame downloaded;
+    ffmpeg::Frame converted;
+    ffmpeg::Packet packet;
+    ffmpeg::Scaler scaler{nullptr, sws_freeContext};
+    AVPixelFormat hardware_format{AV_PIX_FMT_NONE};
+    const char* hardware_backend{};
+    const char* backend_name{softwareBackend};
+    bool flushed{};
+};
+
+Decoder::Decoder(PixelFormat format) : Decoder(std::optional{format}) {}
+Decoder::Decoder(std::optional<PixelFormat> format) : impl_(std::make_unique<Impl>(format)) {}
+Decoder::~Decoder() = default;
+
+std::string_view Decoder::backendName() const noexcept { return impl_->backend_name; }
+
+std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
+    if (impl_->flushed) {
+        throw std::logic_error("Decoder has already been flushed");
+    }
+    if (encoded.codec != "h264" || encoded.data.empty() || encoded.data.size() > INT_MAX) {
+        throw std::invalid_argument("Invalid H.264 packet");
+    }
+    auto* packet = impl_->packet.get();
+    av_packet_unref(packet);
+    check(av_new_packet(packet, static_cast<int>(encoded.data.size())), "Allocate padded H.264 packet");
+    std::ranges::copy(encoded.data, packet->data);
+    packet->pts = encoded.pts_us;
+    try {
+        return impl_->submit(packet);
+    } catch (const std::runtime_error& error) {
+        if (!impl_->hardware_backend) {
+            throw;
+        }
+        spdlog::debug("H.264 decoder falling back from {}: {}", impl_->hardware_backend, error.what());
+        av_frame_unref(impl_->frame.get());
+        av_frame_unref(impl_->downloaded.get());
+        impl_->openSoftware();
+        if (!encoded.is_keyframe) {
+            throw; // The caller requests an IDR to restart decoding from independent data.
+        }
+        return impl_->submit(packet);
+    }
+}
+
+std::vector<RawVideoFrame> Decoder::flush() {
+    if (impl_->flushed) {
+        return {};
+    }
+    impl_->flushed = true;
+    return impl_->submit(nullptr);
+}
+
+} // namespace lanremote

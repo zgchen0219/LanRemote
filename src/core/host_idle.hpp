@@ -1,0 +1,47 @@
+#pragma once
+
+#include "core/types.hpp"
+
+#include <chrono>
+#include <optional>
+
+namespace lanremote {
+
+struct HostIdleConfig {
+    std::chrono::milliseconds static_threshold_ms{300};
+    // Zero disables idle keepalive frames.
+    std::chrono::milliseconds idle_keepalive_ms{1000};
+};
+
+enum class IdleFrameAction { Encode, Refresh, Skip };
+
+class HostIdleScheduler {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    explicit HostIdleScheduler(HostIdleConfig config = {});
+    IdleFrameAction consider(const RawVideoFrame& frame, bool user_activity = false,
+                             Clock::time_point now = Clock::now(), bool captured = true);
+    void noteActivity(Clock::time_point now = Clock::now()) noexcept;
+    std::optional<Clock::time_point> nextDeadline() const;
+    void reset() noexcept;
+
+private:
+    struct Signature {
+        int width;
+        int height;
+        PixelFormat format;
+        ColorMatrix matrix;
+        std::size_t size;
+        std::uint64_t digest;
+        bool operator==(const Signature&) const = default;
+    };
+
+    HostIdleConfig config_;
+    std::optional<Signature> previous_;
+    Clock::time_point changed_{};
+    Clock::time_point sent_{};
+    bool idle_{};
+};
+
+} // namespace lanremote

@@ -1,0 +1,1079 @@
+#include "core/session_host.hpp"
+
+#include "codec/encoder.hpp"
+#include "core/cursor_shape.hpp"
+#include "core/session_protocol.hpp"
+#include "core/office_channels.hpp"
+#include "core/wan_abr_controller.hpp"
+#include "net/transport.hpp"
+#include "net/trust_store.hpp"
+#include "platform/interfaces.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <variant>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <thread>
+
+#include <spdlog/spdlog.h>
+
+#ifndef LANREMOTE_VERSION
+#define LANREMOTE_VERSION "0.1.0"
+#endif
+
+namespace lanremote {
+namespace {
+
+using namespace session;
+
+struct StreamSettings {
+    std::uint32_t display{};
+    int bitrate{15000};
+    int fps{60};
+    int maxWidth{};
+    int maxHeight{};
+    bool operator==(const StreamSettings&) const = default;
+};
+
+class HostSession : public std::enable_shared_from_this<HostSession> {
+public:
+    HostSession(IScreenCapturer& capture, IInputInjector& input, std::shared_ptr<IChannel> control,
+                std::vector<DisplayInfo> displays, OfficeOptions officeOptions, HostIdleConfig idle)
+        : token(generateRandomHex(24)), fingerprint(control->getPeerFingerprintSha256()),
+          kind(control->transportKind()), control_(std::move(control)),
+          capture_(capture), input_(input), displays_(std::move(displays)),
+          office_(std::make_shared<OfficeChannels>(control_, std::move(officeOptions))),
+          idleConfig_(adjustIdleForTransport(idle, kind)),
+          attachedDeadline_(std::chrono::steady_clock::now() + 10s) {
+        const auto primary = std::ranges::find(displays_, true, &DisplayInfo::is_primary);
+        settings_.display = primary == displays_.end() ? displays_.front().id : primary->id;
+        if (kind != TransportKind::LanTls) {
+            settings_.bitrate = 8000;
+            settings_.maxWidth = 2560;
+            settings_.maxHeight = 1440;
+        }
+    }
+
+    static HostIdleConfig adjustIdleForTransport(HostIdleConfig idle, TransportKind transport) {
+        if (transport != TransportKind::LanTls && idle.static_threshold_ms == HostIdleConfig{}.static_threshold_ms) {
+            idle.static_threshold_ms = 900ms;
+        }
+        return idle;
+    }
+
+    void startControl() {
+        inputThread_ = std::jthread([this] { inputLoop(); });
+        const auto weak = weak_from_this();
+        control_->startAsync([weak](Packet packet) {
+            if (const auto self = weak.lock()) {
+                self->controlPacket(std::move(packet));
+            }
+        }, [weak](std::string) {
+            if (const auto self = weak.lock()) {
+                self->cancel();
+            }
+        });
+    }
+
+    bool attach(std::shared_ptr<IChannel> connection) {
+        std::lock_guard lock(stateMutex_);
+        if (stopped_ || media_ || std::chrono::steady_clock::now() > attachedDeadline_ ||
+            !constantTimeEquals(fingerprint, connection->getPeerFingerprintSha256())) {
+            return false;
+        }
+        media_ = std::move(connection);
+        const auto weak = weak_from_this();
+        media_->startAsync([](Packet) {}, [weak](std::string) {
+            if (const auto self = weak.lock()) {
+                self->cancel();
+            }
+        });
+        const auto media = media_;
+        senderThread_ = std::jthread([this, media] { sendLoop(*media); });
+        encoderThread_ = std::jthread([this] { encodeLoop(); });
+        return true;
+    }
+
+    bool attachBulk(const std::shared_ptr<IChannel>& connection) {
+        return !stale() && constantTimeEquals(fingerprint, connection->getPeerFingerprintSha256()) &&
+            office_->attachBulk(connection);
+    }
+
+    std::shared_ptr<OfficeChannels> office() const { return office_; }
+
+    bool stale() const {
+        std::lock_guard lock(stateMutex_);
+        return stopped_ || (!media_ && std::chrono::steady_clock::now() > attachedDeadline_);
+    }
+
+    void cancel() { end(true); }
+
+    void end(bool abort) {
+        if (stopped_.exchange(true)) {
+            return;
+        }
+        if (abort) {
+            control_->cancel();
+        }
+        {
+            std::lock_guard lock(stateMutex_);
+            if (media_) {
+                media_->cancel();
+            }
+        }
+        ready_.notify_all();
+        sendReady_.notify_one();
+        {
+            std::lock_guard lock(inputMutex_);
+            inputQueue_.clear();
+        }
+        inputReady_.notify_one();
+        office_->close();
+    }
+
+    void stop() {
+        end(false);
+        control_->close();
+        if (encoderThread_.joinable()) {
+            encoderThread_.join();
+        }
+        if (senderThread_.joinable()) {
+            senderThread_.join();
+        }
+        if (inputThread_.joinable()) {
+            inputThread_.join();
+        }
+        if (media_) {
+            media_->close();
+        }
+
+    }
+
+    const std::string token;
+    const std::string fingerprint;
+    const TransportKind kind;
+
+private:
+    void controlPacket(Packet packet) {
+        if (stopped_) {
+            return;
+        }
+        try {
+            switch (packet.header.type) {
+            case MsgType::ClipboardSync:
+                office_->receiveClipboard(packet, ChannelType::Control);
+                break;
+            case MsgType::Ping:
+                decodeHeartbeat(packet.payload);
+                control_->trySendPacket(makePacket(MsgType::Pong, packet.header.seq_or_ts, std::move(packet.payload)));
+                {
+                    std::lock_guard lock(cursorMutex_);
+                    flushCursor();
+                }
+                break;
+            case MsgType::MouseEvent: {
+                auto event = decodeMouseEvent(packet.payload);
+                if (std::ranges::find(displays_, event.display_id, &DisplayInfo::id) != displays_.end()) {
+                    queueInput(event);
+                }
+                break;
+            }
+            case MsgType::KeyEvent:
+                queueInput(decodeKeyEvent(packet.payload));
+                break;
+            case MsgType::RequestIdr:
+                needIdr_ = true;
+                noteActivity();
+                break;
+            case MsgType::SelectDisplay: {
+                const auto selection = decodeJson(packet);
+                const StreamSettings requested{selection.at("display_id").get<std::uint32_t>(),
+                    selection.at("bitrate_kbps").get<int>(), selection.at("max_fps").get<int>(),
+                    selection.value("max_width", 0), selection.value("max_height", 0)};
+                if (requested.bitrate < 500 || requested.bitrate > 100000 || requested.fps < 1 || requested.fps > 120 ||
+                    requested.maxWidth < 0 || requested.maxHeight < 0 ||
+                    std::ranges::find(displays_, requested.display, &DisplayInfo::id) == displays_.end()) {
+                    break;
+                }
+                {
+                    std::lock_guard lock(stateMutex_);
+                    settings_ = requested;
+                    settingsDirty_ = true;
+                }
+                ready_.notify_one();
+                break;
+            }
+            default:
+                break;
+            }
+        } catch (const std::exception& error) {
+            spdlog::warn("Host control message failed: {}", error.what());
+        }
+    }
+
+    using InputEvent = std::variant<MouseEvent, KeyEvent>;
+
+    void queueInput(InputEvent event) {
+        {
+            std::lock_guard lock(inputMutex_);
+            if (stopped_) {
+                return;
+            }
+            const auto* move = std::get_if<MouseEvent>(&event);
+            if (move && move->event_kind == MouseEventKind::Move && !inputQueue_.empty()) {
+                const auto* last = std::get_if<MouseEvent>(&inputQueue_.back());
+                if (last && last->event_kind == MouseEventKind::Move && last->display_id == move->display_id) {
+                    inputQueue_.back() = std::move(event);
+                    return;
+                }
+            }
+            if (inputQueue_.size() < 512) {
+                inputQueue_.push_back(std::move(event));
+                inputReady_.notify_one();
+                return;
+            }
+        }
+        spdlog::warn("Host input queue exceeded its limit; releasing held input");
+        cancel();
+    }
+
+    void handleInput(const MouseEvent& event) {
+        input_.injectMouse(event);
+        if (event.event_kind == MouseEventKind::ButtonDown) {
+            buttons_[event.button] = event;
+        } else if (event.event_kind == MouseEventKind::ButtonUp) {
+            buttons_.erase(event.button);
+        } else if (event.event_kind == MouseEventKind::Move) {
+            for (auto& [button, held] : buttons_) {
+                held.norm_x = event.norm_x;
+                held.norm_y = event.norm_y;
+                held.display_id = event.display_id;
+            }
+        }
+    }
+
+    void handleInput(const KeyEvent& event) {
+        input_.injectKey(event);
+        if (event.down) {
+            keys_[event.hid_usage] = event;
+        } else {
+            keys_.erase(event.hid_usage);
+        }
+    }
+
+    void inputLoop() {
+        while (true) {
+            InputEvent event;
+            {
+                std::unique_lock lock(inputMutex_);
+                inputReady_.wait(lock, [&] { return stopped_ || !inputQueue_.empty(); });
+                if (stopped_) {
+                    break;
+                }
+                event = std::move(inputQueue_.front());
+                inputQueue_.pop_front();
+            }
+            try {
+                std::visit([this](const auto& input) { handleInput(input); }, event);
+                noteActivity();
+            } catch (const std::exception& error) {
+                spdlog::warn("Host input injection failed: {}", error.what());
+            }
+        }
+        for (auto [usage, event] : keys_) {
+            event.down = false;
+            event.modifiers = 0;
+            try { input_.injectKey(event); } catch (...) {}
+        }
+        for (auto [button, event] : buttons_) {
+            event.event_kind = MouseEventKind::ButtonUp;
+            try { input_.injectMouse(event); } catch (...) {}
+        }
+        keys_.clear();
+        buttons_.clear();
+        try { input_.releaseAll(); } catch (...) {}
+    }
+
+    void noteActivity() {
+        {
+            std::lock_guard lock(stateMutex_);
+            activity_ = true;
+        }
+        ready_.notify_one();
+    }
+
+    void publishCursor(CursorShape shape) {
+        if (stopped_) {
+            return;
+        }
+        shape.shape_id = cursorShapeId(shape);
+        const auto identity = std::pair{shape.shape_id, shape.visible};
+        std::lock_guard lock(cursorMutex_);
+        if (identity == sentCursor_) {
+            pendingCursor_.reset();
+            return;
+        }
+        pendingCursor_ = std::move(shape);
+        flushCursor();
+    }
+
+    void flushCursor() {
+        if (!pendingCursor_ || stopped_) {
+            return;
+        }
+        if (control_->trySendPacket(makePacket(MsgType::CursorShape, 0, encodeCursorShape(*pendingCursor_)))) {
+            sentCursor_ = std::pair{pendingCursor_->shape_id, pendingCursor_->visible};
+            pendingCursor_.reset();
+        }
+    }
+
+    void encodeLoop() {
+        const bool wanMode = kind != TransportKind::LanTls;
+        unsigned forcedIdrs{};
+        HostIdleScheduler idle(idleConfig_);
+        WanAbrController abr;
+        std::shared_ptr<IChannel> mediaChannel;
+        {
+            std::lock_guard lock(stateMutex_);
+            mediaChannel = media_;
+        }
+        auto nextAbrCheck = HostIdleScheduler::Clock::now() + abr.sampleInterval();
+        std::optional<RawVideoFrame> retained;
+        std::optional<std::int64_t> lastPts;
+        std::unique_ptr<Encoder> encoder;
+        std::optional<StreamSettings> current;
+        bool hardware{};
+        int width{};
+        int height{};
+        auto format = PixelFormat::BGRA;
+        auto matrix = ColorMatrix::Unknown;
+        auto metricsStart = HostIdleScheduler::Clock::now();
+        unsigned encodeCount{};
+        std::chrono::nanoseconds encodeTime{};
+        try {
+            if (capture_.supportsCursorOffload()) {
+                const auto weak = weak_from_this();
+                capture_.setCursorCallback([weak](CursorShape shape) {
+                    if (const auto session = weak.lock()) {
+                        session->publishCursor(std::move(shape));
+                    }
+                });
+            }
+            while (!stopped_) {
+                std::optional<RawVideoFrame> raw;
+                StreamSettings requested;
+                bool activity{};
+                {
+                    std::unique_lock lock(stateMutex_);
+                    ready_.wait(lock, [this] { return stopped_ || mediaOutstanding_ < 2; });
+                    const auto wake = [&] {
+                        return stopped_ || latest_ || activity_ || (retained && needIdr_) ||
+                               !current || settingsDirty_;
+                    };
+                    auto deadline = retained ? idle.nextDeadline() : std::nullopt;
+                    if (wanMode && (!deadline || nextAbrCheck < *deadline)) {
+                        deadline = nextAbrCheck;
+                    }
+                    if (deadline) {
+                        ready_.wait_until(lock, *deadline, wake);
+                    } else {
+                        ready_.wait(lock, wake);
+                    }
+                    if (stopped_) {
+                        break;
+                    }
+                    requested = settings_;
+                    settingsDirty_ = false;
+                    activity = std::exchange(activity_, false);
+                    raw = std::exchange(latest_, std::nullopt);
+                }
+                if (wanMode) {
+                    const auto abrNow = HostIdleScheduler::Clock::now();
+                    if (mediaChannel && abrNow >= nextAbrCheck) {
+                        const auto decision = abr.sample(mediaChannel->metrics());
+                        nextAbrCheck = abrNow + abr.sampleInterval();
+                        if (diagnostics_ && (decision.bitrate_changed || decision.resolution_changed)) {
+                            spdlog::info("WAN ABR update bitrate={} kbps (target={} kbps, coarse={}) max={}x{} base_rtt={:.1f} ms",
+                                         decision.bitrate_kbps, decision.target_bitrate_kbps, decision.coarse_mode,
+                                         decision.recommended_max_width, decision.recommended_max_height, decision.base_rtt_ms);
+                        }
+                    }
+                    requested.bitrate = abr.bitrateKbps();
+                    if (abr.isDownscaled()) {
+                        if (requested.maxWidth == 0 || requested.maxWidth > 1920) {
+                            requested.maxWidth = 1920;
+                        }
+                        if (requested.maxHeight == 0 || requested.maxHeight > 1080) {
+                            requested.maxHeight = 1080;
+                        }
+                    }
+                }
+                if (!current || requested != *current) {
+                    const bool captureChanged = !current || current->display != requested.display ||
+                        current->fps != requested.fps || current->maxWidth != requested.maxWidth ||
+                        current->maxHeight != requested.maxHeight;
+                    if (captureChanged) {
+                        capture_.stop();
+                        {
+                            std::lock_guard lock(stateMutex_);
+                            latest_.reset();
+                        }
+                        capture_.start(requested.display, static_cast<unsigned>(requested.fps),
+                                       requested.maxWidth, requested.maxHeight, [this](RawVideoFrame frame) {
+                            if (diagnostics_) {
+                                capturedFrames_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            {
+                                std::lock_guard lock(stateMutex_);
+                                latest_ = std::move(frame);
+                            }
+                            ready_.notify_one();
+                        });
+                        raw.reset();
+                        retained.reset();
+                        current = requested;
+                        encoder.reset();
+                        idle.reset();
+                    } else if (encoder && current->bitrate != requested.bitrate) {
+                        if (encoder->updateBitrate(requested.bitrate)) {
+                            current = requested;
+                            control_->trySendPacket(makeJsonPacket(MsgType::SelectDisplay, 0,
+                                {{"display_id", current->display}, {"bitrate_kbps", current->bitrate},
+                                 {"max_fps", current->fps}, {"max_width", current->maxWidth}, {"max_height", current->maxHeight},
+                                 {"encoder_backend", encoder->backendName()}}));
+                        } else {
+                            if (wanMode) {
+                                abr.setCoarseMode(true);
+                            }
+                            current = requested;
+                            encoder.reset();
+                            idle.reset();
+                        }
+                    } else {
+                        current = requested;
+                        encoder.reset();
+                        idle.reset();
+                    }
+                }
+                const bool captured = raw.has_value();
+                if (raw) {
+                    retained = std::move(raw);
+                }
+                if (!retained) {
+                    continue;
+                }
+                auto& frame = *retained;
+                const bool native = static_cast<bool>(frame.vaapi_nv12);
+                if (!encoder || hardware != native || width != frame.width || height != frame.height || format != frame.format || matrix != frame.color_matrix) {
+                    hardware = native;
+                    width = frame.width;
+                    height = frame.height;
+                    format = frame.format;
+                    matrix = frame.color_matrix;
+                    idle.reset();
+                    const auto [streamWidth, streamHeight] =
+                        computeStreamResolution(width, height, current->maxWidth, current->maxHeight);
+                    try {
+                        encoder = std::make_unique<Encoder>(EncoderConfig{
+                            streamWidth, streamHeight, current->fps, current->bitrate, format, matrix, width, height, wanMode},
+                            native ? &frame : nullptr);
+                        if (wanMode) {
+                            abr.setCoarseMode(!encoder->supportsLiveBitrateUpdate());
+                        }
+                    } catch (const std::exception& error) {
+                        if (!native || !capture_.disableHardwareCapture()) {
+                            throw;
+                        }
+                        spdlog::warn("Falling back to CPU capture after VAAPI encoder setup failed: {}", error.what());
+                        retained.reset();
+                        encoder.reset();
+                        continue;
+                    }
+                    needIdr_ = true;
+                    control_->trySendPacket(makeJsonPacket(MsgType::SelectDisplay, 0,
+                        {{"display_id", current->display}, {"bitrate_kbps", current->bitrate},
+                         {"max_fps", current->fps}, {"max_width", current->maxWidth}, {"max_height", current->maxHeight},
+                         {"encoder_backend", encoder->backendName()}}));
+                }
+                const bool force = needIdr_.exchange(false);
+                const auto now = HostIdleScheduler::Clock::now();
+                if (activity) {
+                    idle.noteActivity(now);
+                }
+                const auto deadline = idle.nextDeadline();
+                if (!captured && !force && (!deadline || now < *deadline)) {
+                    continue;
+                }
+                const auto action = idle.consider(frame, force, now, captured);
+                if (action == IdleFrameAction::Skip) {
+                    continue;
+                }
+                const auto capturePts = frame.pts_us;
+                if (lastPts && frame.pts_us <= *lastPts) {
+                    frame.pts_us = *lastPts + 1;
+                }
+                lastPts = frame.pts_us;
+                const auto encodeStart = diagnostics_ ? HostIdleScheduler::Clock::now() : now;
+                std::vector<EncodedVideoPacket> packets;
+                try {
+                    packets = action == IdleFrameAction::Refresh
+                        ? encoder->encodeStaticFrame(frame) : encoder->encode(frame, force);
+                } catch (const std::exception& error) {
+                    if (!native || !capture_.disableHardwareCapture()) {
+                        throw;
+                    }
+                    spdlog::warn("Falling back to CPU capture after VAAPI encoding failed: {}", error.what());
+                    retained.reset();
+                    encoder.reset();
+                    continue;
+                }
+                forcedIdrs += force;
+                frame.pts_us = capturePts;
+                if (diagnostics_) {
+                    const auto finish = HostIdleScheduler::Clock::now();
+                    encodeTime += finish - encodeStart;
+                    ++encodeCount;
+                    if (finish - metricsStart >= 1s) {
+                        const auto seconds = std::chrono::duration<double>(finish - metricsStart).count();
+                        const auto elapsed = std::chrono::duration<double, std::milli>(encodeTime).count();
+                        spdlog::info("Video {}x{} {} capture {:.1f} fps encode {:.1f} fps ({:.2f} ms) "
+                                     "send {:.1f} fps bitrate {} kbps TLS drops 0 force-IDR {}",
+                                     frame.width, frame.height, native ? "DMA-BUF/VAAPI" : (frame.format == PixelFormat::NV12 ? "NV12" : "BGRA"),
+                                     capturedFrames_.exchange(0) / seconds, encodeCount / seconds, elapsed / encodeCount,
+                                     sentFrames_.exchange(0) / seconds, current->bitrate, forcedIdrs);
+                        metricsStart = finish;
+                        encodeCount = 0;
+                        forcedIdrs = 0;
+                        encodeTime = {};
+                    }
+                }
+                for (auto& output : packets) {
+                    std::unique_lock lock(stateMutex_);
+                    ready_.wait(lock, [this] { return stopped_ || mediaOutstanding_ < 2; });
+                    if (stopped_) {
+                        break;
+                    }
+                    outgoingVideo_.push_back(std::move(output));
+                    ++mediaOutstanding_;
+                    sendReady_.notify_one();
+                }
+            }
+        } catch (const std::exception& error) {
+            spdlog::warn("Host video pipeline stopped: {}", error.what());
+            cancel();
+        }
+        try {
+            capture_.stop();
+            capture_.setCursorCallback({});
+        } catch (const std::exception& error) {
+            spdlog::warn("Stopping capture failed: {}", error.what());
+        }
+    }
+
+    void sendLoop(IChannel& media) {
+        std::uint32_t sequence{};
+        try {
+            while (true) {
+                EncodedVideoPacket output;
+                {
+                    std::unique_lock lock(stateMutex_);
+                    sendReady_.wait(lock, [this] { return stopped_ || !outgoingVideo_.empty(); });
+                    if (stopped_) {
+                        return;
+                    }
+                    output = std::move(outgoingVideo_.front());
+                    outgoingVideo_.pop_front();
+                }
+                // The reservation stays counted until the TLS write completes.
+                media.sendPacket(makePacket(MsgType::VideoFrame, sequence++, encodeVideoFrame(output)));
+                if (diagnostics_) {
+                    sentFrames_.fetch_add(1, std::memory_order_relaxed);
+                }
+                {
+                    std::lock_guard lock(stateMutex_);
+                    --mediaOutstanding_;
+                }
+                ready_.notify_one();
+            }
+        } catch (const std::exception& error) {
+            if (!stopped_) {
+                spdlog::warn("Host media transmission stopped: {}", error.what());
+                cancel();
+            }
+        }
+    }
+
+    std::shared_ptr<IChannel> control_;
+    IScreenCapturer& capture_;
+    IInputInjector& input_;
+    const std::vector<DisplayInfo> displays_;
+    const std::shared_ptr<OfficeChannels> office_;
+    const HostIdleConfig idleConfig_;
+    const std::chrono::steady_clock::time_point attachedDeadline_;
+    mutable std::mutex stateMutex_;
+    std::condition_variable ready_;
+    std::condition_variable sendReady_;
+    std::deque<EncodedVideoPacket> outgoingVideo_;
+    unsigned mediaOutstanding_{};
+    std::mutex cursorMutex_;
+    std::optional<std::pair<std::uint64_t, bool>> sentCursor_;
+    std::optional<CursorShape> pendingCursor_;
+    StreamSettings settings_;
+    bool settingsDirty_{true};
+    std::optional<RawVideoFrame> latest_;
+    bool activity_{};
+    std::shared_ptr<IChannel> media_;
+    std::atomic<bool> stopped_{};
+    std::atomic<bool> needIdr_{};
+    const bool diagnostics_ = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
+    std::atomic<unsigned> capturedFrames_{};
+    std::atomic<unsigned> sentFrames_{};
+    std::mutex inputMutex_;
+    std::condition_variable inputReady_;
+    std::deque<InputEvent> inputQueue_;
+    std::map<std::uint16_t, KeyEvent> keys_;
+    std::map<MouseButton, MouseEvent> buttons_;
+    std::jthread encoderThread_;
+    std::jthread senderThread_;
+    std::jthread inputThread_;
+};
+
+} // namespace
+
+struct SessionHost::Impl {
+    Impl(IScreenCapturer& screen, IInputInjector& injector, const TlsContext& tls, TrustStore& peers,
+         HostIdleConfig idle, PinRateLimiter::Now pinClock)
+        : capture(screen), input(injector), identity(tls), trust(peers), idleConfig(idle),
+          pinLimiter(std::move(pinClock)) {}
+
+    std::shared_ptr<OfficeChannels> office() {
+        std::lock_guard lock(stateMutex);
+        return activeOffice.lock();
+    }
+
+    using Clock = std::chrono::steady_clock;
+
+    struct PreAuthSlot {
+        std::atomic<bool> busy{};
+        std::jthread worker;
+    };
+
+    void startAccepting() {
+        std::lock_guard lock(admissionMutex);
+        worker = std::jthread([this](std::stop_token stop) { run(stop); });
+        accepting = true;
+    }
+
+    bool submit(PreboundChannels channels, TlsServer::PendingHandshake handshake = {}) {
+        std::lock_guard lock(admissionMutex);
+        const auto available = std::ranges::find_if(slots, [](const auto& slot) { return !slot.busy.load(); });
+        if (!accepting || available == slots.end()) {
+            channels.cancel();
+            return false;
+        }
+        auto& slot = *available;
+        if (slot.worker.joinable()) {
+            slot.worker.join();
+        }
+        slot.busy = true;
+        try {
+            slot.worker = std::jthread([this, &slot, channels, handshake = std::move(handshake)]
+                                       (std::stop_token stop) mutable {
+                try {
+                    if (handshake) {
+                        channels.control = handshake({});
+                    }
+                    if (channels.control) {
+                        const std::stop_callback cancel(stop, [&] { channels.cancel(); });
+                        if (!stop.stop_requested()) {
+                            route(channels);
+                        }
+                    }
+                } catch (...) {
+                    channels.cancel();
+                }
+                channels = {};
+                slot.busy = false;
+            });
+        } catch (...) {
+            slot.busy = false;
+            channels.cancel();
+            throw;
+        }
+        return true;
+    }
+
+    void run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            try {
+                auto handshake = server->acceptTcp();
+                if (!handshake) {
+                    break;
+                }
+                submit({}, std::move(handshake));
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    spdlog::debug("Host connection closed: {}", error.what());
+                }
+            }
+        }
+    }
+
+    void closeAdmission() {
+        {
+            std::lock_guard lock(admissionMutex);
+            accepting = false;
+            for (auto& slot : slots) {
+                slot.worker.request_stop();
+            }
+        }
+        for (auto& slot : slots) {
+            if (slot.worker.joinable()) {
+                slot.worker.join();
+            }
+        }
+        if (active) {
+            active->stop();
+            active.reset();
+        }
+    }
+
+    void reapStaleSession() {
+        if (active && active->stale()) {
+            active->stop();
+            active.reset();
+        }
+    }
+
+    void route(const PreboundChannels& channels) {
+        const auto& connection = channels.control;
+        const auto hello = expect(*connection, MsgType::ChannelHello, 2s);
+        const auto channel = hello.at("channel").get<std::string>();
+        if (channel == "control") {
+            authenticate(channels, hello);
+            return;
+        }
+        std::lock_guard lock(activeMutex);
+        reapStaleSession();
+        if (!channels.media && !channels.bulk && connection->transportKind() == TransportKind::LanTls &&
+            active && active->kind == connection->transportKind() && constantTimeEquals(active->token, hello.value("session_id", ""))) {
+            const bool attached = channel == "media" ? active->attach(connection)
+                : channel == "bulk" && active->attachBulk(connection);
+            if (attached) {
+                return;
+            }
+        }
+        channels.cancel();
+    }
+
+    void authenticate(const PreboundChannels& channels, const Json& hello) {
+        const auto& connection = channels.control;
+        const auto reject = [&](std::string_view reason) {
+            connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0,
+                {{"ok", false}, {"session_id", ""}, {"reason", reason}, {"displays", Json::array()}}));
+            connection->close();
+            channels.cancel();
+        };
+        const auto& remote = connection->getPeerFingerprintSha256();
+        const auto kind = connection->transportKind();
+        const auto ip = connection->remoteEndpoint();
+        const bool wan = kind != TransportKind::LanTls;
+        const auto policy = wanPolicy.load();
+        if (wan && policy == WanAccessPolicy::Disabled) {
+            reject("WAN access is disabled");
+            return;
+        }
+        if (wan && policy == WanAccessPolicy::TrustedOnly && !trust.contains(remote)) {
+            reject("WAN access requires a trusted device");
+            return;
+        }
+        const bool pendingTrust = wan && hello.value("pending_trust", false);
+        auto name = hello.value("device_name", "LanRemote Viewer");
+        if (name.size() > 255) {
+            reject("Invalid device name");
+            return;
+        }
+        const auto deadline = Clock::now() + (pendingTrust ? 60s : 3s);
+        const auto receive = [&] {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+            if (remaining <= 0ms) {
+                throw std::runtime_error("Authentication timed out");
+            }
+            auto packet = connection->recvPacket(remaining);
+            if (!packet || Clock::now() >= deadline) {
+                throw std::runtime_error("Authentication timed out");
+            }
+            return std::move(*packet);
+        };
+        const auto nonce = generateRandomHex(32);
+        connection->sendPacket(makeJsonPacket(MsgType::AuthChallenge, 0,
+            {{"nonce_hex", nonce}, {"salt_hex", generateRandomHex(16)}}));
+        auto packet = receive();
+        if (pendingTrust && packet.header.type == MsgType::ChannelHello) {
+            const auto confirmation = decodeJson(packet);
+            if (confirmation.value("channel", "") != "control" || confirmation.value("pending_trust", false)) {
+                throw std::runtime_error("Invalid pending-trust confirmation");
+            }
+            name = confirmation.value("device_name", name);
+            packet = receive();
+        }
+        if (packet.header.type != MsgType::AuthResponse) {
+            throw std::runtime_error("Unexpected authentication message");
+        }
+        if (name.size() > 255) {
+            reject("Invalid device name");
+            return;
+        }
+        const auto response = decodeJson(packet);
+        if (!constantTimeEquals(remote, response.value("client_fingerprint", ""))) {
+            reject("Client certificate fingerprint mismatch");
+            return;
+        }
+        const bool reconnect = response.value("trusted_reconnect", false);
+        if (const auto reason = authenticatePeer(wan, reconnect, remote, ip, nonce, response); !reason.empty()) {
+            reject(reason);
+            return;
+        }
+
+        std::unique_lock activeLock(activeMutex);
+        reapStaleSession();
+        if (active && wan && reconnect && constantTimeEquals(active->fingerprint, remote)) {
+            // Same trusted peer reconnecting after a silent WAN drop: stop the
+            // stale session without ending the desktop capture/Wayland Portal lease.
+            active->stop();
+            active.reset();
+        }
+        if (active) {
+            activeLock.unlock();
+            reject("Host already has an active session");
+            return;
+        }
+
+        std::vector<DisplayInfo> displays;
+        try {
+            displays = capture.displays();
+        } catch (const std::exception& error) {
+            spdlog::warn("Cannot enumerate displays: {}", error.what());
+        }
+        if (displays.empty()) {
+            activeLock.unlock();
+            reject("No capturable displays. Check the Host screen recording permission.");
+            return;
+        }
+        auto listing = Json::array();
+        for (const auto& display : displays) {
+            listing.push_back(displayJson(display));
+        }
+        if (reconnect || response.value("remember_peer", false)) {
+            trust.remember(remote, name);
+        }
+        OfficeOptions options;
+        {
+            std::lock_guard lock(stateMutex);
+            options = officeOptions;
+        }
+        auto accepted = std::make_shared<HostSession>(capture, input, connection, std::move(displays),
+                                                       std::move(options), idleConfig);
+        connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0,
+            {{"ok", true}, {"session_id", accepted->token}, {"reason", ""}, {"displays", std::move(listing)},
+             {"host_os", osName(nativeOs)}, {"input_backend", input.backendName()},
+             {"bulk", !wan || static_cast<bool>(channels.bulk)},
+             {"cursor_offload", capture.supportsCursorOffload()}, {"cursor_embedded", capture.embedsCursor()},
+             {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}}));
+        try {
+            accepted->startControl();
+            if ((channels.media && !accepted->attach(channels.media)) ||
+                (channels.bulk && !accepted->attachBulk(channels.bulk))) {
+                throw std::runtime_error("Could not attach prebound streams");
+            }
+        } catch (...) {
+            accepted->stop();
+            throw;
+        }
+        {
+            std::lock_guard lock(stateMutex);
+            activeOffice = accepted->office();
+        }
+        active = std::move(accepted);
+    }
+
+    std::string_view authenticatePeer(bool wan, bool reconnect, std::string_view remote, std::string_view ip,
+                                      std::string_view nonce, const Json& response) {
+        const auto policy = wanPolicy.load();
+        if (wan && policy == WanAccessPolicy::Disabled) {
+            return "WAN access is disabled";
+        }
+        const bool requiresTrust = wan && policy == WanAccessPolicy::TrustedOnly;
+        if (requiresTrust && !reconnect) {
+            return "WAN access requires a trusted device";
+        }
+        if (reconnect) {
+            if (!trust.contains(remote)) {
+                return requiresTrust ? "WAN access requires a trusted device" : "Trusted reconnect denied";
+            }
+            std::lock_guard lock(stateMutex);
+            pinLimiter.recordSuccess(remote);
+            return {};
+        }
+
+        if (wan && ip.empty()) {
+            return "WAN PIN authentication requires a source IP";
+        }
+        std::unique_lock lock(stateMutex);
+        if (!pinLimiter.allows(remote, ip)) {
+            return "PIN temporarily locked. Try again later";
+        }
+        const auto expected = computeAuthHmac(pin, nonce, identity.getCertFingerprintSha256(), remote);
+        if (constantTimeEquals(expected, response.value("hmac_hex", ""))) {
+            pinLimiter.recordSuccess(remote);
+            return {};
+        }
+        if (pinLimiter.recordFailure(remote, ip).rotate_pin) {
+            auto replacement = generatePin6();
+            while (replacement == pin) {
+                replacement = generatePin6();
+            }
+            pin = replacement;
+            auto callback = onPinRotated;
+            lock.unlock();
+            if (callback) {
+                try {
+                    callback(std::move(replacement));
+                } catch (...) {
+                    spdlog::warn("Host PIN rotation callback failed");
+                }
+            }
+        }
+        return "Incorrect PIN";
+    }
+
+    IScreenCapturer& capture;
+    IInputInjector& input;
+    const TlsContext& identity;
+    TrustStore& trust;
+    const HostIdleConfig idleConfig;
+    OfficeOptions officeOptions;
+    std::weak_ptr<OfficeChannels> activeOffice;
+    mutable std::mutex lifecycle;
+    std::mutex stateMutex;
+    std::string pin;
+    std::unique_ptr<TlsServer> server;
+    std::mutex admissionMutex;
+    std::array<PreAuthSlot, 4> slots;
+    bool accepting{};
+    std::mutex activeMutex;
+    PinRateLimiter pinLimiter;
+    std::atomic<WanAccessPolicy> wanPolicy{WanAccessPolicy::TrustedOnly};
+    std::function<void(std::string)> onPinRotated;
+    std::shared_ptr<HostSession> active;
+    std::jthread worker;
+};
+
+SessionHost::SessionHost(IScreenCapturer& capture, IInputInjector& input, const TlsContext& identity,
+                         TrustStore& trust, HostIdleConfig idle, PinRateLimiter::Now pinClock)
+    : impl_(std::make_unique<Impl>(capture, input, identity, trust, idle, std::move(pinClock))) {}
+SessionHost::~SessionHost() { stop(); }
+
+void SessionHost::start(std::string pin, std::string_view address, std::uint16_t port) {
+    std::lock_guard lock(impl_->lifecycle);
+    if (impl_->worker.joinable()) {
+        throw std::logic_error("Host is already listening");
+    }
+    setPin(std::move(pin));
+    impl_->server = std::make_unique<TlsServer>(impl_->identity, address, port);
+    try {
+        impl_->startAccepting();
+    } catch (...) {
+        impl_->server.reset();
+        throw;
+    }
+}
+
+void SessionHost::stop() {
+    std::lock_guard lock(impl_->lifecycle);
+    if (!impl_->worker.joinable()) {
+        return;
+    }
+    impl_->worker.request_stop();
+    impl_->server->stop();
+    impl_->worker.join();
+    impl_->closeAdmission();
+    impl_->server.reset();
+    impl_->capture.endSession();
+}
+
+std::uint16_t SessionHost::port() const {
+    std::lock_guard lock(impl_->lifecycle);
+    return impl_->server ? impl_->server->port() : 0;
+}
+
+void SessionHost::setPin(std::string pin) {
+    if (!isPin(pin)) {
+        throw std::invalid_argument("Host PIN must be six digits");
+    }
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->pin = std::move(pin);
+}
+
+std::string SessionHost::currentPin() const {
+    std::lock_guard lock(impl_->stateMutex);
+    return impl_->pin;
+}
+
+void SessionHost::setWanAccessPolicy(WanAccessPolicy policy) {
+    impl_->wanPolicy = policy;
+}
+
+void SessionHost::setPinRotatedCallback(std::function<void(std::string)> callback) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->onPinRotated = std::move(callback);
+}
+
+bool SessionHost::acceptPreboundSession(PreboundChannels channels) {
+    if (!validPreboundChannels(channels)) {
+        channels.cancel();
+        return false;
+    }
+    return impl_->submit(std::move(channels));
+}
+
+void SessionHost::setClipboard(IClipboard* clipboard) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->officeOptions.clipboard = clipboard;
+}
+
+void SessionHost::setDownloadDirectory(std::filesystem::path directory) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->officeOptions.download_directory = std::move(directory);
+}
+
+void SessionHost::setFileTransferProgress(std::function<void(FileTransferProgress)> callback) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->officeOptions.on_transfer = std::move(callback);
+}
+
+void SessionHost::clipboardChanged() {
+    if (const auto office = impl_->office()) {
+        office->publishClipboard();
+    }
+}
+
+std::string SessionHost::sendFile(const std::filesystem::path& path, std::string filename) {
+    if (const auto office = impl_->office()) {
+        return office->sendFile(path, std::move(filename));
+    }
+    throw std::runtime_error("No active Viewer session");
+}
+
+void SessionHost::cancelFile(std::string_view id) {
+    if (const auto office = impl_->office()) {
+        office->cancelFile(id);
+    }
+}
+
+} // namespace lanremote

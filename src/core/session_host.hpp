@@ -1,0 +1,55 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "core/host_idle.hpp"
+#include "core/pin_rate_limiter.hpp"
+#include "net/channel.hpp"
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string_view>
+
+namespace lanremote {
+
+class IScreenCapturer;
+class IInputInjector;
+class IClipboard;
+struct FileTransferProgress;
+class TlsContext;
+class TrustStore;
+
+enum class WanAccessPolicy : std::uint8_t { Disabled, TrustedOnly, TrustedOrPin };
+
+class SessionHost {
+public:
+    SessionHost(IScreenCapturer& capture, IInputInjector& input, const TlsContext& identity, TrustStore& trust,
+                HostIdleConfig idle = {}, PinRateLimiter::Now pinClock = PinRateLimiter::Clock::now);
+    ~SessionHost();
+
+    // Retains the current Control session and rejects new ones until it ends.
+    void start(std::string pin, std::string_view address = "0.0.0.0", std::uint16_t port = 17890);
+    void stop();
+    std::uint16_t port() const;
+    void setPin(std::string pin);
+    std::string currentPin() const;
+    void setWanAccessPolicy(WanAccessPolicy policy);
+    // Invoked on a pre-auth worker. Dispatch to the owner before calling stop().
+    void setPinRotatedCallback(std::function<void(std::string)> callback);
+    // Takes ownership of the streams, closing them if admission fails.
+    bool acceptPreboundSession(PreboundChannels channels);
+
+    // Setup before start(). Keep the clipboard adapter alive until stop() returns.
+    void setClipboard(IClipboard* clipboard);
+    void setDownloadDirectory(std::filesystem::path directory);
+    void setFileTransferProgress(std::function<void(FileTransferProgress)> callback);
+    void clipboardChanged();
+    std::string sendFile(const std::filesystem::path& path, std::string filename = {});
+    void cancelFile(std::string_view transfer_id);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace lanremote

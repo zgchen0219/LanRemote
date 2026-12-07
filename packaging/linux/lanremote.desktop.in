@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LanRemote
+Comment=Remote desktop over the local network
+Comment[zh_CN]=局域网远程桌面
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/lanremote
+Icon=lanremote
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=true

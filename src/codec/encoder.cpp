@@ -1,0 +1,331 @@
+#include "codec/encoder.hpp"
+
+#include "codec/ffmpeg_utils.hpp"
+
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <optional>
+
+extern "C" {
+#include <libavcodec/bsf.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/opt.h>
+}
+
+#include <spdlog/spdlog.h>
+
+namespace lanremote {
+namespace {
+
+using namespace ffmpeg;
+using BitstreamFilter = std::unique_ptr<AVBSFContext, Deleter<av_bsf_free>>;
+constexpr AVRational microseconds{1, 1'000'000};
+
+struct Backend {
+    const char* name;
+    AVPixelFormat format;
+    AVHWDeviceType device{AV_HWDEVICE_TYPE_NONE};
+};
+
+#ifdef __APPLE__
+constexpr Backend backends[] = {
+    {"h264_videotoolbox", AV_PIX_FMT_NV12},
+    {"libx264", AV_PIX_FMT_YUV420P},
+    {"libopenh264", AV_PIX_FMT_YUV420P}
+};
+#else
+constexpr Backend backends[] = {
+    {"h264_vaapi", AV_PIX_FMT_VAAPI, AV_HWDEVICE_TYPE_VAAPI},
+    {"h264_nvenc", AV_PIX_FMT_NV12, AV_HWDEVICE_TYPE_CUDA},
+    {"libx264", AV_PIX_FMT_YUV420P},
+    {"libopenh264", AV_PIX_FMT_YUV420P}
+};
+#endif
+
+void setOption(AVCodecContext& context, const char* key, const char* value) {
+    check(av_opt_set(context.priv_data, key, value, 0), key);
+}
+
+void applyRateControl(AVCodecContext& context, std::string_view backendName, int bitrate_kbps, bool wan_mode) {
+    context.bit_rate = static_cast<std::int64_t>(bitrate_kbps) * 1000;
+    if (backendName != "libopenh264") {
+        context.rc_max_rate = wan_mode ? (context.bit_rate * 5 / 4) : (context.bit_rate * 3 / 2);
+        context.rc_buffer_size = static_cast<int>(std::min<std::int64_t>(INT_MAX, context.bit_rate / 2));
+    }
+}
+
+bool backendSupportsLiveBitrate(std::string_view backendName) noexcept {
+    return backendName == "libx264" || backendName == "h264_nvenc";
+}
+
+Context openBackend(const Backend& backend, const EncoderConfig& config, const AVFrame* native) {
+    const auto* codec = avcodec_find_encoder_by_name(backend.name);
+    if (!codec) {
+        throw std::runtime_error("Encoder is unavailable in this FFmpeg build");
+    }
+    auto context = allocated(Context(avcodec_alloc_context3(codec)));
+    context->width = config.width;
+    context->height = config.height;
+    context->pix_fmt = backend.format;
+    context->time_base = microseconds;
+    context->framerate = {config.fps, 1};
+    applyRateControl(*context, backend.name, config.bitrate_kbps, config.wan_mode);
+    context->gop_size = config.fps * 2;
+    context->max_b_frames = 0;
+    context->color_range = AVCOL_RANGE_MPEG;
+    context->colorspace = avColorSpace(config.color_matrix, config.width, config.height);
+    context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+
+    if (native) {
+        context->hw_frames_ctx = ffmpeg::allocated(Buffer(av_buffer_ref(native->hw_frames_ctx))).release();
+        const auto* frames = reinterpret_cast<const AVHWFramesContext*>(native->hw_frames_ctx->data);
+        context->hw_device_ctx = ffmpeg::allocated(Buffer(av_buffer_ref(frames->device_ref))).release();
+    } else if (backend.device != AV_HWDEVICE_TYPE_NONE) {
+        AVBufferRef* device = nullptr;
+        check(av_hwdevice_ctx_create(&device, backend.device, nullptr, nullptr, 0),
+              "Initialize hardware encoding device");
+        context->hw_device_ctx = device;
+        if (backend.format == AV_PIX_FMT_VAAPI) {
+            auto frames = allocated(Buffer(av_hwframe_ctx_alloc(device)));
+            auto* properties = reinterpret_cast<AVHWFramesContext*>(frames->data);
+            properties->format = AV_PIX_FMT_VAAPI;
+            properties->sw_format = AV_PIX_FMT_NV12;
+            properties->width = config.width;
+            properties->height = config.height;
+            properties->initial_pool_size = 12;
+            check(av_hwframe_ctx_init(frames.get()), "Initialize VAAPI frame pool");
+            context->hw_frames_ctx = frames.release();
+            // Older FFmpeg VAAPI encoders already issue and retrieve each picture synchronously.
+            if (av_opt_find(context->priv_data, "async_depth", nullptr, 0, 0)) {
+                setOption(*context, "async_depth", "1");
+            }
+        }
+    }
+    const std::string_view name = backend.name;
+    if (name == "libx264") {
+        setOption(*context, "preset", "veryfast");
+        setOption(*context, "tune", "zerolatency");
+        setOption(*context, "forced-idr", "1");
+    } else if (name == "h264_videotoolbox") {
+        setOption(*context, "realtime", "1");
+        setOption(*context, "allow_sw", "0");
+        if (av_opt_find(context->priv_data, "prioritize_encoding_speed", nullptr, 0, 0)) {
+            setOption(*context, "prioritize_encoding_speed", "1");
+        }
+    } else if (name == "h264_nvenc") {
+        setOption(*context, "preset", "p1");
+        setOption(*context, "tune", "ull");
+        setOption(*context, "zerolatency", "1");
+        setOption(*context, "forced-idr", "1");
+        setOption(*context, "delay", "0");
+    }
+
+    check(avcodec_open2(context.get(), codec, nullptr), "Open H.264 encoder");
+    return context;
+}
+
+BitstreamFilter annexB(const AVCodecContext& context) {
+    const auto* filter = av_bsf_get_by_name("h264_mp4toannexb");
+    if (!filter) {
+        throw std::runtime_error("FFmpeg h264_mp4toannexb filter is unavailable");
+    }
+    AVBSFContext* raw = nullptr;
+    check(av_bsf_alloc(filter, &raw), "Allocate Annex-B filter");
+    BitstreamFilter result(raw);
+    check(avcodec_parameters_from_context(result->par_in, &context), "Copy H.264 parameters");
+    result->time_base_in = context.time_base;
+    check(av_bsf_init(result.get()), "Initialize Annex-B filter");
+    return result;
+}
+
+} // namespace
+
+struct Encoder::Impl {
+    explicit Impl(const EncoderConfig& value, const AVFrame* native)
+        : config(value), packet(allocated(ffmpeg::Packet(av_packet_alloc()))) {
+        if (config.width <= 0 || config.height <= 0 || config.width % 2 != 0 || config.height % 2 != 0 ||
+            config.fps <= 0 || config.fps > INT_MAX / 2 || config.bitrate_kbps <= 0 ||
+            (config.input_format != PixelFormat::BGRA && config.input_format != PixelFormat::NV12)) {
+            throw std::invalid_argument("Invalid H.264 encoder configuration");
+        }
+        input_width = config.input_width ? config.input_width : config.width;
+        input_height = config.input_height ? config.input_height : config.height;
+        const auto inputFormat = pixelFormat(config.input_format);
+        input_size = av_image_get_buffer_size(inputFormat, input_width, input_height, 1);
+        check(input_size, "Validate encoder image geometry");
+        nativeInput = native != nullptr;
+        std::string failures;
+        for (const auto& candidate : backends) {
+            if (native && candidate.format != AV_PIX_FMT_VAAPI) {
+                continue;
+            }
+            if (!config.preferred_backend.empty() && config.preferred_backend != candidate.name) {
+                continue;
+            }
+            try {
+                auto selected = openBackend(candidate, config, native);
+                auto filter = annexB(*selected);
+                const auto softwareFormat = candidate.format == AV_PIX_FMT_VAAPI
+                                                ? AV_PIX_FMT_NV12 : candidate.format;
+                if (inputFormat != softwareFormat || input_width != config.width || input_height != config.height) {
+                    converted = image(softwareFormat, config.width, config.height);
+                }
+                context = std::move(selected);
+                bsf = std::move(filter);
+                backend = candidate.name;
+                spdlog::info("H.264 encoder backend: {}", backend);
+                return;
+            } catch (const std::runtime_error& error) {
+                spdlog::debug("Skipping {}: {}", candidate.name, error.what());
+                failures += std::string(candidate.name) + ": " + error.what() + "\n";
+            }
+        }
+        throw std::runtime_error("No H.264 encoder could be initialized:\n" + failures);
+    }
+
+    std::vector<EncodedVideoPacket> encode(const RawVideoFrame& frame, bool force_idr) {
+        if (flushed) {
+            throw std::logic_error("Encoder has already been flushed");
+        }
+        if (nativeInput) {
+            const auto* surface = static_cast<const AVFrame*>(frame.vaapi_nv12.get());
+            if (!surface || surface->format != AV_PIX_FMT_VAAPI || surface->width != config.width ||
+                surface->height != config.height ||
+                surface->hw_frames_ctx->data != context->hw_frames_ctx->data) {
+                throw std::invalid_argument("Mismatched VAAPI capture surface");
+            }
+            auto copy = allocated(ffmpeg::Frame(av_frame_clone(surface)));
+            return submit(*copy, frame.pts_us, force_idr);
+        }
+        if (frame.width != input_width || frame.height != input_height || frame.format != config.input_format ||
+            frame.data.size() != static_cast<std::size_t>(input_size)) {
+            throw std::invalid_argument("Raw frame does not match encoder configuration");
+        }
+
+        AVFrame input{};
+        input.format = pixelFormat(frame.format);
+        input.width = input_width;
+        input.height = input_height;
+        check(av_image_fill_arrays(input.data, input.linesize, frame.data.data(),
+                                   static_cast<AVPixelFormat>(input.format), input.width, input.height, 1),
+              "Read raw frame planes");
+        auto* source = &input;
+        if (converted) {
+            check(av_frame_make_writable(converted.get()), "Prepare converted frame");
+            if (frame.data.capacity() - frame.data.size() < AV_INPUT_BUFFER_PADDING_SIZE) {
+                if (!paddedInput) {
+                    paddedInput = image(static_cast<AVPixelFormat>(input.format), input.width, input.height);
+                }
+                check(av_frame_copy(paddedInput.get(), &input), "Pad encoder input");
+                source = paddedInput.get();
+            }
+            convert(scaler, *source, *converted, context->colorspace, SWS_FAST_BILINEAR);
+            source = converted.get();
+        }
+        ffmpeg::Frame hardware;
+        if (context->hw_frames_ctx) {
+            hardware = allocated(ffmpeg::Frame(av_frame_alloc()));
+            check(av_hwframe_get_buffer(context->hw_frames_ctx, hardware.get(), 0), "Allocate VAAPI frame");
+            check(av_hwframe_transfer_data(hardware.get(), source, 0), "Upload VAAPI frame");
+            source = hardware.get();
+        }
+        return submit(*source, frame.pts_us, force_idr);
+    }
+
+    std::vector<EncodedVideoPacket> submit(AVFrame& frame, std::int64_t pts, bool force_idr) {
+        frame.pts = pts;
+        frame.color_range = context->color_range;
+        frame.colorspace = context->colorspace;
+        frame.pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        check(avcodec_send_frame(context.get(), &frame), "Send H.264 encoder frame");
+        return receive();
+    }
+
+    void receiveFiltered(std::vector<EncodedVideoPacket>& output) {
+        int result;
+        while ((result = av_bsf_receive_packet(bsf.get(), packet.get())) == 0) {
+            const auto pts = packet->pts == AV_NOPTS_VALUE ? 0
+                : av_rescale_q(packet->pts, bsf->time_base_out, microseconds);
+            output.push_back({pts, (packet->flags & AV_PKT_FLAG_KEY) != 0,
+                              config.width, config.height, "h264",
+                              {packet->data, packet->data + packet->size}});
+            av_packet_unref(packet.get());
+        }
+        if (result != AVERROR(EAGAIN) && result != AVERROR_EOF) {
+            check(result, "Read Annex-B packet");
+        }
+    }
+
+    std::vector<EncodedVideoPacket> receive() {
+        std::vector<EncodedVideoPacket> output;
+        int result;
+        while ((result = avcodec_receive_packet(context.get(), packet.get())) == 0) {
+            check(av_bsf_send_packet(bsf.get(), packet.get()), "Send packet to Annex-B filter");
+            receiveFiltered(output);
+        }
+        if (result != AVERROR(EAGAIN) && result != AVERROR_EOF) {
+            check(result, "Read H.264 encoder packet");
+        }
+        return output;
+    }
+
+    std::vector<EncodedVideoPacket> drain() {
+        if (flushed) {
+            return {};
+        }
+        check(avcodec_send_frame(context.get(), nullptr), "Flush H.264 encoder");
+        auto output = receive();
+        check(av_bsf_send_packet(bsf.get(), nullptr), "Flush Annex-B filter");
+        receiveFiltered(output);
+        flushed = true;
+        return output;
+    }
+
+    EncoderConfig config;
+    int input_size{};
+    int input_width{};
+    int input_height{};
+    const char* backend{};
+    ffmpeg::Context context;
+    BitstreamFilter bsf;
+    ffmpeg::Packet packet;
+    ffmpeg::Frame converted;
+    ffmpeg::Frame paddedInput;
+    ffmpeg::Scaler scaler{nullptr, sws_freeContext};
+    bool flushed{};
+    bool nativeInput{};
+};
+
+Encoder::Encoder(const EncoderConfig& config, const RawVideoFrame* native)
+    : impl_(std::make_unique<Impl>(config, native ? static_cast<const AVFrame*>(native->vaapi_nv12.get()) : nullptr)) {}
+Encoder::~Encoder() = default;
+
+std::string_view Encoder::backendName() const noexcept { return impl_->backend; }
+
+bool Encoder::supportsLiveBitrateUpdate() const noexcept {
+    return backendSupportsLiveBitrate(impl_->backend);
+}
+
+bool Encoder::updateBitrate(int bitrate_kbps) {
+    if (impl_->flushed || bitrate_kbps <= 0 || !supportsLiveBitrateUpdate()) {
+        return false;
+    }
+    applyRateControl(*impl_->context, impl_->backend, bitrate_kbps, impl_->config.wan_mode);
+    impl_->config.bitrate_kbps = bitrate_kbps;
+    return true;
+}
+
+std::vector<EncodedVideoPacket> Encoder::encode(const RawVideoFrame& frame, bool force_idr) {
+    return impl_->encode(frame, force_idr);
+}
+
+std::vector<EncodedVideoPacket> Encoder::encodeStaticFrame(const RawVideoFrame& frame) {
+    return encode(frame, true);
+}
+
+std::vector<EncodedVideoPacket> Encoder::flush() {
+    return impl_->drain();
+}
+
+} // namespace lanremote

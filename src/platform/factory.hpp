@@ -1,0 +1,16 @@
+#pragma once
+
+#include "platform/interfaces.hpp"
+#include <memory>
+
+namespace lanremote {
+
+// Call before other desktop libraries initialize the platform connection.
+void initializePlatform();
+bool usesWaylandPortal() noexcept;
+std::unique_ptr<IScreenCapturer> createScreenCapturer();
+std::unique_ptr<IInputInjector> createInputInjector();
+std::unique_ptr<IPermissionChecker> createPermissionChecker();
+std::unique_ptr<IPowerAssertion> createPowerAssertion(std::string reason = "LanRemote WAN Standby");
+
+} // namespace lanremote

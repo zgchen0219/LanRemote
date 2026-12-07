@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LanRemote — 跨平台局域网远程桌面架构与性能分析</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #182133;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --primary: #4f8cff;
+      --primary-fg: #ffffff;
+      --accent: #38bdf8;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --danger: #f87171;
+      --c1: #38bdf8;
+      --c2: #818cf8;
+      --c3: #34d399;
+      --c4: #fb923c;
+      --c5: #f472b6;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+
+    html.light {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-2: #eef2f8;
+      --border: #d7e0ec;
+      --text: #0f172a;
+      --muted: #52627a;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #0284c7;
+      --success: #059669;
+      --warning: #d97706;
+      --danger: #dc2626;
+      --c1: #0284c7;
+      --c2: #4f46e5;
+      --c3: #059669;
+      --c4: #ea580c;
+      --c5: #db2777;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 48px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+    }
+
+    .btn:hover {
+      border-color: var(--primary);
+      transform: translateY(-1px);
+    }
+
+    .btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+      margin-bottom: 22px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+
+    .tab-btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+
+    /* Flowchart */
+    .top-layer {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .arch-grid {
+      display: grid;
+      grid-template-columns: 5fr 2fr 5fr;
+      gap: 14px;
+      align-items: stretch;
+    }
+
+    .column-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .column-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      padding: 0 2px;
+    }
+
+    .node-btn {
+      width: 100%;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+      cursor: pointer;
+      color: var(--text);
+      transition: transform 140ms ease, border-color 140ms ease, opacity 140ms ease, box-shadow 140ms ease;
+    }
+
+    .node-btn:hover {
+      transform: translateY(-1px);
+      border-color: var(--primary);
+    }
+
+    .node-btn.selected {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.28);
+    }
+
+    .node-btn.dim { opacity: 0.32; }
+
+    .node-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .node-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pipes {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 18px;
+      padding: 8px 0;
+    }
+
+    .pipe {
+      text-align: center;
+      transition: opacity 160ms ease;
+    }
+
+    .pipe-label {
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .pipe-sub {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    @keyframes dashFlow {
+      to { stroke-dashoffset: -24; }
+    }
+    .flow-line {
+      stroke-dasharray: 6 6;
+      animation: dashFlow 0.9s linear infinite;
+    }
+    .flow-line-rev {
+      stroke-dasharray: 6 6;
+      animation: dashFlow 0.9s linear infinite reverse;
+    }
+
+    .inspector {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .inspector-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+
+    .inspector-title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .inspector-files {
+      font-size: 12px;
+      color: var(--primary);
+    }
+
+    .inspector-desc {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Performance simulator */
+    .toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+
+    .toggles label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+
+    .toggles input {
+      accent-color: var(--primary);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    .timeline-wrap {
+      position: relative;
+      padding-top: 24px;
+      padding-bottom: 6px;
+      margin-bottom: 14px;
+    }
+
+    .marker {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      border-left: 1.5px dashed;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    .marker span {
+      position: absolute;
+      top: 0;
+      left: 6px;
+      font-size: 11.5px;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+
+    .stacked-bar {
+      width: 100%;
+      height: 32px;
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+
+    .bar-seg {
+      height: 100%;
+      transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 24px;
+      margin-bottom: 16px;
+    }
+
+    .stage-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+
+    .stage-name {
+      width: 145px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .mini-track {
+      flex: 1;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+
+    .mini-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .stage-val {
+      width: 58px;
+      text-align: right;
+      font-weight: 600;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .kpi-value {
+      font-size: 20px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+
+    .kpi-value.sm {
+      font-size: 14px;
+      margin-top: 8px;
+    }
+
+    /* Tables & Commands */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .status-ok { color: var(--success); font-weight: 600; }
+    .status-wip { color: var(--warning); font-weight: 600; }
+
+    .cmd-box {
+      position: relative;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-top: 10px;
+      font-size: 12.5px;
+      overflow-x: auto;
+    }
+
+    .cmd-box pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { border-color: var(--primary); }
+
+    @media (max-width: 820px) {
+      .top-layer, .arch-grid, .stage-grid, .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      .pipes {
+        flex-direction: row;
+        justify-content: space-around;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>
+          LanRemote 架构与性能交互面板
+          <span class="pill"><span class="dot"></span>CTest 56/56 · macOS ↔ Ubuntu</span>
+        </h1>
+        <p class="subtitle">C++20 · Qt6 OpenGL · TLS 1.3 三通道 · ScreenCaptureKit / Wayland PipeWire + EIS · 离线单文件交互版</p>
+      </div>
+      <div class="header-actions">
+        <button id="theme-toggle" class="btn">切换浅色 / 深色</button>
+      </div>
+    </header>
+
+    <!-- Section 1: Interactive Architecture Flowchart -->
+    <section class="card">
+      <div class="section-head">
+        <h2>一、交互式系统架构与三通道数据流</h2>
+        <div class="tabs" id="channel-tabs">
+          <button data-channel="all" class="tab-btn active">全部链路</button>
+          <button data-channel="discovery" class="tab-btn">发现与认证</button>
+          <button data-channel="media" class="tab-btn">Media 视频流</button>
+          <button data-channel="control" class="tab-btn">Control 控制</button>
+          <button data-channel="bulk" class="tab-btn">Bulk 文件/大图</button>
+        </div>
+      </div>
+
+      <div class="top-layer">
+        <button data-node="mdns" class="node-btn">
+          <div class="node-top">
+            <span>① 多网卡 mDNS 自动发现</span>
+            <span class="mono" style="color:var(--c1)">UDP 5353</span>
+          </div>
+          <div class="node-sub">自动过滤 Clash/VPN (utun / 198.18.0.1) 与 Docker 虚拟网卡 · 支持手动 IP 兜底</div>
+        </button>
+        <button data-node="tls" class="node-btn">
+          <div class="node-top">
+            <span>② TLS 1.3 + TOFU + 6位 PIN</span>
+            <span class="mono" style="color:var(--c2)">TCP 17890</span>
+          </div>
+          <div class="node-sub">ECDSA P-256 自签证书指纹核验 · HMAC 挑战响应 · 单端口复用三通道</div>
+        </button>
+      </div>
+
+      <div class="arch-grid">
+        <div class="column-box">
+          <div class="column-title">
+            <span>被控端 Host</span>
+            <span class="mono">macOS / Ubuntu</span>
+          </div>
+          <button data-node="capture" class="node-btn">
+            <div class="node-top"><span>③ 屏幕采集 &amp; 权限</span></div>
+            <div class="node-sub">ScreenCaptureKit / PipeWire+Portal / XShm</div>
+          </button>
+          <button data-node="encode" class="node-btn">
+            <div class="node-top"><span>④ 静止省电 + 硬件编码</span></div>
+            <div class="node-sub">VideoToolbox / VAAPI · 容量 2 有界丢帧队列</div>
+          </button>
+          <button data-node="inject" class="node-btn">
+            <div class="node-top"><span>⑤ 原生键鼠注入</span></div>
+            <div class="node-sub">Wayland EIS (libei) / CGEvent / XTest</div>
+          </button>
+        </div>
+
+        <div class="pipes">
+          <div id="pipe-media" class="pipe">
+            <div class="pipe-label mono" style="color:var(--c1)">Media</div>
+            <svg viewBox="0 0 90 14" style="width:100%;height:14px;overflow:visible">
+              <line x1="2" y1="7" x2="82" y2="7" stroke="var(--c1)" stroke-width="2.2" class="flow-line" />
+              <polygon points="88,7 79,3 79,11" fill="var(--c1)" />
+            </svg>
+            <div class="pipe-sub">H.264 零 B 帧</div>
+          </div>
+
+          <div id="pipe-control" class="pipe">
+            <div class="pipe-label mono" style="color:var(--c2)">Control</div>
+            <svg viewBox="0 0 90 14" style="width:100%;height:14px;overflow:visible">
+              <polygon points="2,7 11,3 11,11" fill="var(--c2)" />
+              <line x1="8" y1="7" x2="82" y2="7" stroke="var(--c2)" stroke-width="2.2" class="flow-line-rev" />
+              <polygon points="88,7 79,3 79,11" fill="var(--c2)" />
+            </svg>
+            <div class="pipe-sub">键鼠 / 心跳 / 切屏</div>
+          </div>
+
+          <div id="pipe-bulk" class="pipe">
+            <div class="pipe-label mono" style="color:var(--c3)">Bulk</div>
+            <svg viewBox="0 0 90 14" style="width:100%;height:14px;overflow:visible">
+              <polygon points="2,7 11,3 11,11" fill="var(--c3)" />
+              <line x1="8" y1="7" x2="82" y2="7" stroke="var(--c3)" stroke-width="2.2" class="flow-line-rev" />
+              <polygon points="88,7 79,3 79,11" fill="var(--c3)" />
+            </svg>
+            <div class="pipe-sub">64KiB 文件 / 大图</div>
+          </div>
+        </div>
+
+        <div class="column-box">
+          <div class="column-title">
+            <span>主控端 Viewer</span>
+            <span class="mono">Qt6 + OpenGL</span>
+          </div>
+          <button data-node="decode" class="node-btn">
+            <div class="node-top"><span>⑥ 低延迟解码 &amp; 零转换</span></div>
+            <div class="node-sub">最优低延迟后端 · 直出 NV12 / YUV420P</div>
+          </button>
+          <button data-node="render" class="node-btn">
+            <div class="node-top"><span>⑦ OpenGL 单光标视图</span></div>
+            <div class="node-sub">Retina 物理像素对齐 · 隐藏本地光标 · HID</div>
+          </button>
+          <button data-node="office" class="node-btn">
+            <div class="node-top"><span>⑧ 办公协同 &amp; 文件直传</span></div>
+            <div class="node-sub">Cmd↔Ctrl · 防回环剪贴板 · 拖拽传文件</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="inspector">
+        <div class="inspector-head">
+          <div class="inspector-title">
+            <span id="insp-title">⑦ OpenGL 单光标视图</span>
+            <span id="insp-badge" class="badge">Retina 物理像素对齐</span>
+          </div>
+          <span id="insp-files" class="inspector-files mono">src/ui/video_widget.cpp</span>
+        </div>
+        <p id="insp-desc" class="inspector-desc"></p>
+      </div>
+    </section>
+
+    <!-- Section 2: Latency & 60fps Bottleneck Simulator -->
+    <section class="card">
+      <div class="section-head">
+        <h2>二、为什么 RTT 只有 7 ms 却感觉卡？— 60fps 帧预算模拟器</h2>
+        <div class="tabs" id="presets">
+          <button data-preset="r008_mac" class="tab-btn active">R008 · Mac 看 Ubuntu 4K</button>
+          <button data-preset="r008_ubu" class="tab-btn">R008 · Ubuntu 看 Mac</button>
+          <button data-preset="t009_2k" class="tab-btn">T009 目标 · 办公 2K</button>
+          <button data-preset="t009_1080" class="tab-btn">T009 目标 · 流畅 1080p</button>
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label><input id="opt-res" type="checkbox" /> 降到 2K / 1080p 办公分辨率（像素量直降 56%~75%）</label>
+        <label><input id="opt-dec" type="checkbox" /> 优化解码路径（去同步 GPU→CPU 回读 + 帧缓冲复用）</label>
+        <label><input id="opt-idle" type="checkbox" /> 去掉 300ms 静止重建硬件编码器（消灭起手卡顿）</label>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;margin-bottom:4px;">
+        <span style="color:var(--muted)">单帧全链路各阶段耗时（网络 RTT 固定 7.0 ms，单程仅 3.5 ms）</span>
+        <span id="stream-dim" class="mono" style="font-weight:600">3840×2160</span>
+      </div>
+
+      <div class="timeline-wrap">
+        <div class="marker" style="left:20.8%;border-color:var(--success);color:var(--success)">
+          <span class="mono">16.6ms (60fps)</span>
+        </div>
+        <div class="marker" style="left:41.6%;border-color:var(--warning);color:var(--warning)">
+          <span class="mono">33.3ms (30fps)</span>
+        </div>
+        <div class="stacked-bar">
+          <div id="seg-cap" class="bar-seg" style="background:var(--c1)" title="采集与色彩转换"></div>
+          <div id="seg-enc" class="bar-seg" style="background:var(--c2)" title="H.264 硬件编码"></div>
+          <div id="seg-net" class="bar-seg" style="background:var(--c3)" title="局域网单程传输"></div>
+          <div id="seg-dec" class="bar-seg" style="background:var(--c4)" title="解码与内存拷贝"></div>
+          <div id="seg-ren" class="bar-seg" style="background:var(--c5)" title="OpenGL 上传渲染"></div>
+        </div>
+      </div>
+
+      <div id="stage-list" class="stage-grid"></div>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">实测 / 预估流畅帧率</div>
+          <div id="kpi-fps" class="kpi-value mono">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">端到端单帧延迟</div>
+          <div id="kpi-total" class="kpi-value mono">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">当前最大瓶颈段</div>
+          <div id="kpi-bottleneck" class="kpi-value sm">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">停顿 0.3s 后起手卡顿</div>
+          <div id="kpi-spike" class="kpi-value sm mono">—</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Milestones & Quick Commands -->
+    <section class="card">
+      <div class="section-head">
+        <h2>三、项目迭代里程碑（T001 → T009）与常用命令</h2>
+        <span class="pill mono">工作区：20261130_远程软件</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>任务单</th>
+            <th>阶段主题</th>
+            <th>核心交付与实测结果</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">T001 → R001</td>
+            <td>核心基础库</td>
+            <td>C++20 骨架、16B 帧协议、TLS 1.3 + PIN HMAC、mDNS、有界帧队列、FFmpeg 封装</td>
+            <td class="status-ok">✅ 16/16</td>
+          </tr>
+          <tr>
+            <td class="mono">T002 → R002</td>
+            <td>MVP 端到端闭环</td>
+            <td>全双工并发 TLS、TOFU 持久化、ScreenCaptureKit / X11、Qt6 + OpenGL Shader</td>
+            <td class="status-ok">✅ 22/22</td>
+          </tr>
+          <tr>
+            <td class="mono">T003 → R003</td>
+            <td>日常办公体验</td>
+            <td>Cmd↔Ctrl 防卡键、独立 Bulk、双向图文剪贴板、拖拽文件（18.1 MB/s）、托盘</td>
+            <td class="status-ok">✅ 38/38</td>
+          </tr>
+          <tr>
+            <td class="mono">T004 → R004</td>
+            <td>Wayland 与打包</td>
+            <td>PipeWire + Portal 合并授权与 0600 restore_token、macOS .dmg / Ubuntu .deb</td>
+            <td class="status-ok">✅ 48/48</td>
+          </tr>
+          <tr>
+            <td class="mono">T005 → R007</td>
+            <td>实机联调与 EIS 根治</td>
+            <td>Ubuntu 24.04 实机编译、多网卡 mDNS、接入 libei 1.2.1 根治 150% 缩放右下盲区（0.000 误差）</td>
+            <td class="status-ok">✅ 52/52</td>
+          </tr>
+          <tr>
+            <td class="mono">T008 → R008</td>
+            <td>单光标与去重帧</td>
+            <td>默认隐藏本地光标、Retina 物理像素视口对齐、Host 去重旧帧、状态栏展示后端</td>
+            <td class="status-ok">✅ 56/56</td>
+          </tr>
+          <tr>
+            <td class="mono">T009</td>
+            <td>60fps 性能专项</td>
+            <td>去静止重建编码器、打破 41.5ms 解码墙、办公 2K / 1080p / 原画分辨率档位与 NV12 优先</td>
+            <td class="status-wip">⏳ 待 Codex 执行</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="cmd-box">
+        <button class="copy-btn" data-copy="cmd-ubuntu">复制</button>
+        <pre id="cmd-ubuntu" class="mono"># Ubuntu 更新安装并重启到最新 DEB（先停旧进程避免占用 17890）
+pkill -x lanremote || true
+sudo apt install -y --reinstall ~/Documents/lanremote/dist/lanremote_0.1.0_amd64.deb
+lanremote &amp;</pre>
+      </div>
+
+      <div class="cmd-box">
+        <button class="copy-btn" data-copy="cmd-mac">复制</button>
+        <pre id="cmd-mac" class="mono"># macOS 打开最新打包应用
+open dist/LanRemote.app</pre>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    // Theme toggle
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      document.documentElement.classList.toggle("light");
+    });
+
+    // Copy buttons
+    document.querySelectorAll(".copy-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const text = document.getElementById(btn.dataset.copy).textContent;
+        navigator.clipboard.writeText(text).then(() => {
+          const old = btn.textContent;
+          btn.textContent = "已复制";
+          setTimeout(() => { btn.textContent = old; }, 1400);
+        });
+      });
+    });
+
+    // Architecture Flowchart data
+    const NODES = {
+      mdns: {
+        title: "① 多网卡 mDNS 自动发现",
+        badge: "UDP 5353 · 双向实测通过",
+        files: "src/net/discovery.cpp · src/net/network_utils.cpp",
+        channels: ["all", "discovery"],
+        desc: "通过 getifaddrs() 遍历物理局域网 IPv4 网卡，自动过滤 Clash/VPN (utun / 198.18.0.1) 与 Docker 虚拟网桥；逐网卡设置 IP_MULTICAST_IF 与 IP_ADD_MEMBERSHIP 广播设备名、系统、端口及指纹前缀，禁组播网络支持手动 IP 直连。"
+      },
+      tls: {
+        title: "② TLS 1.3 + TOFU + 6位 PIN 三通道复用",
+        badge: "TCP 17890 · ECDSA P-256",
+        files: "src/net/tls_context.cpp · src/net/transport.cpp · src/net/trust_store.cpp",
+        channels: ["all", "discovery", "control", "media", "bulk"],
+        desc: "单端口复用 Control / Media / Bulk 三条基于 Asio strand 串行化的并发安全 TLS 1.3 通道。首次连接核对完整 SHA-256 证书指纹（TOFU）并执行 6 位 PIN 的 HMAC-SHA256 挑战响应，绝不传明文密码，记住设备后支持免密重连。"
+      },
+      capture: {
+        title: "③ 跨平台屏幕采集 & 权限管理",
+        badge: "4K / Retina 原生采集",
+        files: "src/platform/macos/capture_sck.mm · src/platform/linux/capture_wayland.cpp · wayland_portal.cpp · capture_x11.cpp",
+        channels: ["all", "media"],
+        desc: "macOS 使用 ScreenCaptureKit 直接输出 NV12（T009 将启用 Apple GPU 硬件缩放）；Ubuntu Wayland 合并 RemoteDesktop+ScreenCast 单次授权并持久化 0600 restore_token（断连不掉授权），经 PipeWire 拉流并处理 VideoCrop；X11 使用 XShm + XDamage。"
+      },
+      encode: {
+        title: "④ 静止省电、清晰补帧 & 硬件编码",
+        badge: "VideoToolbox / VAAPI · 采样 0.018ms",
+        files: "src/codec/encoder.cpp · src/core/host_idle.cpp · src/net/frame_queue.hpp",
+        channels: ["all", "media"],
+        desc: "有界采样快速检测变化（4K 仅 0.018ms），鼠标事件不再重复编码旧帧；优先调用 GPU 硬编（零 B 帧）并配合容量为 2 的有界丢帧队列，杜绝延迟堆积。T009 将移除静止补帧时重建临时编码器的停顿。"
+      },
+      inject: {
+        title: "⑤ 原生键鼠注入（Wayland EIS 零误差）",
+        badge: "libei 1.2.1 · 0.000px 误差",
+        files: "src/platform/linux/input_wayland.cpp · wayland_portal.cpp · input_macos.mm · input_x11.cpp",
+        channels: ["all", "control"],
+        desc: "Ubuntu 24.04 Wayland 走官方 ConnectToEIS (libei) 绕过旧 D-Bus 在 150% 缩放下的双重缩放盲区，实测左上/中心/右下 0.000 误差；macOS CGEvent 支持像素滚轮及双击/三击连击计数；断连自动释放所有按键防卡键。"
+      },
+      decode: {
+        title: "⑥ 低延迟解码 & 原生 YUV 零转换",
+        badge: "T009 重点加速段",
+        files: "src/codec/decoder.cpp · src/core/session_viewer.cpp",
+        channels: ["all", "media"],
+        desc: "直出原生 NV12 / YUV420P 给 OpenGL Shader，省去 CPU sws_scale 整帧转换。T009 将通过数据驱动消除 GPU→CPU 同步回读造成的 41.5ms/11.7ms 延迟墙，并引入帧缓冲复用减少每帧 12MB 堆分配。"
+      },
+      render: {
+        title: "⑦ OpenGL GPU 单光标视图",
+        badge: "Retina 物理像素对齐 · 单光标",
+        files: "src/ui/video_widget.cpp · src/core/cursor_visibility.hpp · src/ui/viewer_window.cpp",
+        channels: ["all", "media", "control"],
+        desc: "OpenGL 3.3 Core Shader 在 GPU 上直接完成 NV12/YUV420P→RGB 渲染，并与鼠标输入共用对齐到物理像素的视口（归一化误差 < 1e-6）。鼠标进入画面自动隐藏本地光标，进入黑边/离窗/失焦立即恢复；状态栏实时显示编解码与输入后端。"
+      },
+      office: {
+        title: "⑧ 办公协同（快捷键 / 剪贴板 / 文件直传）",
+        badge: "Bulk 实测 18.1 MB/s",
+        files: "src/core/office_keys.cpp · clipboard_sync.cpp · file_transfer.cpp · file_transfer_ui.cpp",
+        channels: ["all", "control", "bulk"],
+        desc: "跨平台 Cmd↔Ctrl 智能映射且松键/失焦/切开关严格防卡键；双向文本与 PNG 剪贴板基于 SHA-256 + origin_id 防死循环（≤256KiB 走 Control，大图走 Bulk）；拖拽文件走 Bulk 64KiB 分片 + SHA-256 校验 + 防路径穿越与符号链接攻击。"
+      }
+    };
+
+    const CHANNEL_PIPES = {
+      all: ["media", "control", "bulk"],
+      discovery: [],
+      media: ["media"],
+      control: ["control"],
+      bulk: ["bulk"]
+    };
+
+    let activeChannel = "all";
+    let activeNode = "render";
+
+    function updateArch() {
+      document.querySelectorAll("#channel-tabs .tab-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.channel === activeChannel);
+      });
+      document.querySelectorAll(".node-btn").forEach(btn => {
+        const id = btn.dataset.node;
+        const inChannel = NODES[id].channels.includes(activeChannel);
+        btn.classList.toggle("dim", !inChannel);
+        btn.classList.toggle("selected", id === activeNode);
+      });
+      ["media", "control", "bulk"].forEach(p => {
+        document.getElementById("pipe-" + p).style.opacity = CHANNEL_PIPES[activeChannel].includes(p) ? "1" : "0.2";
+      });
+      const cur = NODES[activeNode];
+      document.getElementById("insp-title").textContent = cur.title;
+      document.getElementById("insp-badge").textContent = cur.badge;
+      document.getElementById("insp-files").textContent = cur.files;
+      document.getElementById("insp-desc").textContent = cur.desc;
+    }
+
+    document.querySelectorAll("#channel-tabs .tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeChannel = btn.dataset.channel;
+        if (!NODES[activeNode].channels.includes(activeChannel)) {
+          activeNode = Object.keys(NODES).find(k => NODES[k].channels.includes(activeChannel)) || activeNode;
+        }
+        updateArch();
+      });
+    });
+
+    document.querySelectorAll(".node-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeNode = btn.dataset.node;
+        updateArch();
+      });
+    });
+    updateArch();
+
+    // Performance simulator
+    const SCALE_MAX_MS = 80;
+    const PRESETS = {
+      r008_mac: {
+        dim4k: "3840×2160 (Ubuntu 4K → Mac)",
+        dimOpt: "2560×1440 (办公 2K · 1:1 逻辑)",
+        optRes: false, optDec: false, optIdle: false,
+        base: { cap: 14.0, enc: 6.5, net: 3.5, dec: 41.5, ren: 4.5 },
+        resScale: { cap: 0.48, enc: 0.55, net: 0.7, dec: 0.46, ren: 0.5 },
+        decFastMs: { raw: 7.5, scaled: 3.6 }
+      },
+      r008_ubu: {
+        dim4k: "3420×2224 (Mac Retina → Ubuntu)",
+        dimOpt: "2214×1440 (办公 2K · GPU 缩放)",
+        optRes: false, optDec: false, optIdle: false,
+        base: { cap: 8.5, enc: 12.0, net: 3.5, dec: 11.7, ren: 5.5 },
+        resScale: { cap: 0.35, enc: 0.45, net: 0.68, dec: 0.48, ren: 0.48 },
+        decFastMs: { raw: 4.5, scaled: 2.3 }
+      },
+      t009_2k: {
+        dim4k: "3840×2160 (原画 4K)",
+        dimOpt: "2560×1440 (办公 2K · 推荐)",
+        optRes: true, optDec: true, optIdle: true,
+        base: { cap: 14.0, enc: 6.5, net: 3.5, dec: 41.5, ren: 4.5 },
+        resScale: { cap: 0.45, enc: 0.52, net: 0.7, dec: 0.46, ren: 0.48 },
+        decFastMs: { raw: 7.5, scaled: 3.6 }
+      },
+      t009_1080: {
+        dim4k: "3420×2224 (原画 Retina)",
+        dimOpt: "1920×1080 (流畅 1080p)",
+        optRes: true, optDec: true, optIdle: true,
+        base: { cap: 8.5, enc: 12.0, net: 3.5, dec: 11.7, ren: 5.5 },
+        resScale: { cap: 0.28, enc: 0.36, net: 0.6, dec: 0.35, ren: 0.38 },
+        decFastMs: { raw: 4.5, scaled: 1.8 }
+      }
+    };
+
+    const STAGE_META = [
+      { key: "cap", label: "① 采集 & 色彩转换", color: "var(--c1)" },
+      { key: "enc", label: "② H.264 硬件编码", color: "var(--c2)" },
+      { key: "net", label: "③ 局域网传输 (RTT/2)", color: "var(--c3)" },
+      { key: "dec", label: "④ 解码 & 内存拷贝", color: "var(--c4)" },
+      { key: "ren", label: "⑤ OpenGL 上传渲染", color: "var(--c5)" }
+    ];
+
+    let activePreset = "r008_mac";
+    const elRes = document.getElementById("opt-res");
+    const elDec = document.getElementById("opt-dec");
+    const elIdle = document.getElementById("opt-idle");
+
+    function loadPreset(key) {
+      activePreset = key;
+      const p = PRESETS[key];
+      elRes.checked = p.optRes;
+      elDec.checked = p.optDec;
+      elIdle.checked = p.optIdle;
+      renderPerf();
+    }
+
+    function renderPerf() {
+      document.querySelectorAll("#presets .tab-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.preset === activePreset);
+      });
+      const p = PRESETS[activePreset];
+      const useRes = elRes.checked;
+      const useDec = elDec.checked;
+      const useIdle = elIdle.checked;
+
+      const vals = {
+        cap: +(p.base.cap * (useRes ? p.resScale.cap : 1)).toFixed(1),
+        enc: +(p.base.enc * (useRes ? p.resScale.enc : 1)).toFixed(1),
+        net: +(p.base.net * (useRes ? p.resScale.net : 1)).toFixed(1),
+        dec: +(useDec ? (useRes ? p.decFastMs.scaled : p.decFastMs.raw) : (p.base.dec * (useRes ? p.resScale.dec : 1))).toFixed(1),
+        ren: +(p.base.ren * (useRes ? p.resScale.ren : 1)).toFixed(1)
+      };
+
+      const total = +(vals.cap + vals.enc + vals.net + vals.dec + vals.ren).toFixed(1);
+      const bottleneckMs = Math.max(vals.cap + vals.enc, vals.dec + vals.ren, vals.dec);
+      const fps = Math.min(60, Math.max(12, Math.round(1000 / Math.max(16.67, bottleneckMs))));
+
+      let maxStage = STAGE_META[0];
+      for (const s of STAGE_META) {
+        if (vals[s.key] > vals[maxStage.key]) maxStage = s;
+      }
+
+      document.getElementById("stream-dim").textContent = useRes ? p.dimOpt : p.dim4k;
+      STAGE_META.forEach(s => {
+        document.getElementById("seg-" + s.key).style.width = Math.min(100, (vals[s.key] / SCALE_MAX_MS) * 100) + "%";
+      });
+
+      document.getElementById("stage-list").innerHTML = STAGE_META.map(s => {
+        const ms = vals[s.key];
+        const w = Math.min(100, (ms / 45) * 100);
+        return `
+          <div class="stage-row">
+            <span class="swatch" style="background:${s.color}"></span>
+            <span class="stage-name">${s.label}</span>
+            <div class="mini-track"><div class="mini-fill" style="width:${w}%;background:${s.color}"></div></div>
+            <span class="stage-val mono">${ms.toFixed(1)} ms</span>
+          </div>
+        `;
+      }).join("");
+
+      const fpsEl = document.getElementById("kpi-fps");
+      fpsEl.textContent = fps + " fps";
+      fpsEl.style.color = fps >= 50 ? "var(--success)" : (fps >= 30 ? "var(--warning)" : "var(--danger)");
+
+      document.getElementById("kpi-total").textContent = total.toFixed(1) + " ms";
+      document.getElementById("kpi-bottleneck").textContent = `${maxStage.label.slice(2)} (${vals[maxStage.key]} ms)`;
+
+      const spikeEl = document.getElementById("kpi-spike");
+      spikeEl.textContent = useIdle ? "0 ms 无卡顿" : "+95 ms 重建卡顿";
+      spikeEl.style.color = useIdle ? "var(--success)" : "var(--danger)";
+    }
+
+    document.querySelectorAll("#presets .tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => loadPreset(btn.dataset.preset));
+    });
+    [elRes, elDec, elIdle].forEach(el => el.addEventListener("change", renderPerf));
+    loadPreset("r008_mac");
+  </script>
+</body>
+</html>

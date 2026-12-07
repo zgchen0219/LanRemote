@@ -1,0 +1,211 @@
+name: Release Multi-Platform Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (leave empty to build artifacts only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: macOS Apple Silicon (15+)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install cmake ninja pkg-config qt ffmpeg openssl@3 spdlog nlohmann-json python
+
+      - name: Build and run CTest
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLANREMOTE_BUILD_GUI=ON \
+            -DLANREMOTE_BUILD_TESTS=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake --build build-ci -j4
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build-ci --output-on-failure
+
+      - name: Package macOS app and DMG
+        env:
+          LANREMOTE_MACOS_DEPLOYMENT_TARGET: '15.0'
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        run: |
+          ./packaging/macos/package_macos.sh
+          codesign --verify --deep --strict dist/LanRemote.app
+          plutil -lint dist/LanRemote.app/Contents/Info.plist
+          dist/LanRemote.app/Contents/MacOS/lanremote --version
+          hdiutil verify dist/LanRemote-*-macos-arm64.dmg
+          ls -lh dist/
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanremote-macos-arm64
+          path: dist/LanRemote-*-macos-arm64.dmg
+          if-no-files-found: error
+
+  build-ubuntu:
+    name: Ubuntu ${{ matrix.distro }} (amd64)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: '24.04'
+            runner: ubuntu-24.04
+          - distro: '22.04'
+            runner: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          base_pkgs=(
+            build-essential cmake ninja-build pkg-config python3-venv ca-certificates
+            qt6-base-dev qt6-qpa-plugins qt6-wayland libgl1-mesa-dev
+            libavcodec-dev libavutil-dev libswscale-dev libssl-dev libspdlog-dev nlohmann-json3-dev
+            libasio-dev libgtest-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+            libpipewire-0.3-dev libdbus-1-dev libva-dev libdrm-dev pipewire xdg-desktop-portal
+            dpkg-dev desktop-file-utils
+          )
+          optional_pkgs=(libqt6opengl6-dev libei-dev)
+          for pkg in "${optional_pkgs[@]}"; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              base_pkgs+=("$pkg")
+            fi
+          done
+          sudo apt-get install -y --no-install-recommends "${base_pkgs[@]}"
+
+      - name: Build, test, and package DEB
+        env:
+          QT_QPA_PLATFORM: offscreen
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        run: |
+          ./packaging/linux/build_ubuntu.sh
+          ./packaging/linux/package_deb.sh
+          deb_src="$(ls dist/lanremote_*_amd64.deb | head -n 1)"
+          deb_dst="${deb_src/_amd64.deb/_ubuntu${{ matrix.distro }}_amd64.deb}"
+          mv "$deb_src" "$deb_dst"
+          dpkg-deb -I "$deb_dst"
+          if [[ "${{ matrix.distro }}" == "22.04" ]]; then
+            cmake_bin=$(sed -n 's/^CMAKE_COMMAND:INTERNAL=//p' build-ubuntu/CMakeCache.txt)
+            ctest_bin="$(dirname -- "$cmake_bin")/ctest"
+            "$cmake_bin" -S server -B build-signal -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE
+            "$cmake_bin" --build build-signal -j2
+            "$ctest_bin" --test-dir build-signal --output-on-failure
+            cp build-signal/lanremote-signal dist/lanremote-signal-linux-amd64
+            chmod +x dist/lanremote-signal-linux-amd64
+            ldd dist/lanremote-signal-linux-amd64
+          fi
+          ls -lh dist/
+
+      - name: Upload Ubuntu DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanremote-ubuntu-${{ matrix.distro }}-amd64
+          path: dist/lanremote_*_ubuntu${{ matrix.distro }}_amd64.deb
+          if-no-files-found: error
+
+      - name: Upload signal server artifact
+        if: matrix.distro == '22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanremote-signal-linux-amd64
+          path: dist/lanremote-signal-linux-amd64
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos-arm64, build-ubuntu]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release bundle and checksums
+        run: |
+          cp scripts/update_lanremote.sh release-assets/update_lanremote.sh
+          cp scripts/deploy_signal_server.sh release-assets/deploy_signal_server.sh
+          cp packaging/server/lanremote-signal.service release-assets/lanremote-signal.service
+          chmod +x release-assets/update_lanremote.sh release-assets/deploy_signal_server.sh
+          (
+            cd release-assets
+            sha256sum LanRemote-*.dmg lanremote_*.deb lanremote-signal-linux-amd64 \
+              lanremote-signal.service update_lanremote.sh deploy_signal_server.sh > SHA256SUMS.txt
+          )
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanremote-all-platforms
+          path: release-assets/
+
+      - name: Publish to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if [[ -z "$tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          cat > release_notes.md <<'EOF'
+          ## LanRemote 多平台安装包
+
+          - **macOS (Apple Silicon M1–M4，兼容 macOS 15+)**: `LanRemote-*-macos-arm64.dmg`
+          - **Ubuntu 24.04 (amd64)**: `lanremote_*_ubuntu24.04_amd64.deb`
+          - **Ubuntu 22.04 (amd64)**: `lanremote_*_ubuntu22.04_amd64.deb`
+          - **自建信令服务端 (Linux amd64，静态链接 OpenSSL Crypto，常驻 < 2 MB)**: `lanremote-signal-linux-amd64` + `lanremote-signal.service`
+
+          ### 客户端一键安装 / 更新（Mac & Ubuntu）
+          直接下载并运行 `update_lanremote.sh` 即可（公开仓库无需登录 GitHub；若触发 API 限流可选配 `gh auth login` 或 `GITHUB_TOKEN`）：
+          ```bash
+          # 首次部署（交互提示输入你的信令服务器公网 IP 与 PSK；也可通过 --signal-server 传入）
+          ./update_lanremote.sh
+
+          # 后续直接从 GitHub 拉取升级（自动保留本机 wan_config.json 与信任设备）
+          ./update_lanremote.sh
+          ```
+
+          ### 信令服务端首次部署 / 后续拉取更新（Linux amd64）
+          ```bash
+          # 首次部署（必须输入该服务器公网 IP；自动生成 0600 PSK 与 16MB/5% CPU 硬隔离 systemd 服务）
+          sudo ./deploy_signal_server.sh --public-ip <YOUR_SERVER_PUBLIC_IP>
+
+          # 后续直接从 GitHub 拉取升级（自动沿用已有 PSK 与配置）
+          sudo ./deploy_signal_server.sh
+          ```
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* \
+              --title "LanRemote $tag" \
+              --notes-file release_notes.md
+          fi

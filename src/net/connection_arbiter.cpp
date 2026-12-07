@@ -1,0 +1,294 @@
+#include "net/connection_arbiter.hpp"
+
+#include "core/session_viewer.hpp"
+#include "net/nat_puncher.hpp"
+#include "net/network_utils.hpp"
+#include "net/quic_transport.hpp"
+#include "net/signal_client.hpp"
+#include "net/transport.hpp"
+#include "net/trust_store.hpp"
+
+#include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace lanremote {
+namespace {
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+std::string fingerprintHex(const signal::Fingerprint& fingerprint) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string result;
+    result.reserve(64);
+    for (const auto byte : fingerprint) {
+        result.push_back(hex[byte >> 4]);
+        result.push_back(hex[byte & 15]);
+    }
+    return result;
+}
+
+class WanAttempt : public std::enable_shared_from_this<WanAttempt> {
+public:
+    WanAttempt(asio::io_context& io, SignalClient& signal, NatPuncher& puncher, QuicEndpoint& endpoint,
+               const ConnectionTarget& target)
+        : timer_(io), client_(signal), puncher_(puncher), endpoint_(endpoint) {
+        if (!target.expectedFingerprint.empty()) {
+            const auto expected = normalizeFingerprint(target.expectedFingerprint);
+            if (!signal::parseFingerprint(expected, target_.fingerprint)) throw std::invalid_argument("Invalid WAN fingerprint");
+            target_.kind = signal::Target::Kind::Full;
+        } else {
+            if (!signal::parseShortId(target.shortId, target_.shortId)) throw std::invalid_argument("Invalid WAN device ID");
+            target_.kind = signal::Target::Kind::Short;
+        }
+    }
+
+    void start() {
+        client_.setCommandHandler([weak = weak_from_this()](const auto& command) {
+            if (const auto self = weak.lock()) self->command(command);
+        });
+        client_.setDialErrorHandler([weak = weak_from_this()](auto, auto reason) {
+            if (const auto self = weak.lock()) self->finish({}, NatPuncher::failureName(NatPuncher::dialFailure(reason)));
+        });
+        client_.start();
+        dial();
+    }
+
+    void release(bool cancelled) {
+        timer_.cancel();
+        client_.setCommandHandler({});
+        client_.setDialErrorHandler({});
+        if (cancelled) {
+            if (cancelQuic_) cancelQuic_();
+            if (ownsPunch_) puncher_.cancel();
+        }
+    }
+
+    PreboundChannels wait(std::stop_token stop) {
+        std::unique_lock lock(mutex_);
+        if (!changed_.wait_until(lock, stop, Clock::now() + 10s, [&] { return done_; }) || stop.stop_requested()) {
+            result_.cancel();
+            done_ = true;
+            throw std::runtime_error(stop.stop_requested() ? "WAN attempt cancelled" : "WAN handshake timed out");
+        }
+        if (!result_.control) throw std::runtime_error(failure_);
+        return std::move(result_);
+    }
+
+private:
+    void dial() {
+        if (client_.dial(target_)) return;
+        const auto status = client_.snapshot();
+        if (status.suspected_proxy_interference) {
+            finish({}, "ProxyInterference");
+            return;
+        }
+        if (Clock::now() - startedAt_ >= 4s && !status.v4_online && !status.v6_online) {
+            finish({}, NatPuncher::failureName(PunchFailure::SignalUnreachable));
+            return;
+        }
+        timer_.expires_after(50ms);
+        timer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            if (!error) {
+                if (const auto self = weak.lock()) self->dial();
+            }
+        });
+    }
+
+    void command(const signal::PunchCommand& command) {
+        if (ownsPunch_) return;
+        if ((target_.kind == signal::Target::Kind::Full && target_.fingerprint != command.peer) ||
+            (target_.kind == signal::Target::Kind::Short && target_.shortId != signal::shortId(command.peer))) return;
+        const auto fingerprint = fingerprintHex(command.peer);
+        ownsPunch_ = puncher_.start(command, client_.snapshot().nat_type,
+            [weak = weak_from_this(), fingerprint](PunchResult result) {
+                if (const auto self = weak.lock()) {
+                    if (!result.ok) {
+                        self->finish({}, NatPuncher::failureName(result.failure_reason));
+                        return;
+                    }
+                    self->cancelQuic_ = self->endpoint_.connect(result.remote_endpoint, fingerprint,
+                        [weak](PreboundChannels channels, std::string error) {
+                            if (const auto attempt = weak.lock()) attempt->finish(std::move(channels), std::move(error));
+                            else channels.cancel();
+                        });
+                }
+            });
+        if (!ownsPunch_) finish({}, "WAN puncher is already busy");
+    }
+
+    void finish(PreboundChannels channels, std::string failure) {
+        {
+            std::lock_guard lock(mutex_);
+            if (done_) {
+                channels.cancel();
+                return;
+            }
+            result_ = std::move(channels);
+            failure_ = std::move(failure);
+            done_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    asio::steady_timer timer_;
+    SignalClient& client_;
+    NatPuncher& puncher_;
+    QuicEndpoint& endpoint_;
+    Clock::time_point startedAt_{Clock::now()};
+    signal::Target target_{};
+    QuicEndpoint::Cancel cancelQuic_;
+    bool ownsPunch_{};
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    bool done_{};
+    PreboundChannels result_;
+    std::string failure_;
+};
+
+} // namespace
+
+ConnectionArbiter::ConnectionArbiter(const TlsContext& identity, WanConnect wan)
+    : identity_(identity), wan_(std::move(wan)) {}
+
+ConnectionSelection ConnectionArbiter::connect(const ConnectionTarget& target, std::stop_token stop) const {
+    const bool useWan = wan_ && target.allowWan && target.mode != ConnectionMode::LanOnly;
+    std::vector<LanCandidate> lan;
+    if (target.mode != ConnectionMode::WanOnly) {
+        std::ranges::copy_if(target.lan, std::back_inserter(lan), [&](const auto& address) {
+            return address.port && !address.host.empty() &&
+                (!useWan || address.discovered || isLocalLanPeer(address.host));
+        });
+    }
+    if (lan.empty() && !useWan) throw std::invalid_argument("No eligible LAN or WAN path");
+
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::atomic<bool> winnerClaimed{};
+    std::stop_source cancelLan, cancelWan;
+    ConnectionSelection winner;
+    std::string failure;
+    unsigned pending = static_cast<unsigned>(!lan.empty()) + static_cast<unsigned>(useWan);
+    const std::stop_callback cancel(stop, [&] {
+        cancelLan.request_stop();
+        cancelWan.request_stop();
+        changed.notify_all();
+    });
+
+    const auto complete = [&](ConnectionSelection selection, std::string error, std::stop_source& loser) {
+        bool unclaimed = false;
+        if (selection.channels.control && !stop.stop_requested() &&
+            winnerClaimed.compare_exchange_strong(unclaimed, true)) {
+            loser.request_stop();
+            std::lock_guard lock(mutex);
+            winner = std::move(selection);
+            --pending;
+        } else {
+            selection.channels.cancel();
+            std::lock_guard lock(mutex);
+            if (!error.empty()) failure = std::move(error);
+            --pending;
+        }
+        changed.notify_all();
+    };
+
+    std::jthread lanWorker;
+    std::jthread wanWorker;
+    try {
+        if (!lan.empty()) {
+            lanWorker = std::jthread([&] {
+                const auto token = cancelLan.get_token();
+                std::string error;
+                for (const auto& candidate : lan) {
+                    if (token.stop_requested()) break;
+                    try {
+                        TlsClient client(identity_);
+                        std::shared_ptr<IChannel> channel = client.connect(candidate.host, candidate.port,
+                                                                           target.expectedFingerprint, token);
+                        complete({{std::move(channel), {}, {}}, candidate}, {}, cancelWan);
+                        return;
+                    } catch (const std::exception& problem) {
+                        error = problem.what();
+                    }
+                }
+                complete({}, std::move(error), cancelWan);
+            });
+        }
+        if (useWan) {
+            wanWorker = std::jthread([&] {
+                const auto token = cancelWan.get_token();
+                if (!lan.empty()) {
+                    std::unique_lock lock(mutex);
+                    changed.wait_for(lock, token, 200ms, [&] { return winnerClaimed.load(); });
+                }
+                if (token.stop_requested()) {
+                    complete({}, {}, cancelLan);
+                    return;
+                }
+                try {
+                    complete({wan_(target, token), {}}, {}, cancelLan);
+                } catch (const std::exception& problem) {
+                    complete({}, problem.what(), cancelLan);
+                }
+            });
+        }
+    } catch (...) {
+        cancelLan.request_stop();
+        cancelWan.request_stop();
+        throw;
+    }
+
+    {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, stop, [&] { return winner.channels.control || pending == 0; });
+    }
+    cancelLan.request_stop();
+    cancelWan.request_stop();
+    if (lanWorker.joinable()) lanWorker.join();
+    if (wanWorker.joinable()) wanWorker.join();
+    if (stop.stop_requested()) {
+        winner.channels.cancel();
+        throw std::runtime_error("Connection race cancelled");
+    }
+    if (!winner.channels.control) throw std::runtime_error(failure.empty() ? "No transport connected" : failure);
+    return winner;
+}
+
+void ConnectionArbiter::connectViewer(SessionViewer& viewer, ViewerOptions options, const ConnectionTarget& target,
+                                      std::stop_token stop) const {
+    auto selected = connect(target, stop);
+    if (selected.channels.control->transportKind() == TransportKind::LanTls) {
+        options.host = selected.lan.host;
+        options.port = selected.lan.port;
+    } else if (options.host.empty()) {
+        options.host = selected.channels.control->remoteEndpoint();
+    }
+    options.expected_fingerprint = target.expectedFingerprint;
+    viewer.connect(std::move(options), std::move(selected.channels));
+}
+
+ConnectionArbiter::WanConnect ConnectionArbiter::signaledQuic(asio::io_context& io, SignalClient& client,
+                                                              NatPuncher& puncher, QuicEndpoint& quic) {
+    return [&io, &client, &puncher, &quic](const ConnectionTarget& target, std::stop_token stop) {
+        if (io.get_executor().running_in_this_thread()) throw std::logic_error("WAN dial on the event thread");
+        auto attempt = std::make_shared<WanAttempt>(io, client, puncher, quic, target);
+        asio::post(io, [attempt] { attempt->start(); });
+        try {
+            auto result = attempt->wait(stop);
+            asio::post(io, [attempt] { attempt->release(false); });
+            return result;
+        } catch (...) {
+            asio::post(io, [attempt] { attempt->release(true); });
+            throw;
+        }
+    };
+}
+
+} // namespace lanremote

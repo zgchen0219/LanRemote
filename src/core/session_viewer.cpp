@@ -1,0 +1,789 @@
+#include "core/session_viewer.hpp"
+
+#include "codec/decoder.hpp"
+#include "core/session_protocol.hpp"
+#include "core/frame_pacing.hpp"
+#include "core/office_channels.hpp"
+#include "net/trust_store.hpp"
+#include "net/transport.hpp"
+
+#include <condition_variable>
+#include <cstdlib>
+#include <atomic>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#include <spdlog/spdlog.h>
+
+namespace lanremote {
+namespace {
+
+using namespace session;
+using Clock = std::chrono::steady_clock;
+using Connection = std::shared_ptr<IChannel>;
+
+class ViewerConnection : public std::enable_shared_from_this<ViewerConnection> {
+public:
+    ViewerConnection(const TlsContext& identity, TrustStore& trust, const ViewerCallbacks& callbacks,
+                     OfficeOptions options)
+        : identity_(identity), trust_(trust), callbacks_(callbacks), officeOptions_(std::move(options)) {}
+
+    OsType remoteOs() const noexcept { return remoteOs_.load(); }
+
+    std::shared_ptr<OfficeChannels> office() {
+        std::lock_guard lock(mutex_);
+        return office_;
+    }
+
+    void setClipboardEnabled(bool enabled) {
+        std::lock_guard lock(mutex_);
+        officeOptions_.clipboard_enabled = enabled;
+        if (office_) {
+            office_->setClipboardEnabled(enabled);
+        }
+    }
+
+    void rememberDisplaySelection(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height) {
+        std::lock_guard lock(mutex_);
+        lastDisplaySelection_ = DisplaySelection{id, bitrate_kbps, max_fps, max_width, max_height};
+    }
+
+    void run(const ViewerOptions& options, PreboundChannels bound, std::stop_token stop) {
+        const auto cleanupChannels = [&] {
+            const auto [control, media] = connections();
+            if (const auto channels = office()) {
+                channels->close();
+            }
+            if (media) {
+                media->close();
+            }
+            if (control) {
+                control->close();
+            }
+            std::lock_guard lock(mutex_);
+            office_.reset();
+            media_.reset();
+            control_.reset();
+            connected_ = false;
+        };
+
+        auto activeBound = std::move(bound);
+        bool firstPass = true;
+        while (!stop.stop_requested()) {
+            try {
+                if (firstPass) {
+                    firstPass = false;
+                    connect(options, activeBound, stop, false);
+                    activeBound = {};
+                }
+                decodeLoop(stop);
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    setFinished(error.what());
+                }
+            } catch (...) {
+                setFinished("Viewer failed");
+            }
+            cleanupChannels();
+            activeBound.cancel();
+            activeBound = {};
+
+            const bool canReconnect = !stop.stop_requested() && connectedOnce_ &&
+                transport_kind_ != TransportKind::LanTls && !lastServerFp_.empty() &&
+                trust_.contains(lastServerFp_) && static_cast<bool>(options.reconnect_connector) &&
+                options.reconnect_window.count() > 0;
+            if (!canReconnect) {
+                break;
+            }
+
+            const auto deadline = Clock::now() + options.reconnect_window;
+            int attempt = 0;
+            bool recovered = false;
+            while (!stop.stop_requested() && Clock::now() < deadline) {
+                std::chrono::milliseconds delay{1000};
+                if (!options.reconnect_backoffs.empty()) {
+                    const auto idx = std::min<std::size_t>(static_cast<std::size_t>(attempt),
+                                                           options.reconnect_backoffs.size() - 1);
+                    delay = options.reconnect_backoffs[idx];
+                }
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+                if (remaining <= 0ms) {
+                    break;
+                }
+                const auto sleepFor = std::min(delay, remaining);
+                {
+                    std::unique_lock lock(mutex_);
+                    if (ready_.wait_for(lock, stop, sleepFor, [&] { return stop.stop_requested(); })) {
+                        break;
+                    }
+                }
+                if (stop.stop_requested() || Clock::now() >= deadline) {
+                    break;
+                }
+                ++attempt;
+                if (callbacks_.onReconnecting) {
+                    try {
+                        callbacks_.onReconnecting(attempt, "网络波动，正在重连…");
+                    } catch (const std::exception& error) {
+                        spdlog::warn("Viewer reconnect status callback failed: {}", error.what());
+                    }
+                }
+                try {
+                    auto nextChannels = options.reconnect_connector(stop);
+                    if (stop.stop_requested()) {
+                        nextChannels.cancel();
+                        break;
+                    }
+                    if (!validPreboundChannels(nextChannels)) {
+                        nextChannels.cancel();
+                        continue;
+                    }
+                    {
+                        std::lock_guard lock(mutex_);
+                        finished_ = false;
+                        connected_ = false;
+                        awaitingKey_ = true;
+                        nextVideoSequence_.reset();
+                        mediaQueue_.clear();
+                        reason_.clear();
+                    }
+                    ViewerOptions retryOptions = options;
+                    retryOptions.pin.clear();
+                    retryOptions.expected_fingerprint = lastServerFp_;
+                    if (retryOptions.host.empty() && nextChannels.control) {
+                        retryOptions.host = nextChannels.control->remoteEndpoint();
+                    }
+                    connect(retryOptions, nextChannels, stop, true);
+                    recovered = true;
+                    break;
+                } catch (const std::exception& error) {
+                    if (!stop.stop_requested()) {
+                        std::lock_guard lock(mutex_);
+                        reason_ = error.what();
+                    }
+                    cleanupChannels();
+                } catch (...) {
+                    cleanupChannels();
+                }
+            }
+            if (!recovered) {
+                break;
+            }
+        }
+        setFinished("Disconnected");
+        cleanupChannels();
+        activeBound.cancel();
+        if (callbacks_.onDisconnected) {
+            try {
+                callbacks_.onDisconnected(reason_);
+            } catch (const std::exception& error) {
+                spdlog::warn("Viewer disconnect callback failed: {}", error.what());
+            } catch (...) {
+                spdlog::warn("Viewer disconnect callback failed");
+            }
+        }
+    }
+
+    void setFinished(std::string reason) {
+        Connection control;
+        Connection media;
+        {
+            std::lock_guard lock(mutex_);
+            if (finished_) {
+                return;
+            }
+            finished_ = true;
+            reason_ = std::move(reason);
+            if (!connected_) {
+                control = control_;
+                media = media_;
+            }
+        }
+        if (media) {
+            media->cancel();
+        }
+        if (control) {
+            control->cancel();
+        }
+        ready_.notify_all();
+    }
+
+    bool send(Packet packet, bool required = false) {
+        Connection control;
+        {
+            std::lock_guard lock(mutex_);
+            if (finished_ || !connected_) {
+                return false;
+            }
+            control = control_;
+        }
+        const bool queued = control && control->trySendPacket(std::move(packet));
+        if (!queued && required) {
+            setFinished("Control send queue is unavailable");
+        }
+        return queued;
+    }
+
+private:
+    std::pair<Connection, Connection> connections() {
+        std::lock_guard lock(mutex_);
+        return {control_, media_};
+    }
+
+    void keep(Connection connection, bool control) {
+        {
+            std::lock_guard lock(mutex_);
+            if (!finished_) {
+                (control ? control_ : media_) = std::move(connection);
+                return;
+            }
+        }
+        connection->cancel();
+        throw std::runtime_error("Connection cancelled");
+    }
+
+    void connect(const ViewerOptions& options, const PreboundChannels& bound, std::stop_token stop, bool reconnecting) {
+        const auto connectTls = [&](std::string_view fingerprint) -> Connection {
+            TlsClient client(identity_);
+            return client.connect(options.host, options.port, fingerprint, stop);
+        };
+        auto control = bound.control ? bound.control : connectTls(options.expected_fingerprint);
+        keep(control, true);
+
+        const auto serverFp = control->getPeerFingerprintSha256();
+        if (bound.control && !options.expected_fingerprint.empty() &&
+            !constantTimeEquals(serverFp, normalizeFingerprint(options.expected_fingerprint))) {
+            throw std::runtime_error("Peer fingerprint mismatch");
+        }
+        const auto kind = control->transportKind();
+        const bool wan = kind != TransportKind::LanTls;
+        const auto viewerFp = identity_.getCertFingerprintSha256();
+        const auto peerName = options.peer_name.empty() ? options.host : options.peer_name;
+        const bool known = trust_.contains(serverFp);
+        if (options.pin.empty() && !known) {
+            throw std::runtime_error("A PIN is required for an unknown certificate");
+        }
+        const Json hello{{"channel", "control"}, {"session_id", ""}, {"device_name", options.device_name},
+                         {"os", osName(options.os)}};
+        std::optional<Json> challenge;
+        const auto readChallenge = [&] {
+            const auto first = control->recvPacket(handshakeTimeout);
+            if (!first) {
+                throw std::runtime_error("Host did not respond to authentication");
+            }
+            if (first->header.type == MsgType::AuthResult) {
+                throw std::runtime_error(decodeJson(*first).value("reason", "Authentication was denied"));
+            }
+            if (first->header.type != MsgType::AuthChallenge) {
+                throw std::runtime_error("Unexpected session message");
+            }
+            return decodeJson(*first);
+        };
+        if (!known && options.expected_fingerprint.empty()) {
+            // An arbitrated LAN Control socket still has the Host's short
+            // ChannelHello deadline. Reconnect only the winning LAN path.
+            const bool reconnectLan = !wan && !bound.media && !bound.bulk;
+            if (wan) {
+                auto pending = hello;
+                pending["pending_trust"] = true;
+                control->sendPacket(makeJsonPacket(MsgType::ChannelHello, 0, pending));
+                challenge = readChallenge();
+            } else if (reconnectLan) {
+                // Reconnect after a human decision so LAN Host timeout behavior stays unchanged.
+                control->cancel();
+            }
+            if (!callbacks_.onVerifyPeerFingerprint || !callbacks_.onVerifyPeerFingerprint(serverFp, peerName)) {
+                throw std::runtime_error("Certificate fingerprint was declined");
+            }
+            if (stop.stop_requested()) {
+                return;
+            }
+            if (reconnectLan) {
+                control = connectTls(serverFp);
+                keep(control, true);
+            }
+        }
+        if (stop.stop_requested()) {
+            return;
+        }
+
+        const bool reconnect = options.pin.empty();
+        const bool remember = known || (callbacks_.onRememberPeer ? callbacks_.onRememberPeer() : options.remember_peer);
+        control->sendPacket(makeJsonPacket(MsgType::ChannelHello, 0, hello));
+        if (!challenge) {
+            challenge = readChallenge();
+        }
+        const auto nonce = challenge->at("nonce_hex").get<std::string>();
+        static_cast<void>(challenge->at("salt_hex").get<std::string>());
+        const auto hmac = reconnect ? std::string{} : computeAuthHmac(options.pin, nonce, serverFp, viewerFp);
+        control->sendPacket(makeJsonPacket(MsgType::AuthResponse, 0,
+            {{"hmac_hex", hmac}, {"client_fingerprint", viewerFp}, {"trusted_reconnect", reconnect},
+             {"remember_peer", remember}}));
+        const auto auth = expect(*control, MsgType::AuthResult);
+        if (!auth.at("ok").get<bool>()) {
+            throw std::runtime_error(auth.value("reason", "Authentication was denied"));
+        }
+        const bool cursorOffload = auth.value("cursor_offload", false);
+        if (callbacks_.onCursorOffload) {
+            callbacks_.onCursorOffload(cursorOffload, auth.value("cursor_embedded", !cursorOffload));
+        }
+        const auto sessionId = auth.at("session_id").get<std::string>();
+        remoteOs_ = parseOs(auth.value("host_os", "unknown"));
+        input_backend_ = auth.value("input_backend", "");
+        transport_kind_ = kind;
+        remote_app_version_ = auth.value("app_version", "");
+        std::vector<DisplayInfo> displays;
+        for (const auto& display : auth.at("displays")) {
+            displays.push_back(readDisplay(display));
+        }
+        if (sessionId.empty() || displays.empty()) {
+            throw std::runtime_error("Host returned incomplete session information");
+        }
+
+        const auto media = bound.media ? bound.media : connectTls(serverFp);
+        keep(media, false);
+        if (!bound.media) {
+            media->sendPacket(makeJsonPacket(MsgType::ChannelHello, 0,
+                {{"channel", "media"}, {"session_id", sessionId}, {"device_name", options.device_name},
+                 {"os", osName(options.os)}}));
+        }
+        if (remember) {
+            trust_.remember(serverFp, peerName);
+        }
+        std::shared_ptr<OfficeChannels> channels;
+        {
+            std::lock_guard lock(mutex_);
+            channels = std::make_shared<OfficeChannels>(control, officeOptions_);
+            office_ = channels;
+        }
+        const auto weak = weak_from_this();
+        const auto closed = [weak](std::string reason) {
+            if (const auto self = weak.lock()) {
+                self->setFinished(reason.empty() ? "Host closed the connection" : std::move(reason));
+            }
+        };
+        control->startAsync([weak](Packet packet) {
+            if (const auto self = weak.lock()) {
+                self->controlPacket(std::move(packet));
+            }
+        }, closed);
+        media->startAsync([weak](Packet packet) {
+            if (const auto self = weak.lock()) {
+                self->mediaPacket(std::move(packet));
+            }
+        }, closed);
+
+        if (auth.value("bulk", false) && !stop.stop_requested()) {
+            try {
+                const auto bulk = bound.bulk ? bound.bulk : connectTls(serverFp);
+                if (!bound.bulk) {
+                    bulk->sendPacket(makeJsonPacket(MsgType::ChannelHello, 0,
+                        {{"channel", "bulk"}, {"session_id", sessionId}, {"device_name", options.device_name},
+                         {"os", osName(options.os)}}));
+                }
+                channels->attachBulk(bulk);
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    spdlog::warn("Bulk channel unavailable: {}", error.what());
+                }
+            }
+        }
+
+        {
+            std::lock_guard lock(mutex_);
+            if (finished_) {
+                return;
+            }
+            connected_ = true;
+            connectedOnce_ = true;
+            lastServerFp_ = serverFp;
+        }
+        if (reconnecting && callbacks_.onReconnecting) {
+            try {
+                callbacks_.onReconnecting(0, "已恢复连接");
+            } catch (const std::exception& error) {
+                spdlog::warn("Viewer reconnect recovered callback failed: {}", error.what());
+            }
+        }
+        if (callbacks_.onConnected) {
+            callbacks_.onConnected(std::move(displays));
+        }
+        if (reconnecting) {
+            std::optional<DisplaySelection> selection;
+            {
+                std::lock_guard lock(mutex_);
+                selection = lastDisplaySelection_;
+            }
+            if (selection) {
+                send(makeJsonPacket(MsgType::SelectDisplay, 0,
+                    {{"display_id", selection->id}, {"bitrate_kbps", selection->bitrate_kbps},
+                     {"max_fps", selection->max_fps}, {"max_width", selection->max_width},
+                     {"max_height", selection->max_height}}));
+            }
+        }
+    }
+
+    void controlPacket(Packet packet) {
+        try {
+            if (packet.header.type == MsgType::ClipboardSync) {
+                if (const auto channels = office()) {
+                    channels->receiveClipboard(packet, ChannelType::Control);
+                }
+            } else if (packet.header.type == MsgType::Pong) {
+                const auto sent = decodeHeartbeat(packet.payload);
+                const auto arrived = monotonicUs();
+                std::lock_guard lock(mutex_);
+                if (sent == lastPing_ && sent <= arrived) {
+                    rtt_ = static_cast<double>(arrived - sent) / 1000.0;
+                }
+            } else if (packet.header.type == MsgType::CursorShape) {
+                auto shape = decodeCursorShape(packet.payload);
+                if (callbacks_.onCursorShape) {
+                    callbacks_.onCursorShape(std::move(shape));
+                }
+            } else if (packet.header.type == MsgType::SelectDisplay) {
+                const auto display = decodeJson(packet);
+                std::lock_guard lock(mutex_);
+                backend_ = display.value("encoder_backend", "");
+            }
+        } catch (const std::exception& error) {
+            spdlog::debug("Viewer control message ignored: {}", error.what());
+        }
+    }
+
+    void mediaPacket(Packet packet) {
+        if (packet.header.type != MsgType::VideoFrame) {
+            return;
+        }
+        bool needKey{};
+        {
+            std::lock_guard lock(mutex_);
+            if (finished_) {
+                return;
+            }
+            bytesReceived_ += packet.payload.size();
+            constexpr std::size_t queueLimit = 8;
+            if (mediaQueue_.size() >= queueLimit ||
+                (nextVideoSequence_ && *nextVideoSequence_ != packet.header.seq_or_ts)) {
+                mediaQueue_.clear();
+                awaitingKey_ = true;
+            }
+            nextVideoSequence_ = packet.header.seq_or_ts + 1;
+            const bool key = packet.payload.size() >= 18 && packet.payload[16] == 1;
+            if (!awaitingKey_ || key) {
+                awaitingKey_ = false;
+                mediaQueue_.push_back(std::move(packet));
+            } else {
+                needKey = shouldRequestKey();
+            }
+        }
+        if (needKey) {
+            send(makePacket(MsgType::RequestIdr, 0, {}));
+        }
+        ready_.notify_one();
+    }
+
+    // Called with mutex_ held so queue drops and decode failures share one retry limit.
+    bool shouldRequestKey() {
+        const auto now = Clock::now();
+        if (lastKeyRequest_ && now - *lastKeyRequest_ < 500ms) {
+            return false;
+        }
+        lastKeyRequest_ = now;
+        return true;
+    }
+
+    void decodeLoop(std::stop_token stop) {
+        Decoder decoder(std::nullopt);
+        std::string_view loggedDecoder;
+        auto intervalStart = Clock::now();
+        auto nextPing = intervalStart;
+        std::size_t rendered{};
+        const bool diagnostics = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
+        std::optional<Clock::time_point> previousFrame;
+        std::vector<double> frameIntervals;
+        while (!stop.stop_requested()) {
+            std::optional<Packet> packet;
+            std::optional<ViewerStats> stats;
+            bool ping{};
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait_until(lock, nextPing, [&] { return finished_ || !mediaQueue_.empty(); });
+                if (finished_) {
+                    break;
+                }
+                const auto now = Clock::now();
+                ping = now >= nextPing;
+                if (ping) {
+                    if (now - intervalStart >= 1s) {
+                        const auto seconds = std::chrono::duration<double>(now - intervalStart).count();
+                        stats = ViewerStats{rtt_, static_cast<double>(rendered) / seconds,
+                            static_cast<double>(bytesReceived_) * 8.0 / 1000.0 / seconds, backend_, input_backend_,
+                            loggedDecoder.empty() ? std::string{} : std::string(loggedDecoder),
+                            transport_kind_, 0.0, remote_app_version_};
+                        bytesReceived_ = 0;
+                        rendered = 0;
+                        intervalStart = now;
+                    }
+                    nextPing = now + 1s;
+                }
+                if (!mediaQueue_.empty()) {
+                    packet = std::move(mediaQueue_.front());
+                    mediaQueue_.pop_front();
+                }
+            }
+            if (ping) {
+                sendPing();
+            }
+            if (stats && transport_kind_ != TransportKind::LanTls) {
+                const auto [control, media] = connections();
+                stats->loss_rate = media->metrics().loss_rate;
+                const auto transportRtt = control->metrics().smoothed_rtt_ms;
+                if (transportRtt > 0.0) {
+                    stats->rtt_ms = transportRtt;
+                }
+            }
+            if (stats && diagnostics && !frameIntervals.empty()) {
+                const auto [p50, p95, p99, maximum] = summarizeFrameIntervals(frameIntervals);
+                spdlog::info("Receiver {:.1f} fps RTT {:.2f} ms frame intervals P50 {:.2f} P95 {:.2f} P99 {:.2f} Max {:.2f} ms",
+                             stats->fps, stats->rtt_ms, p50, p95, p99, maximum);
+                frameIntervals.clear();
+            }
+            if (stats && callbacks_.onStats) {
+                callbacks_.onStats(std::move(*stats));
+            }
+            if (packet) {
+                try {
+                    for (auto& frame : decoder.decode(decodeVideoFrame(packet->payload))) {
+                        if (loggedDecoder != decoder.backendName()) {
+                            loggedDecoder = decoder.backendName();
+                            spdlog::info("H.264 decoder backend: {}", loggedDecoder);
+                        }
+                        if (diagnostics) {
+                            const auto now = Clock::now();
+                            if (previousFrame) {
+                                frameIntervals.push_back(std::chrono::duration<double, std::milli>(now - *previousFrame).count());
+                            }
+                            previousFrame = now;
+                        }
+                        ++rendered;
+                        if (callbacks_.onFrame) {
+                            callbacks_.onFrame(std::move(frame));
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    spdlog::debug("Viewer decode failed: {}", error.what());
+                    bool request;
+                    {
+                        std::lock_guard lock(mutex_);
+                        while (!mediaQueue_.empty() && (mediaQueue_.front().payload.size() < 18 ||
+                                                        mediaQueue_.front().payload[16] != 1)) {
+                            mediaQueue_.pop_front();
+                        }
+                        awaitingKey_ = mediaQueue_.empty();
+                        request = awaitingKey_ && shouldRequestKey();
+                    }
+                    if (request) {
+                        send(makePacket(MsgType::RequestIdr, 0, {}));
+                    }
+                }
+            }
+        }
+    }
+
+    void sendPing() {
+        const auto timestamp = monotonicUs();
+        {
+            std::lock_guard lock(mutex_);
+            lastPing_ = timestamp;
+        }
+        const auto heartbeat = encodeHeartbeat(timestamp);
+        send(makePacket(MsgType::Ping, 0, {heartbeat.begin(), heartbeat.end()}));
+    }
+
+    struct DisplaySelection {
+        std::uint32_t id{};
+        int bitrate_kbps{};
+        int max_fps{};
+        int max_width{};
+        int max_height{};
+    };
+
+    const TlsContext& identity_;
+    TrustStore& trust_;
+    const ViewerCallbacks& callbacks_;
+    OfficeOptions officeOptions_;
+    std::shared_ptr<OfficeChannels> office_;
+    std::atomic<OsType> remoteOs_{OsType::Unknown};
+    std::mutex mutex_;
+    std::condition_variable_any ready_;
+    Connection control_;
+    Connection media_;
+    std::deque<Packet> mediaQueue_;
+    std::optional<std::uint32_t> nextVideoSequence_;
+    std::optional<Clock::time_point> lastKeyRequest_;
+    std::optional<DisplaySelection> lastDisplaySelection_;
+    bool awaitingKey_{true};
+    std::string reason_;
+    std::string lastServerFp_;
+    std::string backend_;
+    std::string input_backend_;
+    TransportKind transport_kind_{TransportKind::LanTls};
+    std::string remote_app_version_;
+    std::size_t bytesReceived_{};
+    std::uint64_t lastPing_{};
+    double rtt_{};
+    bool connected_{};
+    bool connectedOnce_{};
+    bool finished_{};
+};
+
+} // namespace
+
+struct SessionViewer::Impl {
+    Impl(const TlsContext& tls, TrustStore& peers, ViewerCallbacks actions)
+        : identity(tls), trust(peers), callbacks(std::move(actions)) {}
+
+    std::shared_ptr<ViewerConnection> connection() const {
+        std::lock_guard lock(mutex);
+        return current;
+    }
+
+    const TlsContext& identity;
+    TrustStore& trust;
+    ViewerCallbacks callbacks;
+    OfficeOptions officeOptions;
+    mutable std::mutex mutex;
+    std::shared_ptr<ViewerConnection> current;
+    std::jthread worker;
+};
+
+SessionViewer::SessionViewer(const TlsContext& identity, TrustStore& trust, ViewerCallbacks callbacks)
+    : impl_(std::make_unique<Impl>(identity, trust, std::move(callbacks))) {}
+
+SessionViewer::~SessionViewer() { disconnect(); }
+
+void SessionViewer::connect(ViewerOptions options) {
+    connect(std::move(options), {});
+}
+
+void SessionViewer::connect(ViewerOptions options, PreboundChannels channels) {
+    const bool usingPrebound = channels.control || channels.media || channels.bulk;
+    const bool needsEndpoint = !usingPrebound || (channels.control && !channels.bulk &&
+        channels.control->transportKind() == TransportKind::LanTls) || !channels.media;
+    if ((usingPrebound && !validPreboundChannels(channels)) ||
+        (needsEndpoint && (options.host.empty() || options.port == 0)) ||
+        (!options.pin.empty() && !isPin(options.pin))) {
+        throw std::invalid_argument("Invalid viewer endpoint or six-digit PIN");
+    }
+    disconnect();
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->worker.joinable()) {
+        throw std::logic_error("Cannot reconnect from a Viewer callback");
+    }
+    auto optionsForOffice = impl_->officeOptions;
+    optionsForOffice.on_transfer = impl_->callbacks.onTransferProgress;
+    auto state = std::make_shared<ViewerConnection>(impl_->identity, impl_->trust, impl_->callbacks,
+                                                    std::move(optionsForOffice));
+    impl_->worker = std::jthread([state, options = std::move(options), channels = std::move(channels)]
+                                 (std::stop_token stop) {
+        state->run(options, channels, stop);
+    });
+    impl_->current = std::move(state);
+}
+
+void SessionViewer::disconnect() {
+    std::jthread stopping;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->worker.joinable()) {
+            return;
+        }
+        impl_->worker.request_stop();
+        impl_->current->setFinished("Disconnected");
+        if (impl_->worker.get_id() == std::this_thread::get_id()) {
+            return;
+        }
+        stopping = std::move(impl_->worker);
+        impl_->current.reset();
+    }
+}
+
+void SessionViewer::sendMouseEvent(const MouseEvent& event) {
+    if (const auto state = impl_->connection()) {
+        const bool required = event.event_kind == MouseEventKind::ButtonDown || event.event_kind == MouseEventKind::ButtonUp;
+        state->send(makePacket(MsgType::MouseEvent, 0, encodeMouseEvent(event)), required);
+    }
+}
+
+void SessionViewer::sendKeyEvent(const KeyEvent& event) {
+    if (const auto state = impl_->connection()) {
+        state->send(makePacket(MsgType::KeyEvent, 0, encodeKeyEvent(event)), true);
+    }
+}
+
+void SessionViewer::requestIdr() {
+    if (const auto state = impl_->connection()) {
+        state->send(makePacket(MsgType::RequestIdr, 0, {}));
+    }
+}
+
+void SessionViewer::selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height) {
+    if (const auto state = impl_->connection()) {
+        state->rememberDisplaySelection(id, bitrate_kbps, max_fps, max_width, max_height);
+        state->send(makeJsonPacket(MsgType::SelectDisplay, 0,
+            {{"display_id", id}, {"bitrate_kbps", bitrate_kbps}, {"max_fps", max_fps},
+             {"max_width", max_width}, {"max_height", max_height}}));
+    }
+}
+
+OsType SessionViewer::remoteOs() const noexcept {
+    const auto state = impl_->connection();
+    return state ? state->remoteOs() : OsType::Unknown;
+}
+
+void SessionViewer::setClipboard(IClipboard* clipboard) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->officeOptions.clipboard = clipboard;
+}
+
+void SessionViewer::setDownloadDirectory(std::filesystem::path directory) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->officeOptions.download_directory = std::move(directory);
+}
+
+void SessionViewer::setClipboardEnabled(bool enabled) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->officeOptions.clipboard_enabled = enabled;
+    if (impl_->current) {
+        impl_->current->setClipboardEnabled(enabled);
+    }
+}
+
+void SessionViewer::clipboardChanged() {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) {
+            office->publishClipboard();
+        }
+    }
+}
+
+std::string SessionViewer::sendFile(const std::filesystem::path& path, std::string filename) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) {
+            return office->sendFile(path, std::move(filename));
+        }
+    }
+    throw std::runtime_error("No active Host session");
+}
+
+void SessionViewer::cancelFile(std::string_view id) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) {
+            office->cancelFile(id);
+        }
+    }
+}
+
+} // namespace lanremote

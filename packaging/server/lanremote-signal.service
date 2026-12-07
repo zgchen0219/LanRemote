@@ -1,0 +1,28 @@
+[Unit]
+Description=LanRemote UDP signaling service
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=signal.psk:/etc/lanremote/signal.psk
+RuntimeDirectory=lanremote-signal
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m 0600 %d/signal.psk %t/lanremote-signal/signal.psk
+ExecStart=/usr/local/bin/lanremote-signal --psk-file %t/lanremote-signal/signal.psk --allow-v4-only
+MemoryHigh=12M
+MemoryMax=16M
+MemorySwapMax=0
+CPUQuota=5%
+CPUWeight=10
+Nice=19
+IOSchedulingClass=idle
+TasksMax=4
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
