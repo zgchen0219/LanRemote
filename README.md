@@ -273,8 +273,8 @@ chmod +x deploy_signal_server.sh
 # 2. 首次部署（必须输入当前服务器的公网 IP，仅以 0600 保存在本机 /etc/lanremote/deploy.conf）
 sudo ./deploy_signal_server.sh --public-ip <YOUR_SERVER_PUBLIC_IP>
 
-# 3. 查看本机自动生成的 64 位共享密钥 PSK（复制到各客户端「公网信令设置」中）
-sudo cat /etc/lanremote/signal.psk
+# 3. 导出 64 位十六进制共享密钥 PSK（文件本身为 32 字节原始二进制，请勿直接 cat）
+sudo od -An -tx1 -v /etc/lanremote/signal.psk | tr -d ' \n'; echo
 ```
 
 ### 步骤 2B：其他架构（如 ARM64）从源码编译部署
@@ -288,8 +288,8 @@ git clone https://github.com/zgchen0219/LanRemote.git
 cd LanRemote
 sudo ./scripts/deploy_signal_server.sh --from-source --public-ip <YOUR_SERVER_PUBLIC_IP>
 
-# 3. 查看生成的 64 位共享密钥 PSK
-sudo cat /etc/lanremote/signal.psk
+# 3. 导出生成的 64 位十六进制共享密钥 PSK
+sudo od -An -tx1 -v /etc/lanremote/signal.psk | tr -d ' \n'; echo
 ```
 
 ### 步骤 3：验证、升级与卸载
@@ -334,7 +334,7 @@ ctest --test-dir build-headless --output-on-failure
 3. 首次连接时两端核对**完整 SHA-256 证书指纹（TOFU）**并输入 6 位 PIN，确认后建议勾选记住设备，后续免重输指纹。
 
 ### 2. 公网 P2P 首次配对与自检
-1. **填写公网信令**：若安装脚本阶段跳过了配置，可在两端主窗口「公网信令设置」中填入 `<YOUR_SERVER_PUBLIC_IP>` 与服务端 `/etc/lanremote/signal.psk` 中的 64 位 PSK，并开启公网模式。
+1. **填写公网信令**：若安装脚本阶段跳过了配置，可在两端主窗口「公网信令设置」中填入 `<YOUR_SERVER_PUBLIC_IP>` 与服务端导出的 64 位十六进制 PSK（在服务端执行 `sudo od -An -tx1 -v /etc/lanremote/signal.psk | tr -d ' \n'; echo`），并开启公网模式。
 2. **安全配对（默认选项 A）**：
    - 推荐先在局域网配对并信任设备；之后离开局域网，在主控端输入被控端主窗口显示的**公网短 ID**（`XXX-XXX-XXXX`）或**设备名片**（`lanremote://wan/...`）即可自动 P2P 直连。
    - 若首次就需跨公网配对陌生设备，可在被控端临时勾选「临时允许陌生设备凭 6 位 PIN 从公网连入」，配对并信任后再取消勾选。

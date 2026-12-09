@@ -205,15 +205,15 @@ else
     new_service="$workdir/lanremote-signal.service"
 fi
 
-# 创建 0700 目录与 0600 密钥（若已存在则绝不覆盖）
+# 创建 0700 目录与 0600 密钥（严格 32 字节原始二进制；若已存在则绝不覆盖）
 install -d -m 0700 "$CONF_DIR"
 if [[ ! -f "$PSK_FILE" ]]; then
     command -v openssl >/dev/null || fail "首次生成 PSK 需要 openssl。"
     umask 077
-    openssl rand -hex 32 > "$PSK_FILE.tmp"
+    openssl rand 32 > "$PSK_FILE.tmp"
     chmod 0600 "$PSK_FILE.tmp"
     mv "$PSK_FILE.tmp" "$PSK_FILE"
-    printf '已首次生成私有密钥（0600）：%s\n' "$PSK_FILE"
+    printf '已首次生成 32 字节原始私有密钥（0600）：%s\n' "$PSK_FILE"
 else
     chmod 0600 "$PSK_FILE"
     printf '已保留既有私有密钥：%s\n' "$PSK_FILE"
@@ -249,5 +249,6 @@ systemctl show -p ActiveState -p MainPID -p MemoryCurrent -p MemoryMax lanremote
 printf '\n请确保云服务器安全组/防火墙已放行入方向 UDP 17891 与 17892。\n'
 printf '客户端「公网信令设置」填写：\n'
 printf '  - 信令服务器地址: %s\n' "$PUBLIC_IP"
-printf '  - 共享密钥 PSK  : 在本机执行 sudo cat %s 复制（绝不提交到 Git）\n' "$PSK_FILE"
+printf '  - 共享密钥 PSK  : 在本机执行以下命令导出 64 位十六进制后复制（绝不提交到 Git）：\n'
+printf "      sudo od -An -tx1 -v %s | tr -d ' \\n'; echo\n" "$PSK_FILE"
 printf '后续升级只需直接重新运行：sudo ./deploy_signal_server.sh\n'
