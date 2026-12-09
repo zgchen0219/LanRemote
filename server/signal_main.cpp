@@ -15,9 +15,16 @@ bool parsePort(std::string_view text, std::uint16_t& port) {
     return error == std::errc{} && end == text.data() + text.size() && port != 0;
 }
 
+template<class T>
+bool parseUnsigned(std::string_view text, T& out, T maxValue) {
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
+    return error == std::errc{} && end == text.data() + text.size() && out <= maxValue;
+}
+
 int usage() {
     std::fputs("Usage: lanremote-signal --psk-file PATH [--port PORT] [--aux-port PORT] "
-               "[--bind-v4 ADDRESS] [--bind-v6 ADDRESS] [--allow-v4-only]\n", stderr);
+               "[--bind-v4 ADDRESS] [--bind-v6 ADDRESS] [--allow-v4-only] "
+               "[--relay-kbps KBPS] [--relay-max-sessions COUNT]\n", stderr);
     return 2;
 }
 }
@@ -40,6 +47,11 @@ int main(int argc, char** argv) {
             if (!parsePort(argv[i], options.port)) return usage();
         } else if (option == "--aux-port") {
             if (!parsePort(argv[i], options.auxPort)) return usage();
+        } else if (option == "--relay-kbps") {
+            if (!parseUnsigned<std::uint32_t>(argv[i], options.relayKbps, 1000000)) return usage();
+        } else if (option == "--relay-max-sessions") {
+            if (!parseUnsigned<std::uint16_t>(argv[i], options.maxRelaySessions,
+                                              static_cast<std::uint16_t>(SignalServer::maxRelayCapacity))) return usage();
         } else return usage();
     }
     if (!keyFile) return usage();

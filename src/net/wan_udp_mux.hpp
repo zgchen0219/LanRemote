@@ -51,6 +51,11 @@ public:
     bool sendV4(const Endpoint& peer, std::span<const std::uint8_t> packet);
     bool sendV6(const Endpoint& peer, std::span<const std::uint8_t> packet);
     bool send(const Endpoint& peer, std::span<const std::uint8_t> packet);
+    Endpoint registerRelayRoute(const Endpoint& serverEndpoint, const signal::RelayId& sessionId,
+                                const signal::RelayToken& token);
+    void unregisterRelayRoute(const Endpoint& virtualEndpoint);
+    bool isRelayEndpoint(const Endpoint& peer) const;
+    bool sendRelayBind(const Endpoint& virtualEndpoint);
     void setSignalHandler(Handler handler);
     void setPunchHandler(Handler handler);
     void setQuicHandler(Handler handler);

@@ -444,5 +444,109 @@ TEST(WanUdpMux, EphemeralV6FallsBackWhenMatchingPortIsOccupied) {
     EXPECT_NE(mux.localPortV6(), 0u);
 }
 
+TEST(SignalServer, RelaySessionAuthForwardRateLimitAndExpiry) {
+    Key key{};
+    key[0] = 0x5a;
+    SignalServer server(key);
+    ASSERT_TRUE(server.open({"127.0.0.1", "::1", 0, 0, true, 64, 1}));
+
+    const auto a = device(101);
+    const auto b = device(102);
+    const auto c = device(103);
+    const auto epA = endpoint("198.51.100.10", 40001);
+    const auto epB = endpoint("198.51.100.20", 40002);
+    const auto epC = endpoint("198.51.100.30", 40003);
+    const auto regPayload = encodeRegistration({NatType::Symmetric, 0, 0, {}, 0, {}});
+    ASSERT_TRUE(server.process(epA, false, encode(key, {Op::Register, 0, 1, 1000, a, regPayload.view()}).view(), 1000, 100)[0].destination);
+    ASSERT_TRUE(server.process(epB, false, encode(key, {Op::Register, 0, 1, 1000, b, regPayload.view()}).view(), 1000, 100)[0].destination);
+    ASSERT_TRUE(server.process(epC, false, encode(key, {Op::Register, 0, 1, 1000, c, regPayload.view()}).view(), 1000, 100)[0].destination);
+
+    const auto targetB = encodeTarget({Target::Kind::Full, b, {}});
+    const auto replies = server.process(epA, false, encode(key, {Op::RelayReq, 0, 2, 1000, a, targetB.view()}).view(), 1000, 200);
+    ASSERT_EQ(replies[0].destination, epA);
+    ASSERT_EQ(replies[1].destination, epB);
+    EXPECT_EQ(server.relaySessionCount(200), 1u);
+
+    Message msgA, msgB;
+    ASSERT_TRUE(decode(key, replies[0].data.view(), 1000, msgA));
+    ASSERT_TRUE(decode(key, replies[1].data.view(), 1000, msgB));
+    ASSERT_EQ(msgA.op, Op::RelayReady);
+    ASSERT_EQ(msgB.op, Op::RelayReady);
+    RelayGrant grantA, grantB;
+    ASSERT_TRUE(decodeRelayGrant(msgA.payload, grantA));
+    ASSERT_TRUE(decodeRelayGrant(msgB.payload, grantB));
+    EXPECT_EQ(grantA.peer, b);
+    EXPECT_EQ(grantB.peer, a);
+    EXPECT_EQ(grantA.sessionId, grantB.sessionId);
+    EXPECT_NE(grantA.token, grantB.token);
+    EXPECT_EQ(grantA.role, 1u);
+    EXPECT_EQ(grantB.role, 2u);
+    EXPECT_EQ(grantA.maxKbps, 64u);
+
+    // Second distinct pair hits maxRelaySessions=1 -> RelayBusy.
+    const auto busy = server.process(epC, false, encode(key, {Op::RelayReq, 0, 2, 1000, c, targetB.view()}).view(), 1000, 210);
+    Message busyMsg;
+    ASSERT_TRUE(decode(key, busy[0].data.view(), 1000, busyMsg));
+    EXPECT_EQ(busyMsg.op, Op::DialErr);
+    EXPECT_EQ(busyMsg.payload[0], static_cast<std::uint8_t>(DialError::RelayBusy));
+
+    auto makeRelayPacket = [&](const RelayId& sid, const RelayToken& tok, std::uint8_t firstByte, std::size_t payloadLen) {
+        std::vector<std::uint8_t> pkt(relayHeaderSize + payloadLen, 0xaa);
+        pkt[0] = relayMagic;
+        std::ranges::copy(sid, pkt.begin() + 1);
+        std::ranges::copy(tok, pkt.begin() + 9);
+        if (payloadLen > 0) pkt[relayHeaderSize] = firstByte;
+        return pkt;
+    };
+
+    // Wrong token and non-QUIC payloads (< 0x40) must be dropped.
+    auto badTok = grantA.token;
+    badTok[0] ^= 0xff;
+    EXPECT_EQ(server.processRelay(epA, makeRelayPacket(grantA.sessionId, badTok, 0xc0, 32), 220).size, 0u);
+    EXPECT_EQ(server.processRelay(epA, makeRelayPacket(grantA.sessionId, grantA.token, 0x1c, 32), 220).size, 0u);
+
+    // Empty payload bind packet updates endpoint without forwarding.
+    const auto epA2 = endpoint("198.51.100.10", 51111);
+    EXPECT_EQ(server.processRelay(epA2, makeRelayPacket(grantA.sessionId, grantA.token, 0, 0), 230).size, 0u);
+
+    // Valid QUIC datagram A -> B swaps tokenA -> tokenB.
+    const auto fwdAB = server.processRelay(epA2, makeRelayPacket(grantA.sessionId, grantA.token, 0xc0, 64), 240);
+    ASSERT_EQ(fwdAB.destination, epB);
+    ASSERT_EQ(fwdAB.size, relayHeaderSize + 64);
+    EXPECT_TRUE(std::ranges::equal(fwdAB.view().subspan(9, 8), grantB.token));
+
+    // Valid QUIC datagram B -> A goes to A's rebound endpoint epA2 with tokenA.
+    const auto fwdBA = server.processRelay(epB, makeRelayPacket(grantB.sessionId, grantB.token, 0x43, 64), 250);
+    ASSERT_EQ(fwdBA.destination, epA2);
+    ASSERT_EQ(fwdBA.size, relayHeaderSize + 64);
+    EXPECT_TRUE(std::ranges::equal(fwdBA.view().subspan(9, 8), grantA.token));
+
+    // Bandwidth limiter (64 kbps = 8000 B/s, 64 KiB burst): drain burst then verify drop & refill.
+    const auto bigPkt = makeRelayPacket(grantA.sessionId, grantA.token, 0x40, 1200);
+    unsigned forwardedCount = 0;
+    for (int i = 0; i < 80; ++i) {
+        if (server.processRelay(epA2, bigPkt, 250).size > 0) ++forwardedCount;
+    }
+    EXPECT_GT(forwardedCount, 0u);
+    EXPECT_LT(forwardedCount, 80u);
+    // Refill after 1000ms allows forwarding again.
+    EXPECT_GT(server.processRelay(epA2, bigPkt, 1250).size, 0u);
+
+    // Idle expiry after 30 seconds drops packets and frees slot.
+    EXPECT_EQ(server.relaySessionCount(31251), 0u);
+    EXPECT_EQ(server.processRelay(epA2, bigPkt, 31251).size, 0u);
+
+    // Server with relayKbps=0 returns RelayDisabled.
+    SignalServer disabled(key);
+    ASSERT_TRUE(disabled.open({"127.0.0.1", "::1", 0, 0, true, 0, 0}));
+    ASSERT_TRUE(disabled.process(epA, false, encode(key, {Op::Register, 0, 1, 1000, a, regPayload.view()}).view(), 1000, 100)[0].destination);
+    ASSERT_TRUE(disabled.process(epB, false, encode(key, {Op::Register, 0, 1, 1000, b, regPayload.view()}).view(), 1000, 100)[0].destination);
+    const auto dis = disabled.process(epA, false, encode(key, {Op::RelayReq, 0, 2, 1000, a, targetB.view()}).view(), 1000, 200);
+    Message disMsg;
+    ASSERT_TRUE(decode(key, dis[0].data.view(), 1000, disMsg));
+    EXPECT_EQ(disMsg.op, Op::DialErr);
+    EXPECT_EQ(disMsg.payload[0], static_cast<std::uint8_t>(DialError::RelayDisabled));
+}
+
 } // namespace
 } // namespace lanremote

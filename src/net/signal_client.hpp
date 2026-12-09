@@ -31,6 +31,7 @@ struct SignalStatus {
 class SignalClient {
 public:
     using CommandHandler = std::function<void(const signal::PunchCommand&)>;
+    using RelayHandler = std::function<void(const WanUdpMux::Endpoint&, const signal::RelayGrant&)>;
     using DialHandler = std::function<void(std::uint32_t, signal::DialError)>;
 
     // Methods and callbacks are serialized on the WanUdpMux io_context.
@@ -43,8 +44,11 @@ public:
     // Re-register the current source port and wait for a fresh acknowledgement.
     void refresh();
     bool dial(const signal::Target& target);
+    bool requestRelay(const signal::Target& target);
     SignalStatus snapshot() const;
+    WanUdpMux& mux() const;
     void setCommandHandler(CommandHandler callback);
+    void setRelayHandler(RelayHandler callback);
     void setDialErrorHandler(DialHandler callback);
 
 private:

@@ -115,7 +115,7 @@ Datagram encode(const Key& key, const Message& message) {
 
 bool decode(const Key& key, std::span<const std::uint8_t> data, std::uint64_t now, Message& message) {
     if (data.size() < headerSize + minPayload + tagSize || data.size() > maxDatagram ||
-        data[0] != signalMagic || data[1] != 1 || data[2] < 1 || data[2] > 7 || data[3] != 0) return false;
+        data[0] != signalMagic || data[1] != 1 || data[2] < 1 || data[2] > 9 || data[3] != 0) return false;
     const auto timestamp = get(data.subspan(8, 8));
     const auto size = get(data.subspan(48, 2));
     if ((timestamp > now ? timestamp - now : now - timestamp) > 60 ||
@@ -235,6 +235,28 @@ bool decodeCommand(std::span<const std::uint8_t> data, PunchCommand& command) {
     for (unsigned i = 0; i < command.count; ++i) {
         if (!getEndpoint(data.subspan(44 + i * endpointSize), command.endpoints[i])) return false;
     }
+    return true;
+}
+
+Datagram encodeRelayGrant(const RelayGrant& grant) {
+    Datagram out;
+    if (grant.role != 1 && grant.role != 2) return out;
+    std::ranges::copy(grant.peer, out.bytes.begin());
+    std::ranges::copy(grant.sessionId, out.bytes.begin() + 32);
+    std::ranges::copy(grant.token, out.bytes.begin() + 40);
+    out.bytes[48] = grant.role;
+    put(std::span(out.bytes).subspan(49, 4), grant.maxKbps);
+    out.size = 53;
+    return out;
+}
+
+bool decodeRelayGrant(std::span<const std::uint8_t> data, RelayGrant& grant) {
+    if (data.size() < 53 || !padded(data, 53) || (data[48] != 1 && data[48] != 2)) return false;
+    std::copy_n(data.begin(), grant.peer.size(), grant.peer.begin());
+    std::copy_n(data.begin() + 32, grant.sessionId.size(), grant.sessionId.begin());
+    std::copy_n(data.begin() + 40, grant.token.size(), grant.token.begin());
+    grant.role = data[48];
+    grant.maxKbps = static_cast<std::uint32_t>(get(data.subspan(49, 4)));
     return true;
 }
 

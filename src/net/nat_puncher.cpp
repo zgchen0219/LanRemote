@@ -187,7 +187,13 @@ void NatPuncher::cancel() {
 }
 
 PunchFailure NatPuncher::dialFailure(signal::DialError error) {
-    return error == signal::DialError::AmbiguousId ? PunchFailure::AmbiguousId : PunchFailure::TargetOffline;
+    switch (error) {
+    case signal::DialError::TargetOffline: return PunchFailure::TargetOffline;
+    case signal::DialError::AmbiguousId: return PunchFailure::AmbiguousId;
+    case signal::DialError::RelayDisabled: return PunchFailure::RelayDisabled;
+    case signal::DialError::RelayBusy: return PunchFailure::RelayBusy;
+    }
+    return PunchFailure::TargetOffline;
 }
 
 const char* NatPuncher::failureName(PunchFailure failure) {
@@ -199,6 +205,8 @@ const char* NatPuncher::failureName(PunchFailure failure) {
     case PunchFailure::Timeout: return "Timeout";
     case PunchFailure::Cancelled: return "Cancelled";
     case PunchFailure::AmbiguousId: return "AmbiguousId";
+    case PunchFailure::RelayDisabled: return "RelayDisabled";
+    case PunchFailure::RelayBusy: return "RelayBusy";
     }
     return "Unknown";
 }

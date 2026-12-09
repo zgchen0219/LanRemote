@@ -9,7 +9,7 @@
 
 namespace lanremote {
 
-enum class TransportKind : std::uint8_t { LanTls, WanQuicIpv6, WanQuicIpv4 };
+enum class TransportKind : std::uint8_t { LanTls, WanQuicIpv6, WanQuicIpv4, WanQuicRelay };
 
 struct TransportMetrics {
     TransportKind kind{TransportKind::LanTls};

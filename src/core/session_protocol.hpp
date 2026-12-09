@@ -23,6 +23,7 @@ inline const char* transportName(TransportKind kind) {
     case TransportKind::LanTls: return "lan-tls";
     case TransportKind::WanQuicIpv6: return "wan-quic-ipv6";
     case TransportKind::WanQuicIpv4: return "wan-quic-ipv4";
+    case TransportKind::WanQuicRelay: return "wan-quic-relay";
     }
     return "unknown";
 }

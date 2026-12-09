@@ -10,6 +10,7 @@ namespace lanremote::signal {
 inline constexpr std::uint8_t signalMagic = 0x1c;
 inline constexpr std::uint8_t pingMagic = 0x1d;
 inline constexpr std::uint8_t pongMagic = 0x1e;
+inline constexpr std::uint8_t relayMagic = 0x1f;
 inline constexpr std::uint16_t mainPort = 17891;
 inline constexpr std::uint16_t auxiliaryPort = 17892;
 inline constexpr std::size_t headerSize = 50;
@@ -17,16 +18,30 @@ inline constexpr std::size_t tagSize = 16;
 inline constexpr std::size_t minPayload = 22;
 inline constexpr std::size_t maxDatagram = 256;
 inline constexpr std::size_t maxPayload = maxDatagram - headerSize - tagSize;
+inline constexpr std::size_t relayHeaderSize = 17;
+inline constexpr std::size_t maxRelayDatagram = 1500;
 
 using Fingerprint = std::array<std::uint8_t, 32>;
 using Key = std::array<std::uint8_t, 32>;
 using Nonce = std::array<std::uint8_t, 8>;
+using RelayId = std::array<std::uint8_t, 8>;
+using RelayToken = std::array<std::uint8_t, 8>;
 using ShortId = std::array<char, 10>;
 using FormattedId = std::array<char, 13>; // Includes terminating NUL.
 
-enum class Op : std::uint8_t { Register = 1, RegisterAck, NatProbe, NatProbeAck, Dial, PunchCmd, DialErr };
+enum class Op : std::uint8_t {
+    Register = 1,
+    RegisterAck,
+    NatProbe,
+    NatProbeAck,
+    Dial,
+    PunchCmd,
+    DialErr,
+    RelayReq,
+    RelayReady
+};
 enum class NatType : std::uint8_t { Unknown, Open, Cone, Symmetric };
-enum class DialError : std::uint8_t { TargetOffline = 1, AmbiguousId };
+enum class DialError : std::uint8_t { TargetOffline = 1, AmbiguousId, RelayDisabled, RelayBusy };
 
 struct Endpoint {
     std::uint8_t family{}; // 4 or 6, zero means absent
@@ -76,6 +91,14 @@ struct PunchCommand {
     std::array<Endpoint, 6> endpoints{};
 };
 
+struct RelayGrant {
+    Fingerprint peer{};
+    RelayId sessionId{};
+    RelayToken token{};
+    std::uint8_t role{}; // 1 = initiator/viewer, 2 = responder/host
+    std::uint32_t maxKbps{};
+};
+
 inline constexpr std::size_t punchSize = 58;
 using PunchPacket = std::array<std::uint8_t, punchSize>;
 
@@ -89,6 +112,8 @@ Datagram encodeTarget(const Target& target);
 bool decodeTarget(std::span<const std::uint8_t> data, Target& target);
 Datagram encodeCommand(const PunchCommand& command);
 bool decodeCommand(std::span<const std::uint8_t> data, PunchCommand& command);
+Datagram encodeRelayGrant(const RelayGrant& grant);
+bool decodeRelayGrant(std::span<const std::uint8_t> data, RelayGrant& grant);
 
 bool parseFingerprint(std::span<const char> hex, Fingerprint& fingerprint);
 ShortId shortId(const Fingerprint& fingerprint);

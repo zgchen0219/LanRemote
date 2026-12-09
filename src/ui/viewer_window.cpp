@@ -61,6 +61,7 @@ QString pathLabel(TransportKind kind) {
     case TransportKind::LanTls: return QStringLiteral("LAN-TLS");
     case TransportKind::WanQuicIpv6: return QStringLiteral("WAN-IPv6");
     case TransportKind::WanQuicIpv4: return QStringLiteral("WAN-IPv4");
+    case TransportKind::WanQuicRelay: return QStringLiteral("WAN-中继");
     }
     return QStringLiteral("LAN-TLS");
 }

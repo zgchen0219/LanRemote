@@ -4,7 +4,17 @@
 
 namespace lanremote {
 
-enum class PunchFailure { None, TargetOffline, SignalUnreachable, SymmetricNatBlocked, Timeout, Cancelled, AmbiguousId };
+enum class PunchFailure {
+    None,
+    TargetOffline,
+    SignalUnreachable,
+    SymmetricNatBlocked,
+    Timeout,
+    Cancelled,
+    AmbiguousId,
+    RelayDisabled,
+    RelayBusy
+};
 
 struct PunchResult {
     bool ok{};

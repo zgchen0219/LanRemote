@@ -54,7 +54,11 @@ public:
           attachedDeadline_(std::chrono::steady_clock::now() + 10s) {
         const auto primary = std::ranges::find(displays_, true, &DisplayInfo::is_primary);
         settings_.display = primary == displays_.end() ? displays_.front().id : primary->id;
-        if (kind != TransportKind::LanTls) {
+        if (kind == TransportKind::WanQuicRelay) {
+            settings_.bitrate = 3000;
+            settings_.maxWidth = 1920;
+            settings_.maxHeight = 1080;
+        } else if (kind != TransportKind::LanTls) {
             settings_.bitrate = 8000;
             settings_.maxWidth = 2560;
             settings_.maxHeight = 1440;
@@ -488,7 +492,15 @@ private:
         const bool wanMode = kind != TransportKind::LanTls;
         unsigned forcedIdrs{};
         HostIdleScheduler idle(idleConfig_);
-        WanAbrController abr;
+        WanAbrConfig abrConfig;
+        if (kind == TransportKind::WanQuicRelay) {
+            abrConfig.initial_bitrate_kbps = 3000;
+            abrConfig.min_bitrate_kbps = 800;
+            abrConfig.max_bitrate_kbps = 6000;
+            abrConfig.downscale_threshold_kbps = 2000;
+            abrConfig.upscale_threshold_kbps = 4000;
+        }
+        WanAbrController abr(abrConfig);
         std::shared_ptr<IChannel> mediaChannel;
         {
             std::lock_guard lock(stateMutex_);

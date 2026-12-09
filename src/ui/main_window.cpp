@@ -97,7 +97,13 @@ QString connectionReason(const std::string& reason, bool connecting) {
         return MainWindow::tr("无法连接信令 UDP 17891（可能被当前网络拦截）");
     }
     if (lower.contains(QStringLiteral("symmetricnatblocked"))) {
-        return MainWindow::tr("双端对称 NAT 且无 IPv6 无法 P2P 直连");
+        return MainWindow::tr("双端对称 NAT 且无 IPv6 无法 P2P 直连（请确认信令服务端已升级并开启加密中继兜底）");
+    }
+    if (lower.contains(QStringLiteral("relaydisabled"))) {
+        return MainWindow::tr("P2P 直连受阻，且信令服务器未启用加密中继兜底（请升级服务端或去掉 --relay-kbps 0）");
+    }
+    if (lower.contains(QStringLiteral("relaybusy"))) {
+        return MainWindow::tr("P2P 直连受阻，且信令服务器加密中继并发数已满，请稍后再试");
     }
     if (lower.contains(QStringLiteral("ambiguousid"))) {
         return MainWindow::tr("短 ID 存在冲突，请粘贴完整设备名片（含完整指纹）连接。");

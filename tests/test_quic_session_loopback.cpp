@@ -766,6 +766,124 @@ TEST(ConnectionArbiter, DialsWhenAuxiliaryNatProbeIsLost) {
 TEST(ConnectionArbiter, RegistersAgainAndRetriesLostDial) {
     verifySignaledDial(false, true);
 }
+
+TEST(ConnectionArbiter, FallsBackToEncryptedRelayWhenPunchBlocked) {
+    TestDirectory dir;
+    TlsContext hostIdentity(dir.path / "host"), viewerIdentity(dir.path / "viewer");
+    TrustStore hostTrust(dir.path / "host"), viewerTrust(dir.path / "viewer");
+    Capture capture;
+    Input input;
+    SessionHost host(capture, input, hostIdentity, hostTrust);
+    const auto pin = generatePin6();
+    host.setWanAccessPolicy(WanAccessPolicy::TrustedOrPin);
+    host.start(pin, "127.0.0.1", 0);
+
+    const signal::Key signalKey{};
+    signal::SignalServer rendezvous(signalKey);
+    ASSERT_TRUE(rendezvous.open({"127.0.0.1", "::1", 0, 0, true, 8000, 4}));
+    std::jthread signaling([&](std::stop_token stop) {
+        while (!stop.stop_requested() && rendezvous.serveOnce(10)) {}
+    });
+
+    signal::Fingerprint hostFp{}, viewerFp{};
+    ASSERT_TRUE(signal::parseFingerprint(hostIdentity.getCertFingerprintSha256(), hostFp));
+    ASSERT_TRUE(signal::parseFingerprint(viewerIdentity.getCertFingerprintSha256(), viewerFp));
+
+    asio::io_context io;
+    WanUdpMux hostMux(io, 0, asio::ip::address_v4::loopback(), asio::ip::address_v6::loopback());
+    WanUdpMux viewerMux(io, 0, asio::ip::address_v4::loopback(), asio::ip::address_v6::loopback());
+    SignalOptions hostOpts{"127.0.0.1", {}, rendezvous.port(), rendezvous.auxPort(), hostFp, signalKey};
+    SignalOptions viewerOpts{"127.0.0.1", {}, rendezvous.port(), rendezvous.auxPort(), viewerFp, signalKey};
+    SignalClient hostSignal(io, hostMux, hostOpts);
+    SignalClient viewerSignal(io, viewerMux, viewerOpts);
+    NatPuncher viewerPuncher(io, viewerMux, viewerFp);
+
+    // Deliberately drop P2P punch commands on Host to simulate双端对称 NAT / blocked P2P,
+    // while wiring the encrypted relay handler exactly like WanHostRuntime.
+    hostSignal.setCommandHandler([](const auto&) {});
+    hostSignal.setRelayHandler([&](const WanUdpMux::Endpoint& server, const signal::RelayGrant& grant) {
+        if (grant.role != 2) return;
+        const auto virtualPeer = hostMux.registerRelayRoute(server, grant.sessionId, grant.token);
+        hostMux.sendRelayBind(virtualPeer);
+    });
+
+    QuicEndpoint hostQuic(io, hostMux, hostIdentity, {
+        [&](PreboundChannels channels) { host.acceptPreboundSession(std::move(channels)); },
+        [](const QuicEndpoint::Endpoint&) { return std::optional<std::string>{""}; }
+    });
+    QuicEndpoint viewerQuic(io, viewerMux, viewerIdentity);
+    asio::post(io, [&] { hostSignal.start(); });
+
+    LoopThread loop(io);
+    ASSERT_TRUE(waitFor([&] { return hostSignal.snapshot().v4_online; }, 3s));
+
+    ConnectionArbiter arbiter(viewerIdentity,
+        ConnectionArbiter::signaledQuic(io, viewerSignal, viewerPuncher, viewerQuic));
+    ConnectionTarget target;
+    target.expectedFingerprint = hostIdentity.getCertFingerprintSha256();
+    target.mode = ConnectionMode::WanOnly;
+
+    auto selected = arbiter.connect(target);
+    ASSERT_TRUE(selected.channels.control);
+    EXPECT_EQ(selected.channels.control->transportKind(), TransportKind::WanQuicRelay);
+    EXPECT_EQ(selected.channels.control->remoteEndpoint(), "wan-relay");
+
+    std::atomic<unsigned> connected{};
+    std::atomic<unsigned> frames{};
+    ViewerCallbacks callbacks;
+    callbacks.onConnected = [&](const auto&) { ++connected; };
+    callbacks.onFrame = [&](RawVideoFrame) { ++frames; };
+    SessionViewer viewer(viewerIdentity, viewerTrust, std::move(callbacks));
+    ViewerOptions options;
+    options.pin = pin;
+    options.host = selected.channels.control->remoteEndpoint();
+    options.expected_fingerprint = target.expectedFingerprint;
+    viewer.connect(std::move(options), std::move(selected.channels));
+    ASSERT_TRUE(waitFor([&] { return connected == 1 && frames >= 1; }, 6s));
+
+    viewer.disconnect();
+    host.stop();
+}
+
+TEST(ConnectionArbiter, ReportsRelayDisabledWhenP2PBlockedAndRelayOff) {
+    TestDirectory dir;
+    TlsContext hostIdentity(dir.path / "host"), viewerIdentity(dir.path / "viewer");
+    const signal::Key signalKey{};
+    signal::SignalServer rendezvous(signalKey);
+    ASSERT_TRUE(rendezvous.open({"127.0.0.1", "::1", 0, 0, true, 0, 0}));
+    std::jthread signaling([&](std::stop_token stop) {
+        while (!stop.stop_requested() && rendezvous.serveOnce(10)) {}
+    });
+
+    signal::Fingerprint hostFp{}, viewerFp{};
+    ASSERT_TRUE(signal::parseFingerprint(hostIdentity.getCertFingerprintSha256(), hostFp));
+    ASSERT_TRUE(signal::parseFingerprint(viewerIdentity.getCertFingerprintSha256(), viewerFp));
+
+    asio::io_context io;
+    WanUdpMux hostMux(io, 0, asio::ip::address_v4::loopback(), asio::ip::address_v6::loopback());
+    WanUdpMux viewerMux(io, 0, asio::ip::address_v4::loopback(), asio::ip::address_v6::loopback());
+    SignalClient hostSignal(io, hostMux, {"127.0.0.1", {}, rendezvous.port(), rendezvous.auxPort(), hostFp, signalKey});
+    SignalClient viewerSignal(io, viewerMux, {"127.0.0.1", {}, rendezvous.port(), rendezvous.auxPort(), viewerFp, signalKey});
+    NatPuncher viewerPuncher(io, viewerMux, viewerFp);
+    QuicEndpoint viewerQuic(io, viewerMux, viewerIdentity);
+    hostSignal.setCommandHandler([](const auto&) {});
+    asio::post(io, [&] { hostSignal.start(); });
+
+    LoopThread loop(io);
+    ASSERT_TRUE(waitFor([&] { return hostSignal.snapshot().v4_online; }, 3s));
+
+    ConnectionArbiter arbiter(viewerIdentity,
+        ConnectionArbiter::signaledQuic(io, viewerSignal, viewerPuncher, viewerQuic));
+    ConnectionTarget target;
+    target.expectedFingerprint = hostIdentity.getCertFingerprintSha256();
+    target.mode = ConnectionMode::WanOnly;
+    try {
+        static_cast<void>(arbiter.connect(target));
+        FAIL() << "Expected RelayDisabled failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "RelayDisabled");
+    }
+}
 #endif
 
 } // namespace

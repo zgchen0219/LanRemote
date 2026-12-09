@@ -244,7 +244,7 @@ systemctl is-active --quiet lanremote-signal.service || fail "lanremote-signal.s
 printf '\n=== 部署 / 更新完成 ===\n'
 printf '服务器公网 IP : %s\n' "$PUBLIC_IP"
 printf '监听 UDP 端口 : 17891（信令主端口）, 17892（NAT 探测辅端口）\n'
-printf '资源硬上限    : MemoryMax=16M / CPUQuota=5%% / Nice=19（零视频中继）\n'
+printf '资源硬上限    : MemoryMax=24M / CPUQuota=20%% / Nice=19（优先 P2P 直连，仅打洞失败时启加密中继限速 8 Mbps）\n'
 systemctl show -p ActiveState -p MainPID -p MemoryCurrent -p MemoryMax lanremote-signal.service
 printf '\n请确保云服务器安全组/防火墙已放行入方向 UDP 17891 与 17892。\n'
 printf '客户端「公网信令设置」填写：\n'

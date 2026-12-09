@@ -1,10 +1,10 @@
 # LanRemote
 
-LanRemote 是面向局域网及公网 P2P 日常办公的跨平台远程桌面应用。同一个程序既可作为被控端（Host），也可作为主控端（Viewer），支持 **macOS 12.3+（Apple Silicon / Intel）** 和 **Ubuntu 22.04 / 24.04（X11 & Wayland）**，并提供轻量级自建公网信令服务端（Linux systemd，常驻 `< 2 MB`，零音视频中继）。
+LanRemote 是面向局域网及公网的跨平台远程桌面应用。同一个程序既可作为被控端（Host），也可作为主控端（Viewer），支持 **macOS 12.3+（Apple Silicon / Intel）** 和 **Ubuntu 22.04 / 24.04（X11 & Wayland）**，并提供轻量级自建公网信令与加密中继兜底服务端（Linux systemd，常驻 `< 2 MB`，优先局域网与 P2P 直连，仅当双端对称 NAT 无法打洞时自动降级为复用 UDP 17891 的端到端加密中继）。
 
 - **低延迟办公画质**：H.264 硬件编码优先；画面静止时补发清晰帧再降频，适合阅读代码和文档；公网模式内置迟滞 ABR 与 30 秒短断线自动重连。
 - **高效办公互通**：macOS ↔ Ubuntu 的 Cmd/Ctrl 快捷键互通、像素滚轮、多显示器、双向文本/PNG 剪贴板，以及**双向无缝文件拖拽与跨机文件复制粘贴**。
-- **端到端安全**：局域网使用 TLS 1.3，公网 P2P 使用 `picoquic + picotls`；首次连接核对完整 SHA-256 证书指纹（TOFU）+ 六位 PIN，公网默认仅允许已信任设备连入；支持单 Socket 直绑物理网卡绕过代理 TUN（零系统路由修改）。
+- **端到端安全**：局域网使用 TLS 1.3，公网直连与中继兜底均使用 `picoquic + picotls` 端到端加密（中继服务端仅透传密文、不解密任何画面或文件）；首次连接核对完整 SHA-256 证书指纹（TOFU）+ 六位 PIN，公网默认仅允许已信任设备连入；支持单 Socket 直绑物理网卡绕过代理 TUN（零系统路由修改）。
 
 ---
 
@@ -28,7 +28,7 @@ LanRemote 是面向局域网及公网 P2P 日常办公的跨平台远程桌面�
 | **macOS 12.3–14 或 Intel Mac** | 源码编译 + 本地打包 DMG | 按本机系统/依赖 ABI 本地构建 |
 | **Ubuntu 24.04 / 22.04（x86_64，X11 & Wayland）** | GitHub Release 一键脚本（DEB） | 自动解析依赖并安装桌面入口 |
 | **其他 Linux（ARM64 / Debian / 其他 Ubuntu 版本）** | 源码编译 + 打包安装 | 兼容 X11 与 Wayland（可按需关闭 Wayland） |
-| **公网信令服务端（Linux x86_64 + systemd）** | GitHub Release 一键部署脚本 | 静态链接 OpenSSL（仅依赖 glibc 2.35+），`16MB / 5% CPU` 硬隔离 |
+| **公网信令服务端（Linux x86_64 + systemd）** | GitHub Release 一键部署脚本 | 静态链接 OpenSSL（仅依赖 glibc 2.35+），`24MB / 20% CPU` 硬隔离，内置加密中继兜底 |
 | **公网信令服务端（Linux ARM64 等其他架构）** | 仓库内 `--from-source` 编译部署 | 单核最低优先级编译，不干扰同机业务 |
 
 > **说明**：如果只在**同一局域网**内使用，只需部署客户端（第一、二节），无需部署公网信令服务端；如需**跨公网 P2P 直连**，请先按第三节部署一台轻量级信令服务器，再在客户端填入服务器公网 IP 与共享密钥 PSK。
@@ -243,9 +243,9 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir build-x11 --output-on-failure
 
 ---
 
-## 三、Linux 云服务器：自建公网信令服务端完整部署
+## 三、Linux 云服务器：自建公网信令与加密中继服务端完整部署
 
-信令服务端 `lanremote-signal` 仅负责节点注册、撮合与 NAT 探测，**不转发任何视频或文件流量**，由 systemd 限制为 `MemoryMax=16M / CPUQuota=5% / Nice=19`，常驻内存 `< 2 MB`，部署脚本不会修改系统 UFW 或干扰同机其他业务。
+服务端 `lanremote-signal` 负责节点注册、撮合与 NAT 探测；**局域网与 P2P 直连成功时 0 流量经过服务器**，仅当双端对称 NAT 或严苛防火墙导致 P2P 打洞失败时，才自动在**同一个 UDP `17891` 端口**启用端到端 QUIC 加密中继兜底（服务器看不到任何明文内容）。服务由 systemd 隔离为 `MemoryMax=24M / CPUQuota=20% / Nice=19`，默认总中继限速 `8 Mbps`、最多 `4` 路并发（可在 `lanremote-signal.service` 调整 `--relay-kbps` 与 `--relay-max-sessions`，设为 `--relay-kbps 0` 可关闭中继），部署脚本不会修改系统 UFW 或干扰同机其他业务。
 
 ### 步骤 1：放行服务器安全组 / 防火墙端口
 

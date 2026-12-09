@@ -217,7 +217,7 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
                 observed[index] = preClassificationRegister.endpoint;
             }
         } else if (response.op == Op::DialErr && dialRequest.waiting && dialRequest.seq == response.seq &&
-                   response.payload[0] >= 1 && response.payload[0] <= 2) {
+                   response.payload[0] >= 1 && response.payload[0] <= 4) {
             dialRequest.waiting = false;
             if (dialError) dialError(response.seq, static_cast<DialError>(response.payload[0]));
         } else if (response.op == Op::PunchCmd) {
@@ -225,6 +225,11 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
             if (!decodeCommand(response.payload, command) || command.peer == options.fingerprint) return;
             if (dialRequest.seq == response.seq) dialRequest.waiting = false;
             if (onCommand) onCommand(command);
+        } else if (response.op == Op::RelayReady) {
+            RelayGrant grant;
+            if (!decodeRelayGrant(response.payload, grant) || grant.peer == options.fingerprint) return;
+            if (dialRequest.seq == response.seq) dialRequest.waiting = false;
+            if (onRelay) onRelay(source, grant);
         }
     }
 
@@ -249,6 +254,7 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
     Probe preClassificationRegister{};
     Probe dialRequest{};
     CommandHandler onCommand;
+    RelayHandler onRelay;
     DialHandler dialError;
     double rtt{};
     bool proxy{};
@@ -281,8 +287,21 @@ bool SignalClient::dial(const signal::Target& target) {
     if (impl_->online(v6)) return impl_->send(v6.server, signal::Op::Dial, payload.view(), impl_->dialRequest);
     return false;
 }
+
+bool SignalClient::requestRelay(const signal::Target& target) {
+    const auto& v4 = impl_->lanes[0];
+    const auto& v6 = impl_->lanes[1];
+    const auto payload = signal::encodeTarget(target);
+    if (!payload.size) return false;
+    if (impl_->online(v4)) return impl_->send(v4.server, signal::Op::RelayReq, payload.view(), impl_->dialRequest);
+    if (impl_->online(v6)) return impl_->send(v6.server, signal::Op::RelayReq, payload.view(), impl_->dialRequest);
+    return false;
+}
+
 SignalStatus SignalClient::snapshot() const { return impl_->snapshot(); }
+WanUdpMux& SignalClient::mux() const { return impl_->mux; }
 void SignalClient::setCommandHandler(CommandHandler callback) { impl_->onCommand = std::move(callback); }
+void SignalClient::setRelayHandler(RelayHandler callback) { impl_->onRelay = std::move(callback); }
 void SignalClient::setDialErrorHandler(DialHandler callback) { impl_->dialError = std::move(callback); }
 
 } // namespace lanremote

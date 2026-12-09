@@ -135,6 +135,7 @@ struct Connection {
     std::function<void()> wake;
     asio::io_context::executor_type executor;
     std::string fingerprint; // Written on the event thread before publication.
+    Endpoint peerEndpoint;
     std::string peerIp;
     TransportMetrics quality;
     std::deque<LossSample> lossWindow;
@@ -147,9 +148,11 @@ struct Connection {
     bool abort{};
     bool closed{};
 
-    Connection(asio::io_context& io, Endpoint peer, bool outgoing, std::function<void()> notify)
-        : wake(std::move(notify)), executor(io.get_executor()), peerIp(peer.address().to_string()), client(outgoing) {
-        quality.kind = peer.address().is_v6() ? TransportKind::WanQuicIpv6 : TransportKind::WanQuicIpv4;
+    Connection(asio::io_context& io, Endpoint peer, bool relayed, bool outgoing, std::function<void()> notify)
+        : wake(std::move(notify)), executor(io.get_executor()), peerEndpoint(peer),
+          peerIp(relayed ? "wan-relay" : peer.address().to_string()), client(outgoing) {
+        quality.kind = relayed ? TransportKind::WanQuicRelay
+                               : (peer.address().is_v6() ? TransportKind::WanQuicIpv6 : TransportKind::WanQuicIpv4);
         lossWindow.push_back({Clock::now(), 0, 0});
     }
 
@@ -352,6 +355,8 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         picoquic_set_max_half_open_retry_threshold(quic, 4);
         picoquic_set_default_idle_timeout(quic, 15000);
         picoquic_set_default_pmtud_policy(quic, picoquic_pmtud_required);
+        // Leave headroom for the 17-byte encrypted relay header without IP fragmentation.
+        picoquic_set_mtu_max(quic, 1380);
         // Keep enough independent receive credit for Control, Media and Bulk.
         auto tp = *picoquic_get_default_tp(quic);
         tp.initial_max_streams_bidi = 3;
@@ -382,7 +387,8 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
     }
 
     std::shared_ptr<Connection> makeConnection(Endpoint peer, bool client) {
-        return std::make_shared<Connection>(io, peer, client, [weak = weak_from_this()] {
+        const bool relayed = mux.isRelayEndpoint(peer);
+        return std::make_shared<Connection>(io, peer, relayed, client, [weak = weak_from_this()] {
             if (const auto self = weak.lock()) self->wake();
         });
     }
@@ -703,6 +709,9 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
                 session->abort = true;
             }
             if (!live) {
+                if (session->quality.kind == TransportKind::WanQuicRelay) {
+                    mux.unregisterRelayRoute(session->peerEndpoint);
+                }
                 it = sessions.erase(it);
             } else {
                 ++it;

@@ -5,10 +5,13 @@
 #include <asio/ip/v6_only.hpp>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <net/if.h>
+#include <openssl/crypto.h>
 #include <sys/socket.h>
 #include <utility>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -138,14 +141,108 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
                 if (!error && size) {
                     const auto bytes = std::span(lane.buffer).first(size);
                     const auto magic = bytes.front();
-                    Handler handler;
-                    if (magic == signal::signalMagic) handler = self->signalHandler;
-                    else if (magic == signal::pingMagic || magic == signal::pongMagic) handler = self->punchHandler;
-                    else if (magic >= 0x40) handler = self->quicHandler;
-                    if (handler) handler(lane.source, bytes);
+                    if (magic == signal::relayMagic) {
+                        self->receiveRelay(lane.source, bytes);
+                    } else {
+                        Handler handler;
+                        if (magic == signal::signalMagic) handler = self->signalHandler;
+                        else if (magic == signal::pingMagic || magic == signal::pongMagic) handler = self->punchHandler;
+                        else if (magic >= 0x40) handler = self->quicHandler;
+                        if (handler) handler(lane.source, bytes);
+                    }
                 }
                 if (lane.socket.is_open()) self->receive(lane);
             });
+    }
+
+    struct RelayRoute {
+        Endpoint virtualPeer;
+        Endpoint server;
+        signal::RelayId sessionId{};
+        signal::RelayToken token{};
+        std::chrono::steady_clock::time_point lastUsed{};
+    };
+
+    void pruneRelays() {
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(relayRoutes, [&](const RelayRoute& route) {
+            return now - route.lastUsed > std::chrono::seconds(60);
+        });
+    }
+
+    RelayRoute* findRelayByVirtual(const Endpoint& peer) {
+        const auto found = std::ranges::find(relayRoutes, peer, &RelayRoute::virtualPeer);
+        return found == relayRoutes.end() ? nullptr : &*found;
+    }
+
+    const RelayRoute* findRelayByVirtual(const Endpoint& peer) const {
+        const auto found = std::ranges::find(relayRoutes, peer, &RelayRoute::virtualPeer);
+        return found == relayRoutes.end() ? nullptr : &*found;
+    }
+
+    Endpoint registerRelay(const Endpoint& serverEndpoint, const signal::RelayId& sessionId,
+                           const signal::RelayToken& token) {
+        pruneRelays();
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& route : relayRoutes) {
+            if (CRYPTO_memcmp(route.sessionId.data(), sessionId.data(), sessionId.size()) == 0) {
+                route.server = serverEndpoint;
+                route.token = token;
+                route.lastUsed = now;
+                return route.virtualPeer;
+            }
+        }
+        if (relayRoutes.size() >= 16) {
+            const auto oldest = std::ranges::min_element(relayRoutes, {}, &RelayRoute::lastUsed);
+            if (oldest != relayRoutes.end()) relayRoutes.erase(oldest);
+        }
+        Endpoint virtualPeer;
+        for (unsigned attempt = 0; attempt < 64; ++attempt) {
+            const auto slot = nextRelaySlot++;
+            if (nextRelaySlot > 60000) nextRelaySlot = 1;
+            const auto octet = static_cast<unsigned char>(1 + (slot % 250));
+            const auto port = static_cast<std::uint16_t>(10000 + (slot % 50000));
+            const asio::ip::address_v4::bytes_type ip{192, 0, 2, octet};
+            Endpoint candidate{asio::ip::address_v4(ip), port};
+            if (!findRelayByVirtual(candidate)) {
+                virtualPeer = candidate;
+                break;
+            }
+        }
+        relayRoutes.push_back({virtualPeer, serverEndpoint, sessionId, token, now});
+        return virtualPeer;
+    }
+
+    void receiveRelay(const Endpoint& source, std::span<const std::uint8_t> bytes) {
+        if (!quicHandler || bytes.size() <= signal::relayHeaderSize ||
+            bytes.size() > signal::maxRelayDatagram || bytes[signal::relayHeaderSize] < 0x40) {
+            return;
+        }
+        const auto id = bytes.subspan(1, 8);
+        const auto token = bytes.subspan(9, 8);
+        for (auto& route : relayRoutes) {
+            if (route.server == source &&
+                CRYPTO_memcmp(route.sessionId.data(), id.data(), route.sessionId.size()) == 0 &&
+                CRYPTO_memcmp(route.token.data(), token.data(), route.token.size()) == 0) {
+                route.lastUsed = std::chrono::steady_clock::now();
+                quicHandler(route.virtualPeer, bytes.subspan(signal::relayHeaderSize));
+                return;
+            }
+        }
+    }
+
+    bool sendViaRelay(RelayRoute& route, std::span<const std::uint8_t> payload) {
+        if (payload.size() + signal::relayHeaderSize > signal::maxRelayDatagram) return false;
+        std::array<std::uint8_t, signal::maxRelayDatagram> wrapped{};
+        wrapped[0] = signal::relayMagic;
+        std::ranges::copy(route.sessionId, wrapped.begin() + 1);
+        std::ranges::copy(route.token, wrapped.begin() + 9);
+        if (!payload.empty()) {
+            std::copy_n(payload.begin(), payload.size(), wrapped.begin() + signal::relayHeaderSize);
+        }
+        route.lastUsed = std::chrono::steady_clock::now();
+        const auto view = std::span(wrapped).first(signal::relayHeaderSize + payload.size());
+        return route.server.address().is_v4() ? send(v4, route.server, view) : send(v6, route.server, view);
     }
 
     static bool send(Lane& lane, const Endpoint& peer, std::span<const std::uint8_t> packet) {
@@ -166,6 +263,8 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
     Handler signalHandler;
     Handler punchHandler;
     Handler quicHandler;
+    std::vector<RelayRoute> relayRoutes;
+    std::uint16_t nextRelaySlot{1};
 };
 
 WanUdpMux::WanUdpMux(asio::io_context& io, Options options)
@@ -202,7 +301,33 @@ bool WanUdpMux::sendV6(const Endpoint& peer, std::span<const std::uint8_t> packe
     return peer.address().is_v6() && !peer.address().to_v6().is_v4_mapped() && Impl::send(impl_->v6, peer, packet);
 }
 bool WanUdpMux::send(const Endpoint& peer, std::span<const std::uint8_t> packet) {
+    if (auto* route = impl_->findRelayByVirtual(peer)) {
+        return impl_->sendViaRelay(*route, packet);
+    }
     return peer.address().is_v4() ? sendV4(peer, packet) : sendV6(peer, packet);
+}
+
+WanUdpMux::Endpoint WanUdpMux::registerRelayRoute(const Endpoint& serverEndpoint,
+                                                  const signal::RelayId& sessionId,
+                                                  const signal::RelayToken& token) {
+    return impl_->registerRelay(serverEndpoint, sessionId, token);
+}
+
+void WanUdpMux::unregisterRelayRoute(const Endpoint& virtualEndpoint) {
+    std::erase_if(impl_->relayRoutes, [&](const auto& route) {
+        return route.virtualPeer == virtualEndpoint;
+    });
+}
+
+bool WanUdpMux::isRelayEndpoint(const Endpoint& peer) const {
+    return impl_->findRelayByVirtual(peer) != nullptr;
+}
+
+bool WanUdpMux::sendRelayBind(const Endpoint& virtualEndpoint) {
+    if (auto* route = impl_->findRelayByVirtual(virtualEndpoint)) {
+        return impl_->sendViaRelay(*route, {});
+    }
+    return false;
 }
 
 void WanUdpMux::setSignalHandler(Handler handler) { impl_->signalHandler = std::move(handler); }

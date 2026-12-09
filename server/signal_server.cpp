@@ -16,6 +16,7 @@ namespace lanremote::signal {
 namespace {
 
 constexpr auto ttlMs = 60000u;
+constexpr auto relayTtlMs = 30000u;
 constexpr auto globalRate = 200u;
 constexpr auto sourceRate = 20u;
 
@@ -42,24 +43,28 @@ Endpoint fromSockaddr(const sockaddr_storage& source) {
     return result;
 }
 
-void sendReply(int fd, const SignalServer::Reply& reply) {
-    if (fd < 0) return;
-    if (reply.destination.family == 4) {
+void sendRaw(int fd, const Endpoint& destinationEndpoint, std::span<const std::uint8_t> bytes) {
+    if (fd < 0 || !destinationEndpoint || bytes.empty()) return;
+    if (destinationEndpoint.family == 4) {
         sockaddr_in destination{};
         destination.sin_family = AF_INET;
-        destination.sin_port = htons(reply.destination.port);
-        auto* bytes = reinterpret_cast<std::uint8_t*>(&destination.sin_addr);
-        std::copy_n(reply.destination.address.begin(), 4, bytes);
-        sendto(fd, reply.data.bytes.data(), reply.data.size, 0,
+        destination.sin_port = htons(destinationEndpoint.port);
+        auto* addr = reinterpret_cast<std::uint8_t*>(&destination.sin_addr);
+        std::copy_n(destinationEndpoint.address.begin(), 4, addr);
+        sendto(fd, bytes.data(), bytes.size(), 0,
                reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
     } else {
         sockaddr_in6 destination{};
         destination.sin6_family = AF_INET6;
-        destination.sin6_port = htons(reply.destination.port);
-        std::ranges::copy(reply.destination.address, destination.sin6_addr.s6_addr);
-        sendto(fd, reply.data.bytes.data(), reply.data.size, 0,
+        destination.sin6_port = htons(destinationEndpoint.port);
+        std::ranges::copy(destinationEndpoint.address, destination.sin6_addr.s6_addr);
+        sendto(fd, bytes.data(), bytes.size(), 0,
                reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
     }
+}
+
+void sendReply(int fd, const SignalServer::Reply& reply) {
+    sendRaw(fd, reply.destination, reply.data.view());
 }
 
 int listenUdp(bool v6, const char* bindAddress, std::uint16_t& port) {
@@ -103,9 +108,23 @@ int listenUdp(bool v6, const char* bindAddress, std::uint16_t& port) {
 }
 
 bool randomNonce(int fd, Nonce& nonce) {
+    const auto fillRandom = [&](std::span<std::uint8_t> out) {
+        std::size_t filled = 0;
+        while (filled < out.size()) {
+            const auto n = read(fd, out.data() + filled, out.size() - filled);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            filled += static_cast<std::size_t>(n);
+        }
+        return true;
+    };
+    return fillRandom(nonce);
+}
+
+bool randomBytes(int fd, std::span<std::uint8_t> out) {
     std::size_t filled = 0;
-    while (filled < nonce.size()) {
-        const auto n = read(fd, nonce.data() + filled, nonce.size() - filled);
+    while (filled < out.size()) {
+        const auto n = read(fd, out.data() + filled, out.size() - filled);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         filled += static_cast<std::size_t>(n);
@@ -132,6 +151,9 @@ bool SignalServer::open(const ServerOptions& options) {
     if (random_ >= 0 || (options.port != 0 && options.port == options.auxPort)) return false;
     random_ = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (random_ < 0) return false;
+    relayKbps_ = options.relayKbps;
+    maxRelaySessions_ = std::min<std::uint16_t>(options.maxRelaySessions,
+                                                static_cast<std::uint16_t>(maxRelayCapacity));
     port_ = options.port;
     auxPort_ = options.auxPort;
     sockets_[0] = listenUdp(false, options.bindV4, port_);
@@ -146,6 +168,12 @@ bool SignalServer::open(const ServerOptions& options) {
             if (fd >= 0) close(fd);
             fd = -1;
         }
+    }
+    constexpr int relayBufBytes = 512 * 1024;
+    for (const int fd : {sockets_[0], sockets_[2]}) {
+        if (fd < 0) continue;
+        static_cast<void>(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &relayBufBytes, sizeof(relayBufBytes)));
+        static_cast<void>(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &relayBufBytes, sizeof(relayBufBytes)));
     }
 #if defined(__linux__)
     poller_ = epoll_create1(EPOLL_CLOEXEC);
@@ -181,15 +209,27 @@ bool SignalServer::serveOnce(int timeoutMs) {
 
 void SignalServer::drain(int lane) {
     // Bound each drain so one busy input cannot starve the other sockets.
-    for (unsigned i = 0; i < 32; ++i) {
+    const bool auxiliary = (lane % 2) != 0;
+    for (unsigned i = 0; i < 64; ++i) {
         sockaddr_storage remote{};
         socklen_t remoteSize = sizeof(remote);
-        std::array<std::uint8_t, maxDatagram + 1> packet{};
+        std::array<std::uint8_t, maxRelayDatagram + 1> packet{};
         const auto bytes = recvfrom(sockets_[lane], packet.data(), packet.size(), 0,
                                     reinterpret_cast<sockaddr*>(&remote), &remoteSize);
         if (bytes < 0) return;
-        const auto replies = process(fromSockaddr(remote), lane % 2 != 0, std::span(packet).first(bytes),
-                                     static_cast<std::uint64_t>(std::time(nullptr)), monotonicMs());
+        const auto size = static_cast<std::size_t>(bytes);
+        const auto source = fromSockaddr(remote);
+        const auto mono = monotonicMs();
+        if (!auxiliary && size >= relayHeaderSize && size <= maxRelayDatagram && packet[0] == relayMagic) {
+            const auto forwarded = processRelay(source, std::span(packet).first(size), mono);
+            if (forwarded.destination && forwarded.size) {
+                sendRaw(sockets_[2 * familyIndex(forwarded.destination)], forwarded.destination, forwarded.view());
+            }
+            continue;
+        }
+        if (size > maxDatagram) continue;
+        const auto replies = process(source, auxiliary, std::span(packet).first(size),
+                                     static_cast<std::uint64_t>(std::time(nullptr)), mono);
         for (const auto& reply : replies) {
             if (reply.destination) {
                 sendReply(sockets_[2 * familyIndex(reply.destination) + reply.auxiliary], reply);
@@ -222,6 +262,27 @@ void SignalServer::Bucket::refill(std::uint64_t now, unsigned rate) {
     const auto elapsed = std::min<std::uint64_t>(now - updated, 1000);
     tokens = std::min(rate * 1000, tokens + static_cast<unsigned>(elapsed) * rate);
     updated = now;
+}
+
+bool SignalServer::ByteBucket::consume(std::uint64_t nowMs, std::uint64_t bytesPerSec, std::size_t cost) {
+    if (!bytesPerSec) return false;
+    const std::uint64_t capacityBytes = std::max<std::uint64_t>(65536ULL, bytesPerSec / 4ULL);
+    if (!initialized) {
+        bytes = capacityBytes;
+        updated = nowMs;
+        initialized = true;
+    } else if (nowMs > updated) {
+        const auto elapsedMs = std::min<std::uint64_t>(nowMs - updated, 1000ULL);
+        bytes = std::min(capacityBytes, bytes + (bytesPerSec * elapsedMs) / 1000ULL);
+        updated = nowMs;
+    }
+    if (bytes < cost) return false;
+    bytes -= cost;
+    return true;
+}
+
+bool SignalServer::RelaySlot::active(std::uint64_t now) const {
+    return endpointA && endpointB && now >= lastActive && now - lastActive < relayTtlMs;
 }
 
 bool SignalServer::allow(const Endpoint& source, std::uint64_t now) {
@@ -267,6 +328,57 @@ std::size_t SignalServer::peerCount(std::uint64_t now) const {
     return static_cast<std::size_t>(std::ranges::count_if(peers_, [&](const auto& item) { return item.active(now); }));
 }
 
+std::size_t SignalServer::relaySessionCount(std::uint64_t now) const {
+    const auto activeSlots = std::span(relays_).first(maxRelaySessions_);
+    return static_cast<std::size_t>(std::ranges::count_if(activeSlots, [&](const auto& item) { return item.active(now); }));
+}
+
+SignalServer::RelayForward SignalServer::processRelay(const Endpoint& source, std::span<const std::uint8_t> packet,
+                                                      std::uint64_t mono) {
+    RelayForward result{};
+    if (!source || relayKbps_ == 0 || maxRelaySessions_ == 0 ||
+        packet.size() < relayHeaderSize || packet.size() > maxRelayDatagram || packet[0] != relayMagic) {
+        return result;
+    }
+    const auto id = packet.subspan(1, 8);
+    const auto token = packet.subspan(9, 8);
+    auto slots = std::span(relays_).first(maxRelaySessions_);
+    RelaySlot* matched = nullptr;
+    for (auto& slot : slots) {
+        if (slot.active(mono) && CRYPTO_memcmp(slot.sessionId.data(), id.data(), slot.sessionId.size()) == 0) {
+            matched = &slot;
+            break;
+        }
+    }
+    if (!matched) return result;
+    Endpoint target{};
+    RelayToken outboundToken{};
+    if (CRYPTO_memcmp(matched->tokenA.data(), token.data(), matched->tokenA.size()) == 0) {
+        matched->endpointA = source;
+        matched->lastActive = mono;
+        target = matched->endpointB;
+        outboundToken = matched->tokenB;
+    } else if (CRYPTO_memcmp(matched->tokenB.data(), token.data(), matched->tokenB.size()) == 0) {
+        matched->endpointB = source;
+        matched->lastActive = mono;
+        target = matched->endpointA;
+        outboundToken = matched->tokenA;
+    } else {
+        return result;
+    }
+    // Empty payload acts as a NAT keepalive / endpoint bind refresh only.
+    if (packet.size() == relayHeaderSize) return result;
+    // Relay only carries end-to-end encrypted QUIC datagrams (first byte >= 0x40).
+    if (packet[relayHeaderSize] < 0x40) return result;
+    const std::uint64_t bytesPerSec = std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(relayKbps_) * 1000ULL / 8ULL);
+    if (!relayBucket_.consume(mono, bytesPerSec, packet.size())) return result;
+    std::copy_n(packet.begin(), packet.size(), result.data.begin());
+    std::ranges::copy(outboundToken, result.data.begin() + 9);
+    result.destination = target;
+    result.size = packet.size();
+    return result;
+}
+
 std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source, bool auxiliary,
         std::span<const std::uint8_t> packet, std::uint64_t now, std::uint64_t mono) {
     std::array<Reply, 2> replies{};
@@ -296,7 +408,7 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
     }
 
     Target target;
-    if (message.op != Op::Dial || !peer || !peer->observations[family].active(mono) ||
+    if ((message.op != Op::Dial && message.op != Op::RelayReq) || !peer || !peer->observations[family].active(mono) ||
         peer->observations[family].endpoint != source || !decodeTarget(message.payload, target) ||
         !peer->acceptSequence(message)) return replies;
     PeerSlot* opponent = nullptr;
@@ -316,6 +428,53 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
     if (!opponent || opponent == peer) {
         const Datagram reason{{static_cast<std::uint8_t>(DialError::TargetOffline)}, 1};
         replies[0] = makeReply(source, Op::DialErr, reason);
+        return replies;
+    }
+    const auto& other = opponent->observations[family].active(mono) ? opponent->observations[family]
+                                                                   : opponent->observations[1 - family];
+    if (message.op == Op::RelayReq) {
+        if (relayKbps_ == 0 || maxRelaySessions_ == 0) {
+            const Datagram reason{{static_cast<std::uint8_t>(DialError::RelayDisabled)}, 1};
+            replies[0] = makeReply(source, Op::DialErr, reason);
+            return replies;
+        }
+        auto slots = std::span(relays_).first(maxRelaySessions_);
+        RelaySlot* chosen = nullptr;
+        for (auto& slot : slots) {
+            if (slot.active(mono) &&
+                ((slot.endpointA == source && slot.endpointB == other.endpoint) ||
+                 (slot.endpointA == other.endpoint && slot.endpointB == source))) {
+                chosen = &slot;
+                break;
+            }
+        }
+        if (!chosen) {
+            for (auto& slot : slots) {
+                if (!slot.active(mono)) {
+                    chosen = &slot;
+                    break;
+                }
+            }
+        }
+        if (!chosen) {
+            const Datagram reason{{static_cast<std::uint8_t>(DialError::RelayBusy)}, 1};
+            replies[0] = makeReply(source, Op::DialErr, reason);
+            return replies;
+        }
+        std::array<std::uint8_t, 24> secrets{};
+        if (!randomBytes(random_, secrets)) return replies;
+        *chosen = {};
+        std::copy_n(secrets.begin(), 8, chosen->sessionId.begin());
+        std::copy_n(secrets.begin() + 8, 8, chosen->tokenA.begin());
+        std::copy_n(secrets.begin() + 16, 8, chosen->tokenB.begin());
+        OPENSSL_cleanse(secrets.data(), secrets.size());
+        chosen->endpointA = source;
+        chosen->endpointB = other.endpoint;
+        chosen->lastActive = mono;
+        replies[0] = makeReply(source, Op::RelayReady,
+            encodeRelayGrant({opponent->fingerprint, chosen->sessionId, chosen->tokenA, 1, relayKbps_}));
+        replies[1] = makeReply(other.endpoint, Op::RelayReady,
+            encodeRelayGrant({peer->fingerprint, chosen->sessionId, chosen->tokenB, 2, relayKbps_}));
         return replies;
     }
     Nonce nonce;
@@ -340,8 +499,6 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
         }
         return encodeCommand(command);
     };
-    const auto& other = opponent->observations[family].active(mono) ? opponent->observations[family]
-                                                                   : opponent->observations[1 - family];
     replies[0] = makeReply(source, Op::PunchCmd, commandFor(*opponent));
     replies[1] = makeReply(other.endpoint, Op::PunchCmd, commandFor(*peer));
     return replies;

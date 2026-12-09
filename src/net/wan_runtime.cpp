@@ -148,6 +148,11 @@ private:
                 }
             });
         });
+        signal->setRelayHandler([this](const WanUdpMux::Endpoint& server, const signal::RelayGrant& grant) {
+            if (!mux || grant.role != 2) return;
+            const auto virtualPeer = mux->registerRelayRoute(server, grant.sessionId, grant.token);
+            mux->sendRelayBind(virtualPeer);
+        });
         signal->start();
 
         {

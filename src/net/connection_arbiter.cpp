@@ -56,6 +56,9 @@ public:
         client_.setCommandHandler([weak = weak_from_this()](const auto& command) {
             if (const auto self = weak.lock()) self->command(command);
         });
+        client_.setRelayHandler([weak = weak_from_this()](const auto& server, const auto& grant) {
+            if (const auto self = weak.lock()) self->relayReady(server, grant);
+        });
         client_.setDialErrorHandler([weak = weak_from_this()](auto, auto reason) {
             if (const auto self = weak.lock()) self->finish({}, NatPuncher::failureName(NatPuncher::dialFailure(reason)));
         });
@@ -67,16 +70,21 @@ public:
         if (!started_) return;
         timer_.cancel();
         client_.setCommandHandler({});
+        client_.setRelayHandler({});
         client_.setDialErrorHandler({});
         if (cancelled) {
             if (cancelQuic_) cancelQuic_();
             if (ownsPunch_) puncher_.cancel();
+            if (relayVirtualPeer_) {
+                client_.mux().unregisterRelayRoute(*relayVirtualPeer_);
+                relayVirtualPeer_.reset();
+            }
         }
     }
 
     PreboundChannels wait(std::stop_token stop) {
         std::unique_lock lock(mutex_);
-        if (!changed_.wait_until(lock, stop, startedAt_ + 10s, [&] { return done_; }) || stop.stop_requested()) {
+        if (!changed_.wait_until(lock, stop, startedAt_ + 12s, [&] { return done_; }) || stop.stop_requested()) {
             result_.cancel();
             done_ = true;
             throw std::runtime_error(stop.stop_requested() ? "WAN attempt cancelled" : "WAN handshake timed out");
@@ -87,7 +95,7 @@ public:
 
 private:
     bool expired() const {
-        return stop_.stop_requested() || Clock::now() - startedAt_ >= 10s;
+        return stop_.stop_requested() || Clock::now() - startedAt_ >= 12s;
     }
 
     void scheduleDial(std::chrono::milliseconds delay) {
@@ -127,6 +135,46 @@ private:
         scheduleDial(50ms);
     }
 
+    void startRelayFallback(std::string p2pReason) {
+        if (expired() || relayRequested_) {
+            finish({}, std::move(p2pReason));
+            return;
+        }
+        relayRequested_ = true;
+        p2pFailure_ = std::move(p2pReason);
+        if (!client_.requestRelay(target_)) {
+            finish({}, p2pFailure_);
+            return;
+        }
+        // If an older signaling server ignores Op::RelayReq, preserve the original P2P failure.
+        timer_.expires_after(2s);
+        timer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            if (!error) {
+                if (const auto self = weak.lock()) {
+                    if (self->relayRequested_ && !self->relayConnecting_) {
+                        self->finish({}, self->p2pFailure_);
+                    }
+                }
+            }
+        });
+    }
+
+    void relayReady(const WanUdpMux::Endpoint& server, const signal::RelayGrant& grant) {
+        if (expired() || !relayRequested_ || relayConnecting_ || grant.role != 1) return;
+        if ((target_.kind == signal::Target::Kind::Full && target_.fingerprint != grant.peer) ||
+            (target_.kind == signal::Target::Kind::Short && target_.shortId != signal::shortId(grant.peer))) return;
+        timer_.cancel();
+        relayConnecting_ = true;
+        relayVirtualPeer_ = client_.mux().registerRelayRoute(server, grant.sessionId, grant.token);
+        client_.mux().sendRelayBind(*relayVirtualPeer_);
+        const auto fingerprint = fingerprintHex(grant.peer);
+        cancelQuic_ = endpoint_.connect(*relayVirtualPeer_, fingerprint,
+            [weak = weak_from_this()](PreboundChannels channels, std::string error) {
+                if (const auto attempt = weak.lock()) attempt->finish(std::move(channels), std::move(error));
+                else channels.cancel();
+            });
+    }
+
     void command(const signal::PunchCommand& command) {
         if (expired() || ownsPunch_) return;
         if ((target_.kind == signal::Target::Kind::Full && target_.fingerprint != command.peer) ||
@@ -137,14 +185,29 @@ private:
             [weak = weak_from_this(), fingerprint](PunchResult result) {
                 if (const auto self = weak.lock()) {
                     if (!result.ok) {
-                        self->finish({}, result.failure_reason == PunchFailure::Timeout
-                            ? "WanPunchTimeout" : NatPuncher::failureName(result.failure_reason));
+                        std::string reason = result.failure_reason == PunchFailure::Timeout
+                            ? "WanPunchTimeout" : NatPuncher::failureName(result.failure_reason);
+                        if (result.failure_reason == PunchFailure::SymmetricNatBlocked ||
+                            result.failure_reason == PunchFailure::Timeout) {
+                            self->startRelayFallback(std::move(reason));
+                            return;
+                        }
+                        self->finish({}, std::move(reason));
                         return;
                     }
                     self->cancelQuic_ = self->endpoint_.connect(result.remote_endpoint, fingerprint,
                         [weak](PreboundChannels channels, std::string error) {
-                            if (const auto attempt = weak.lock()) attempt->finish(std::move(channels), std::move(error));
-                            else channels.cancel();
+                            if (const auto attempt = weak.lock()) {
+                                if (!channels.control && !attempt->relayRequested_ && !attempt->expired() &&
+                                    error.find("authentication") == std::string::npos &&
+                                    error.find("fingerprint") == std::string::npos) {
+                                    attempt->startRelayFallback(std::move(error));
+                                    return;
+                                }
+                                attempt->finish(std::move(channels), std::move(error));
+                            } else {
+                                channels.cancel();
+                            }
                         });
                 }
             });
@@ -178,6 +241,10 @@ private:
     bool started_{};
     bool awaitingReply_{};
     bool retried_{};
+    bool relayRequested_{};
+    bool relayConnecting_{};
+    std::string p2pFailure_;
+    std::optional<WanUdpMux::Endpoint> relayVirtualPeer_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     bool done_{};
