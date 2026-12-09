@@ -83,8 +83,9 @@ if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
 PY
 
 # 部署前只读端口冲突体检（仅允许已有 lanremote-signal 进程占用，绝不干扰其他业务）
+# 注意：Linux /proc/<pid>/comm 最多 15 字符，ss 会将 "lanremote-signal" 截断为 "lanremote-signa"
 if command -v ss >/dev/null 2>&1; then
-    conflict="$(ss -H -ulnp '( sport = :17891 or sport = :17892 )' 2>/dev/null | grep -v 'lanremote-signal' || true)"
+    conflict="$(ss -H -ulnp '( sport = :17891 or sport = :17892 )' 2>/dev/null | grep -Ev '"lanremote-signa(l)?"' || true)"
     if [[ -n "$conflict" ]]; then
         printf '%s\n' "$conflict" >&2
         fail "检测到 UDP 17891 或 17892 已被其他进程占用，已停止部署以避免干扰已有服务。"
