@@ -17,10 +17,12 @@
 #include <QImageReader>
 #include <QMimeData>
 #include <QPixmap>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QWindow>
 
 #include <chrono>
 #include <cstddef>
@@ -30,8 +32,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <variant>
@@ -40,7 +44,11 @@
 namespace lanremote {
 #ifdef Q_OS_MACOS
 std::int64_t macosPasteboardChangeCount();
+bool macosWritePasteboardText(std::string_view utf8);
+bool macosWritePasteboardPng(std::span<const std::uint8_t> png);
 bool macosWritePasteboardFileUrls(const std::vector<std::filesystem::path>& paths);
+void* macosBeginNoAppNapActivity(const char* reason);
+void macosEndNoAppNapActivity(void* token);
 #endif
 namespace {
 
@@ -49,6 +57,10 @@ constexpr qint64 maxImagePixels = 64 * 1024 * 1024;
 const auto pngMime = QStringLiteral("image/png");
 const auto utf8Mime = QStringLiteral("text/plain;charset=utf-8");
 const auto stagedUrlsMime = QStringLiteral("application/x-lanremote-local-staged-files");
+
+std::string contentDigest(const ClipboardContent& content) {
+    return content.mime_type + sha256Hex(content.data);
+}
 
 bool supportedImageSize(QSize size) {
     return size.isValid() && size.width() > 0 && size.height() > 0 &&
@@ -114,10 +126,39 @@ std::optional<ClipboardContent> readClipboard(const QClipboard& clipboard, bool 
 
 QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiApplication::clipboard()) {
 #ifdef Q_OS_MACOS
+    noAppNapActivity_ = macosBeginNoAppNapActivity("LanRemote clipboard sync");
     lastChangeCount_ = macosPasteboardChangeCount();
     auto* timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, &QtClipboard::refresh);
-    timer->start(250);
+    timer->start(80);
+#endif
+#ifdef Q_OS_LINUX
+    isWayland_ = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* window) {
+            if (window) handleFocusGained();
+        });
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive && QGuiApplication::focusWindow()) handleFocusGained();
+        });
+    }
+    auto* linuxTimer = new QTimer(this);
+    connect(linuxTimer, &QTimer::timeout, this, [this] {
+        if (!QGuiApplication::focusWindow()) return;
+#ifdef LANREMOTE_HAS_WAYLAND
+        if (portalClipboardAvailable()) {
+            bool empty{};
+            {
+                std::lock_guard lock(mutex_);
+                empty = !snapshot_ && files_.paths.empty() && !pending_ && !deferredRemoteWrite_;
+            }
+            if (empty) updateSnapshot(false);
+            return;
+        }
+#endif
+        updateSnapshot(false);
+    });
+    linuxTimer->start(250);
 #endif
 #ifdef LANREMOTE_HAS_WAYLAND
     portal_ = waylandClipboardPortal();
@@ -138,18 +179,22 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
                     std::lock_guard lock(mutex_);
                     if (observed != writeGeneration_) return;
                 }
-                if (portal_->clipboardAvailable()) {
+                if (portalClipboardAvailable()) {
                     updatePortalSnapshot(std::move(mime), std::move(bytes));
                 }
             }, Qt::QueuedConnection);
         });
     }
 #endif
-    updateSnapshot();
+    updateSnapshot(false);
     connect(clipboard_, &QClipboard::dataChanged, this, [this] { refresh(); });
 }
 
 QtClipboard::~QtClipboard() {
+#ifdef Q_OS_MACOS
+    macosEndNoAppNapActivity(noAppNapActivity_);
+    noAppNapActivity_ = nullptr;
+#endif
 #ifdef LANREMOTE_HAS_WAYLAND
     if (portal_) {
         portal_->setClipboardObserver({});
@@ -158,16 +203,34 @@ QtClipboard::~QtClipboard() {
 #endif
 }
 
+#ifdef LANREMOTE_HAS_WAYLAND
+bool QtClipboard::portalClipboardAvailable() const {
+    return portal_ && portal_->clipboardAvailable();
+}
+#endif
+
 void QtClipboard::refresh() {
 #ifdef LANREMOTE_HAS_WAYLAND
-    if (portal_ && portal_->clipboardAvailable()) return;
+    if (portalClipboardAvailable()) {
+        bool empty{};
+        {
+            std::lock_guard lock(mutex_);
+            empty = !snapshot_ && files_.paths.empty() && !pending_ && !deferredRemoteWrite_;
+        }
+        if (empty && QGuiApplication::focusWindow()) {
+            updateSnapshot(false);
+        }
+        return;
+    }
 #endif
 #ifdef Q_OS_MACOS
     const auto count = macosPasteboardChangeCount();
     if (count == lastChangeCount_) return;
     lastChangeCount_ = count;
+    updateSnapshot(true);
+#else
+    updateSnapshot(false);
 #endif
-    updateSnapshot();
 }
 
 std::optional<ClipboardContent> QtClipboard::read() const {
@@ -326,11 +389,13 @@ void QtClipboard::queueWrite(Pending pending) {
             files && files->revision != files_.revision) {
             return;
         }
+        deferredRemoteWrite_.reset();
         if (const auto* content = std::get_if<ClipboardContent>(&pending)) {
             snapshot_ = *content;
             localOnlyText_.clear();
             files_.paths.clear();
             ++files_.revision;
+            lastRemoteDigest_ = contentDigest(*content);
         }
 #ifdef LANREMOTE_HAS_WAYLAND
         ++writeGeneration_;
@@ -356,16 +421,26 @@ void QtClipboard::copyLocalText(const QString& text) {
         files_.paths.clear();
         ++files_.revision;
         pending_.reset();
+        deferredRemoteWrite_.reset();
         lastRemoteDigest_.clear();
     }
-    clipboard_->setText(text);
 #ifdef Q_OS_MACOS
+    const auto utf8 = text.toUtf8();
+    if (!macosWritePasteboardText({utf8.constData(), static_cast<std::size_t>(utf8.size())})) {
+        clipboard_->setText(text);
+    }
     lastChangeCount_ = macosPasteboardChangeCount();
+#else
+    clipboard_->setText(text);
 #endif
 }
 
-void QtClipboard::updateSnapshot() {
+void QtClipboard::updateSnapshot(bool forceNotify) {
     if (applyingRemote_) return;
+    {
+        std::lock_guard lock(mutex_);
+        if (deferredRemoteWrite_) return;
+    }
     const auto* mime = clipboard_->mimeData();
     const bool remoteFiles = mime && mime->hasFormat(stagedUrlsMime);
     auto paths = !remoteFiles && !applyingRemote_ && mime && !mime->hasFormat(pngMime)
@@ -374,18 +449,116 @@ void QtClipboard::updateSnapshot() {
     // Finder can supply a TIFF icon alongside its file URL. Only explicit PNG
     // data takes priority over a valid file URL.
     auto snapshot = remoteFiles ? std::nullopt : readClipboard(*clipboard_, paths.empty());
-    storeLocalSnapshot(std::move(snapshot), std::move(paths));
+    storeLocalSnapshot(std::move(snapshot), std::move(paths), forceNotify);
 }
+
+#ifdef Q_OS_LINUX
+void QtClipboard::handleFocusGained() {
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portalClipboardAvailable()) {
+        refresh();
+        return;
+    }
+#endif
+    bool hasDeferred{};
+    {
+        std::lock_guard lock(mutex_);
+        hasDeferred = deferredRemoteWrite_.has_value();
+    }
+    if (hasDeferred && isWayland_) {
+        if (!deferredFlushScheduled_) {
+            deferredFlushScheduled_ = true;
+            QPointer<QtClipboard> self(this);
+            QTimer::singleShot(45, this, [self] {
+                if (self) {
+                    self->deferredFlushScheduled_ = false;
+                    self->flushDeferredRemoteWrite();
+                }
+            });
+        }
+        return;
+    }
+    updateSnapshot(false);
+    // On Wayland, wl_data_device.selection can arrive shortly after focus gain.
+    QPointer<QtClipboard> self(this);
+    for (const int delayMs : {45, 150}) {
+        QTimer::singleShot(delayMs, this, [self] {
+            if (self && QGuiApplication::focusWindow()) {
+                self->refresh();
+            }
+        });
+    }
+}
+
+void QtClipboard::flushDeferredRemoteWrite() {
+    if (applyingRemote_ || !QGuiApplication::focusWindow()) return;
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portalClipboardAvailable()) {
+        std::optional<Pending> deferred;
+        {
+            std::lock_guard lock(mutex_);
+            deferred.swap(deferredRemoteWrite_);
+        }
+        if (deferred) applyWriteNow(std::move(*deferred));
+        return;
+    }
+#endif
+    const auto* mime = clipboard_->mimeData();
+    const bool remoteFiles = mime && mime->hasFormat(stagedUrlsMime);
+    auto paths = !remoteFiles && mime && !mime->hasFormat(pngMime)
+        ? localFileUrls(mime).files : std::vector<std::filesystem::path>{};
+    if (paths.size() > dragFileLimit) paths.resize(dragFileLimit);
+    auto snapshot = remoteFiles ? std::nullopt : readClipboard(*clipboard_, paths.empty());
+    const std::string currentDigest = snapshot ? contentDigest(*snapshot) : std::string{};
+
+    std::optional<Pending> deferred;
+    bool localChanged{};
+    {
+        std::lock_guard lock(mutex_);
+        if (!deferredRemoteWrite_) return;
+        const bool newLocalTextOrImg = !currentDigest.empty() && currentDigest != lastObservedLocalDigest_ &&
+            currentDigest != lastRemoteDigest_;
+        const bool newLocalFiles = !paths.empty();
+        localChanged = newLocalTextOrImg || newLocalFiles;
+        if (localChanged) {
+            deferredRemoteWrite_.reset();
+        } else {
+            deferred.swap(deferredRemoteWrite_);
+        }
+    }
+    if (localChanged) {
+        storeLocalSnapshot(std::move(snapshot), std::move(paths), true);
+    } else if (deferred) {
+        applyWriteNow(std::move(*deferred));
+    }
+}
+#endif
 
 #ifdef LANREMOTE_HAS_WAYLAND
 void QtClipboard::updatePortalSnapshot(std::string mime, std::vector<std::uint8_t> data) {
     if (data.empty() || data.size() > static_cast<std::size_t>(maxClipboardBytes)) return;
     const auto* bytes = reinterpret_cast<const char*>(data.data());
     if (mime == "text/uri-list" || mime == "x-special/gnome-copied-files") {
-        storeLocalSnapshot({}, parseWaylandFileSelection(mime, {bytes, data.size()}));
+        auto parsedFiles = parseWaylandFileSelection(mime, {bytes, data.size()});
+        if (!parsedFiles.empty()) {
+            storeLocalSnapshot({}, std::move(parsedFiles), true);
+            return;
+        }
+        if (mime == "text/uri-list") {
+            if (auto fallbackText = waylandUriListTextFallback({bytes, data.size()})) {
+                std::vector<std::uint8_t> textBytes(fallbackText->begin(), fallbackText->end());
+                {
+                    std::lock_guard lock(mutex_);
+                    if (!portalLocalOnlyDigest_.empty() && sha256Hex(textBytes) == portalLocalOnlyDigest_) return;
+                }
+                storeLocalSnapshot(ClipboardContent{std::string(clipboardTextMime), std::move(textBytes)}, {}, true);
+                return;
+            }
+        }
+        storeLocalSnapshot({}, {}, false);
     } else if (mime.starts_with("image/")) {
         storeLocalSnapshot(readEncodedImage(QByteArray::fromRawData(bytes, static_cast<qsizetype>(data.size())),
-                                            QByteArray::fromStdString(mime.substr(6))), {});
+                                            QByteArray::fromStdString(mime.substr(6))), {}, true);
     } else {
         if (mime == "STRING") {
             const auto text = QString::fromLatin1(bytes, static_cast<qsizetype>(data.size())).toUtf8();
@@ -396,13 +569,14 @@ void QtClipboard::updatePortalSnapshot(std::string mime, std::vector<std::uint8_
             std::lock_guard lock(mutex_);
             if (!portalLocalOnlyDigest_.empty() && sha256Hex(data) == portalLocalOnlyDigest_) return;
         }
-        storeLocalSnapshot(ClipboardContent{std::string(clipboardTextMime), std::move(data)}, {});
+        storeLocalSnapshot(ClipboardContent{std::string(clipboardTextMime), std::move(data)}, {}, true);
     }
 }
 #endif
 
 void QtClipboard::storeLocalSnapshot(std::optional<ClipboardContent> snapshot,
-                                     std::vector<std::filesystem::path> paths) {
+                                     std::vector<std::filesystem::path> paths,
+                                     bool forceNotify) {
     {
         std::lock_guard lock(mutex_);
         if (pending_) return;
@@ -412,15 +586,23 @@ void QtClipboard::storeLocalSnapshot(std::optional<ClipboardContent> snapshot,
                                   static_cast<qsizetype>(data.size())) == localOnlyText_) return;
             localOnlyText_.clear();
         }
-        if (snapshot && !lastRemoteDigest_.empty() &&
-            lastRemoteDigest_ == snapshot->mime_type + sha256Hex(snapshot->data)) return;
+        const std::string digest = snapshot ? contentDigest(*snapshot) : std::string{};
+        if (!digest.empty() && !lastRemoteDigest_.empty() && lastRemoteDigest_ == digest) return;
+        if (!digest.empty()) {
+            lastObservedLocalDigest_ = digest;
+        }
+        if (!digest.empty() || !paths.empty()) {
+            deferredRemoteWrite_.reset();
+        }
         lastRemoteDigest_.clear();
         const bool same = (!snapshot && !snapshot_) ||
             (snapshot && snapshot_ && snapshot->mime_type == snapshot_->mime_type && snapshot->data == snapshot_->data);
-        if (same && paths == files_.paths) return;
-        files_.paths = std::move(paths);
-        ++files_.revision;
-        snapshot_ = std::move(snapshot);
+        if (same && paths == files_.paths && !forceNotify) return;
+        if (!same || paths != files_.paths) {
+            files_.paths = std::move(paths);
+            ++files_.revision;
+            snapshot_ = std::move(snapshot);
+        }
     }
     if (!applyingRemote_ && onChange) onChange();
 }
@@ -433,25 +615,56 @@ void QtClipboard::applyPending() {
         applyScheduled_ = false;
     }
     if (!pending) return;
-    auto mime = std::make_unique<QMimeData>();
-    if (const auto* files = std::get_if<ClipboardFiles>(&*pending)) {
+    applyWriteNow(std::move(*pending));
+}
+
+void QtClipboard::applyWriteNow(Pending pending) {
+    if (const auto* files = std::get_if<ClipboardFiles>(&pending)) {
+#ifdef Q_OS_LINUX
+        bool deferWayland = isWayland_ && !QGuiApplication::focusWindow();
+#ifdef LANREMOTE_HAS_WAYLAND
+        if (portalClipboardAvailable()) deferWayland = false;
+#endif
+        if (deferWayland) {
+            std::lock_guard lock(mutex_);
+            deferredRemoteWrite_ = std::move(pending);
+            return;
+        }
+#endif
         if (applyFileUrls(*files)) {
 #ifdef LANREMOTE_HAS_WAYLAND
-            if (portal_ && portal_->clipboardAvailable()) return; // The portal reports completion asynchronously.
+            if (portalClipboardAvailable()) return; // The portal reports completion asynchronously.
 #endif
             if (onFilesSynced) onFilesSynced(files->paths.size());
         }
         return;
     }
-    auto* content = std::get_if<ClipboardContent>(&*pending);
+    auto* content = std::get_if<ClipboardContent>(&pending);
 #ifdef LANREMOTE_HAS_WAYLAND
-    if (portal_ && portal_->clipboardAvailable()) {
+    if (portalClipboardAvailable()) {
+        {
+            std::lock_guard lock(mutex_);
+            lastRemoteDigest_ = contentDigest(*content);
+        }
         portal_->setClipboardContent(std::move(content->mime_type), std::move(content->data));
+        return;
+    }
+#endif
+#ifdef Q_OS_LINUX
+    if (isWayland_ && !QGuiApplication::focusWindow()) {
+        std::lock_guard lock(mutex_);
+        lastRemoteDigest_ = contentDigest(*content);
+        deferredRemoteWrite_ = std::move(pending);
         return;
     }
 #endif
     const QByteArray data(reinterpret_cast<const char*>(content->data.data()),
                           static_cast<qsizetype>(content->data.size()));
+    const QScopedValueRollback applying(applyingRemote_, true);
+    {
+        std::lock_guard lock(mutex_);
+        lastRemoteDigest_ = contentDigest(*content);
+    }
     if (content->mime_type == "image/png") {
         QByteArray encoded = data;
         QBuffer buffer(&encoded);
@@ -466,20 +679,28 @@ void QtClipboard::applyPending() {
         if (image.isNull()) {
             return;
         }
+#ifdef Q_OS_MACOS
+        if (macosWritePasteboardPng(content->data)) {
+            lastChangeCount_ = macosPasteboardChangeCount();
+            return;
+        }
+#endif
+        auto mime = std::make_unique<QMimeData>();
         mime->setImageData(image);
         mime->setData(pngMime, data);
+        clipboard_->setMimeData(mime.release());
     } else {
+#ifdef Q_OS_MACOS
+        if (macosWritePasteboardText({reinterpret_cast<const char*>(content->data.data()), content->data.size()})) {
+            lastChangeCount_ = macosPasteboardChangeCount();
+            return;
+        }
+#endif
+        auto mime = std::make_unique<QMimeData>();
         mime->setText(QString::fromUtf8(data));
         mime->setData(utf8Mime, data);
+        clipboard_->setMimeData(mime.release());
     }
-    // A Qt notification from an inbound write must stay local even if the
-    // session has already seen a newer remote hash.
-    const QScopedValueRollback applying(applyingRemote_, true);
-    {
-        std::lock_guard lock(mutex_);
-        lastRemoteDigest_ = content->mime_type + sha256Hex(content->data);
-    }
-    clipboard_->setMimeData(mime.release());
 #ifdef Q_OS_MACOS
     lastChangeCount_ = macosPasteboardChangeCount();
 #endif

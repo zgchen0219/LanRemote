@@ -35,6 +35,7 @@ FileTransferPanel::FileTransferPanel(QWidget* parent) : QWidget(parent), scroll_
     drop_layout->addWidget(drop_message_, 1);
     drop_layout->addWidget(open_drop_directory_);
     auto* close = new QPushButton(tr("×"), drop_feedback_);
+    close->setProperty("buttonRole", QStringLiteral("ghost"));
     close->setAccessibleName(tr("关闭投递反馈"));
     close->setFixedWidth(28);
     drop_layout->addWidget(close);

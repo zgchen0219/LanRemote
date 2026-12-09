@@ -10,6 +10,7 @@
 #include <cmath>
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace lanremote::macos {
 namespace {
@@ -53,8 +54,30 @@ CGEventFlags flags(std::uint8_t modifiers) {
     return result;
 }
 
-void postKey(CGKeyCode code, bool down, CGEventFlags modifiers) {
-    if (auto event = CGEventCreateKeyboardEvent(nullptr, code, down)) {
+std::uint8_t modifierBitForMacCode(CGKeyCode code) {
+    switch (code) {
+    case 59: return ModLeftCtrl;
+    case 62: return ModRightCtrl;
+    case 56: return ModLeftShift;
+    case 60: return ModRightShift;
+    case 58: return ModLeftAlt;
+    case 61: return ModRightAlt;
+    case 55: return ModLeftMeta;
+    case 54: return ModRightMeta;
+    default: return 0;
+    }
+}
+
+void postKey(CGEventSourceRef source, CGKeyCode code, bool down, CGEventFlags modifiers) {
+    if (auto event = CGEventCreateKeyboardEvent(source, code, down)) {
+        CGEventSetFlags(event, modifiers);
+        post(event);
+    }
+}
+
+void postModifier(CGEventSourceRef source, CGKeyCode code, bool down, CGEventFlags modifiers) {
+    if (auto event = CGEventCreateKeyboardEvent(source, code, down)) {
+        CGEventSetType(event, kCGEventFlagsChanged);
         CGEventSetFlags(event, modifiers);
         post(event);
     }
@@ -69,7 +92,19 @@ int scrollDelta(float input, double& remainder) {
 
 class InputInjector final : public IInputInjector {
 public:
-    ~InputInjector() override { releaseAll(); }
+    InputInjector() : source_(CGEventSourceCreate(kCGEventSourceStatePrivate)) {
+        if (source_) {
+            CGEventSourceSetLocalEventsSuppressionInterval(source_, 0.0);
+        }
+    }
+
+    ~InputInjector() override {
+        releaseAll();
+        if (source_) {
+            CFRelease(source_);
+            source_ = nullptr;
+        }
+    }
 
     std::string_view backendName() const override { return "macos-cgevent"; }
 
@@ -80,17 +115,19 @@ public:
         std::lock_guard lock(mutex_);
         const auto [dx, dy] = pointerDelta_.update(event.display_id, point.x, point.y);
         lastPoint_ = point;
+        const CGEventFlags modFlags = flags(heldModifiers_);
         if (event.event_kind == MouseEventKind::Move) {
             const auto held = std::find(heldButtons_.begin(), heldButtons_.end(), true);
             const auto type = held == heldButtons_.end() ? kCGEventMouseMoved : buttons[held - heldButtons_.begin()].drag;
             const auto button = held == heldButtons_.end() ? kCGMouseButtonLeft : buttons[held - heldButtons_.begin()].button;
-            if (auto event = CGEventCreateMouseEvent(nullptr, type, point, button)) {
-                CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx);
-                CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, dy);
-                post(event);
+            if (auto mouse = CGEventCreateMouseEvent(source_, type, point, button)) {
+                CGEventSetFlags(mouse, modFlags);
+                CGEventSetIntegerValueField(mouse, kCGMouseEventDeltaX, dx);
+                CGEventSetIntegerValueField(mouse, kCGMouseEventDeltaY, dy);
+                post(mouse);
             }
         } else if (event.event_kind == MouseEventKind::Scroll) {
-            scroll(event, point);
+            scroll(event, point, modFlags);
         } else if (event.button >= MouseButton::Left && event.button <= MouseButton::Forward) {
             const auto index = static_cast<std::size_t>(event.button) - 1;
             const auto& button = buttons[index];
@@ -99,7 +136,8 @@ public:
             if (down) {
                 clickCounts_[index] = clicks_.press(event.button, point.x, point.y);
             }
-            if (auto mouse = CGEventCreateMouseEvent(nullptr, down ? button.down : button.up, point, button.button)) {
+            if (auto mouse = CGEventCreateMouseEvent(source_, down ? button.down : button.up, point, button.button)) {
+                CGEventSetFlags(mouse, modFlags);
                 CGEventSetIntegerValueField(mouse, kCGMouseEventClickState, clickCounts_[index]);
                 post(mouse);
             }
@@ -114,19 +152,40 @@ public:
             } else {
                 heldKeys_.erase(*code);
             }
-            postKey(*code, event.down, flags(event.modifiers));
+            if (const auto modBit = modifierBitForMacCode(*code); modBit != 0) {
+                if (event.down) {
+                    heldModifiers_ = static_cast<std::uint8_t>(heldModifiers_ | modBit);
+                } else {
+                    heldModifiers_ = static_cast<std::uint8_t>(heldModifiers_ & ~modBit);
+                }
+                postModifier(source_, *code, event.down, flags(heldModifiers_));
+                return;
+            }
+            postKey(source_, *code, event.down, flags(event.modifiers));
         }
     }
 
     void releaseAll() override {
         std::lock_guard lock(mutex_);
+        std::vector<CGKeyCode> heldModCodes;
         for (const auto code : heldKeys_) {
-            postKey(code, false, 0);
+            if (modifierBitForMacCode(code) != 0) {
+                heldModCodes.push_back(code);
+            } else {
+                postKey(source_, code, false, 0);
+            }
         }
         heldKeys_.clear();
+        heldModifiers_ = 0;
+        for (const auto code : heldModCodes) {
+            postModifier(source_, code, false, 0);
+        }
         for (std::size_t index = 0; index < buttons.size(); ++index) {
             if (heldButtons_[index]) {
-                post(CGEventCreateMouseEvent(nullptr, buttons[index].up, lastPoint_, buttons[index].button));
+                if (auto mouse = CGEventCreateMouseEvent(source_, buttons[index].up, lastPoint_, buttons[index].button)) {
+                    CGEventSetFlags(mouse, 0);
+                    post(mouse);
+                }
             }
         }
         heldButtons_.fill(false);
@@ -136,7 +195,7 @@ public:
     }
 
 private:
-    void scroll(const MouseEvent& event, CGPoint point) {
+    void scroll(const MouseEvent& event, CGPoint point, CGEventFlags modFlags) {
         if (!std::isfinite(event.delta_x) || !std::isfinite(event.delta_y)) {
             return;
         }
@@ -147,14 +206,18 @@ private:
             return;
         }
         const auto units = event.is_pixel_scroll ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine;
-        if (auto scrollEvent = CGEventCreateScrollWheelEvent(nullptr, units, 2, vertical, horizontal)) {
+        const std::uint32_t wheelCount = horizontal != 0 ? 2u : 1u;
+        if (auto scrollEvent = CGEventCreateScrollWheelEvent2(source_, units, wheelCount, vertical, horizontal, 0)) {
+            CGEventSetFlags(scrollEvent, modFlags);
             CGEventSetLocation(scrollEvent, point);
             post(scrollEvent);
         }
     }
 
+    CGEventSourceRef source_{};
     std::mutex mutex_;
     std::set<CGKeyCode> heldKeys_;
+    std::uint8_t heldModifiers_{};
     std::array<bool, buttons.size()> heldButtons_{};
     std::array<double, 2> pixelRemainder_{};
     std::array<double, 2> lineRemainder_{};

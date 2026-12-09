@@ -173,6 +173,11 @@ TEST(WaylandClipboard, SelectsPreferredMime) {
         mimes.pop_back();
     }
     EXPECT_TRUE(selectWaylandClipboardMime(std::array{std::string("application/unknown")}).empty());
+    EXPECT_EQ(selectWaylandClipboardMime(std::array{std::string("text/plain; charset=utf-8")}),
+              "text/plain; charset=utf-8");
+    EXPECT_EQ(waylandUriListTextFallback("https://example.com/a\r\n"), "https://example.com/a");
+    EXPECT_EQ(waylandUriListTextFallback("# comment\r\nhttps://a.test\r\nhttps://b.test\n"),
+              "https://a.test\nhttps://b.test");
 }
 
 TEST(WaylandClipboard, OffersCompatibleMimeTypes) {

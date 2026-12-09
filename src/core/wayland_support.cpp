@@ -59,7 +59,7 @@ std::optional<std::filesystem::path> localUriPath(std::string_view uri) {
 
 std::string_view selectWaylandClipboardMime(std::span<const std::string> mimes) {
     for (std::string_view mime : {"x-special/gnome-copied-files", "image/png", "image/jpeg", "image/bmp", "image/webp", "image/tiff",
-                                  "text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"}) {
+                                  "text/uri-list", "text/plain;charset=utf-8", "text/plain; charset=utf-8", "UTF8_STRING", "text/plain", "STRING"}) {
         if (std::ranges::find(mimes, mime) != mimes.end()) return mime;
     }
     return {};
@@ -105,6 +105,24 @@ std::vector<std::filesystem::path> parseWaylandUriList(std::string_view data) {
         data.remove_prefix(newline + 1);
     }
     return paths;
+}
+
+std::optional<std::string> waylandUriListTextFallback(std::string_view data) {
+    if (!parseWaylandUriList(data).empty()) return std::nullopt;
+    std::string result;
+    while (!data.empty()) {
+        const auto newline = data.find('\n');
+        auto line = data.substr(0, newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (!line.empty() && !line.starts_with('#')) {
+            if (!result.empty()) result.push_back('\n');
+            result.append(line);
+        }
+        if (newline == data.npos) break;
+        data.remove_prefix(newline + 1);
+    }
+    if (result.empty()) return std::nullopt;
+    return result;
 }
 
 std::vector<std::filesystem::path> parseWaylandFileSelection(std::string_view mime, std::string_view data) {

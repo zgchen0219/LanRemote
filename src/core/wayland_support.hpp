@@ -23,6 +23,7 @@ std::string_view selectWaylandClipboardMime(std::span<const std::string> mimes);
 std::vector<std::string_view> waylandOfferedMimeTypes(std::string_view mime);
 std::string formatWaylandFileSelection(std::string_view mime, const std::vector<std::filesystem::path>& paths);
 std::vector<std::filesystem::path> parseWaylandUriList(std::string_view data);
+std::optional<std::string> waylandUriListTextFallback(std::string_view data);
 
 std::vector<std::filesystem::path> parseWaylandFileSelection(std::string_view mime, std::string_view data);
 

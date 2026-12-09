@@ -532,6 +532,24 @@ QToolBar QToolButton:checked {
     color: %20;
     border-color: %8;
 }
+QToolBarExtension, QToolBar QToolButton#qt_toolbar_ext_button {
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    border-radius: 6px;
+}
+QToolBarExtension:hover, QToolBarExtension:pressed, QToolBarExtension:checked,
+QToolBar QToolButton#qt_toolbar_ext_button:hover,
+QToolBar QToolButton#qt_toolbar_ext_button:pressed,
+QToolBar QToolButton#qt_toolbar_ext_button:checked {
+    background-color: %6;
+    border: none;
+}
+QToolBar::separator {
+    background-color: %4;
+    width: 1px;
+    margin: 5px 4px;
+}
 QStatusBar {
     background-color: %3;
     border-top: 1px solid %4;

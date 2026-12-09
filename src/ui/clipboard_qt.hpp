@@ -51,9 +51,17 @@ public:
     std::function<void(std::size_t)> onFilesSynced;
 
 private:
-    void updateSnapshot();
-    void storeLocalSnapshot(std::optional<ClipboardContent> snapshot, std::vector<std::filesystem::path> paths);
+    using Pending = std::variant<ClipboardContent, ClipboardFiles>;
+    void updateSnapshot(bool forceNotify = false);
+    void storeLocalSnapshot(std::optional<ClipboardContent> snapshot, std::vector<std::filesystem::path> paths,
+                            bool forceNotify = false);
+    void applyWriteNow(Pending pending);
+#ifdef Q_OS_LINUX
+    void handleFocusGained();
+    void flushDeferredRemoteWrite();
+#endif
 #ifdef LANREMOTE_HAS_WAYLAND
+    bool portalClipboardAvailable() const;
     void updatePortalSnapshot(std::string mime, std::vector<std::uint8_t> data);
     std::shared_ptr<wayland::WaylandPortal> portal_;
     std::uint64_t writeGeneration_{};
@@ -61,8 +69,12 @@ private:
 #endif
 #ifdef Q_OS_MACOS
     std::int64_t lastChangeCount_{};
+    void* noAppNapActivity_{};
 #endif
-    using Pending = std::variant<ClipboardContent, ClipboardFiles>;
+#ifdef Q_OS_LINUX
+    bool isWayland_{};
+    bool deferredFlushScheduled_{};
+#endif
     void queueWrite(Pending pending);
     void applyPending();
     bool applyFileUrls(const ClipboardFiles& files);
@@ -72,8 +84,10 @@ private:
     std::optional<ClipboardContent> snapshot_;
     ClipboardFiles files_;
     std::optional<Pending> pending_;
+    std::optional<Pending> deferredRemoteWrite_;
     QString localOnlyText_;
     std::string lastRemoteDigest_;
+    std::string lastObservedLocalDigest_;
     bool applyScheduled_{};
     bool applyingRemote_{};
 };
