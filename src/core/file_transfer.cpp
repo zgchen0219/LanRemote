@@ -1,4 +1,5 @@
 #include "core/file_transfer.hpp"
+#include "core/file_paths.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,22 +53,7 @@ constexpr std::string_view hexDigits = "0123456789abcdef";
     throw std::system_error(errno, std::generic_category(), std::string(action));
 }
 
-class Descriptor {
-public:
-    explicit Descriptor(int value = -1) : fd_(value) {}
-    ~Descriptor() { if (fd_ >= 0) ::close(fd_); }
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-    Descriptor(Descriptor&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    Descriptor& operator=(Descriptor&& other) noexcept {
-        std::swap(fd_, other.fd_);
-        return *this;
-    }
-    int get() const { return fd_; }
-
-private:
-    int fd_;
-};
+using file_paths::Descriptor;
 
 class Digest {
 public:
@@ -103,7 +89,7 @@ private:
 };
 
 bool validId(std::string_view id) {
-    return id.size() == 2 * idSize && id.find_first_not_of(hexDigits) == std::string_view::npos;
+    return validTransferId(id);
 }
 
 bool validDigest(std::string_view digest) {
@@ -180,6 +166,10 @@ void writeChunk(int fd, ByteView data) {
     }
 }
 
+} // namespace
+
+namespace file_paths {
+
 std::string versionedName(const std::string& name, std::size_t version) {
     if (version == 0) {
         return name;
@@ -192,12 +182,12 @@ std::string versionedName(const std::string& name, std::size_t version) {
     return name.substr(0, dot) + suffix + name.substr(dot);
 }
 
-int renameExclusive(int directory, const char* part, const char* final, bool& linked) {
+int renameExclusive(int fromDirectory, const char* from, int toDirectory, const char* to, bool& linked) {
     linked = false;
 #ifdef __APPLE__
-    const int result = ::renameatx_np(directory, part, directory, final, RENAME_EXCL);
+    const int result = ::renameatx_np(fromDirectory, from, toDirectory, to, RENAME_EXCL);
 #elif defined(__linux__) && defined(SYS_renameat2)
-    const int result = static_cast<int>(::syscall(SYS_renameat2, directory, part, directory, final, RENAME_NOREPLACE));
+    const int result = static_cast<int>(::syscall(SYS_renameat2, fromDirectory, from, toDirectory, to, RENAME_NOREPLACE));
 #else
     errno = ENOSYS;
     const int result = -1;
@@ -206,12 +196,16 @@ int renameExclusive(int directory, const char* part, const char* final, bool& li
         return result;
     }
     // Filesystems lacking exclusive rename can still publish a verified file atomically.
-    if (::linkat(directory, part, directory, final, 0) != 0) {
+    if (::linkat(fromDirectory, from, toDirectory, to, 0) != 0) {
         return -1;
     }
     linked = true;
     return 0;
 }
+
+} // namespace file_paths
+
+namespace {
 
 class PartialFile {
 public:
@@ -222,7 +216,7 @@ public:
             ioError("Open downloads directory");
         }
         for (std::size_t version = 0; version < maxNames; ++version) {
-            auto candidate = versionedName(name, version) + ".part";
+            auto candidate = file_paths::versionedName(name, version) + ".part";
             const int fd = ::openat(directory_.get(), candidate.c_str(),
                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd >= 0) {
@@ -254,9 +248,9 @@ public:
             ioError("Flush partial file");
         }
         for (std::size_t version = 0; version < maxNames; ++version) {
-            auto candidate = versionedName(name, version);
+            auto candidate = file_paths::versionedName(name, version);
             bool linked{};
-            if (renameExclusive(directory_.get(), part_.c_str(), candidate.c_str(), linked) == 0) {
+            if (file_paths::renameExclusive(directory_.get(), part_.c_str(), directory_.get(), candidate.c_str(), linked) == 0) {
                 // A successful rename already removed the old entry. Another receiver may now claim it.
                 if (!linked || ::unlinkat(directory_.get(), part_.c_str(), 0) == 0 || errno == ENOENT) {
                     part_.clear();
@@ -287,14 +281,17 @@ struct Transfer {
     Clock::time_point last_report{};
     std::optional<FileTransferState> last_reported_state;
     Digest digest;
+    TransferPurpose purpose{};
+    std::string drag_id;
 };
 
 struct Incoming {
     Incoming(const std::filesystem::path& directory, std::string name, std::uint64_t size)
-        : transfer{std::move(name), size}, file(directory, transfer.filename) {}
+        : transfer{std::move(name), size}, file(directory, transfer.filename), directory(directory) {}
 
     Transfer transfer;
     PartialFile file;
+    std::filesystem::path directory;
     std::uint64_t acked{};
 };
 
@@ -313,9 +310,20 @@ struct Outgoing {
 
 struct Start {
     std::string id;
-    std::filesystem::path source;
-    std::string filename;
+    FileTransferRequest request;
+    Descriptor opened;
 };
+
+constexpr std::array<std::string_view, 3> purposeNames{"default", "dnd_staging", "clipboard_staging"};
+
+void validatePurpose(TransferPurpose purpose, std::string_view drag, std::string_view item) {
+    if (static_cast<std::size_t>(purpose) >= purposeNames.size() ||
+        ((!drag.empty() || purpose != TransferPurpose::Default) && !validId(drag)) ||
+        ((!item.empty() || purpose != TransferPurpose::Default) && !validId(item)) ||
+        (!item.empty() && drag.empty())) {
+        throw std::invalid_argument("Invalid file transfer purpose or batch metadata");
+    }
+}
 
 struct Cancel {
     std::string id;
@@ -340,6 +348,28 @@ bool fileMessage(MsgType type) {
 }
 
 } // namespace
+
+FileOffer decodeFileOffer(const Packet& packet) {
+    if (packet.header.type != MsgType::FileOffer || packet.payload.size() != packet.header.payload_len ||
+        packet.payload.size() > maxMetadata) {
+        throw std::invalid_argument("Invalid file offer packet");
+    }
+    try {
+        const auto value = decodeJson(packet);
+        FileOffer offer{value.at("transfer_id").get<std::string>(), value.at("filename").get<std::string>(),
+                        jsonUnsigned(value, "size"), TransferPurpose::Default,
+                        value.value("drag_id", ""), value.value("item_id", "")};
+        const auto purpose = std::ranges::find(purposeNames, value.value("purpose", "default"));
+        if (!validId(offer.transfer_id) || purpose == purposeNames.end()) {
+            throw std::invalid_argument("Invalid file offer ID or purpose");
+        }
+        offer.purpose = static_cast<TransferPurpose>(purpose - purposeNames.begin());
+        validatePurpose(offer.purpose, offer.drag_id, offer.item_id);
+        return offer;
+    } catch (const Json::exception& error) {
+        throw std::invalid_argument(error.what());
+    }
+}
 
 std::string sanitizeFilename(std::string_view filename) {
     if (const auto split = filename.find_last_of("/\\"); split != std::string_view::npos) {
@@ -377,8 +407,10 @@ std::string sanitizeFilename(std::string_view filename) {
 }
 
 struct FileTransferManager::Impl {
-    Impl(std::filesystem::path path, SendPacket transport, ProgressCallback progress)
-        : directory(std::move(path)), send(std::move(transport)), callback(std::move(progress)) {
+    Impl(std::filesystem::path path, SendPacket transport, ProgressCallback progress,
+         DestinationResolver resolver, OfferValidator validator)
+        : directory(std::move(path)), send(std::move(transport)), callback(std::move(progress)),
+          destination(std::move(resolver)), validate(std::move(validator)) {
         if (directory.empty() || !send) {
             throw std::invalid_argument("File transfer requires a download directory and Bulk transport");
         }
@@ -396,7 +428,7 @@ struct FileTransferManager::Impl {
         transfer.last_reported_state = state;
         const auto seconds = std::chrono::duration<double>(now - transfer.started).count();
         const auto speed = seconds > 0 ? static_cast<double>(transfer.progressed) / seconds / 1'000'000.0 : 0;
-        report({std::move(id), transfer.filename, transfer.progressed, transfer.total, speed, state, std::move(detail)});
+        report({std::move(id), transfer.filename, transfer.progressed, transfer.total, speed, state, std::move(detail), transfer.purpose, transfer.drag_id});
     }
 
     void report(FileTransferProgress progress) const noexcept {
@@ -487,13 +519,31 @@ struct FileTransferManager::Impl {
         signals.push_back(std::move(packet));
     }
 
-    void start(const Start& request) {
+    template<class Map>
+    static bool atCapacity(const Map& transfers, TransferPurpose purpose) {
+        const bool staged = purpose != TransferPurpose::Default;
+        const auto count = std::ranges::count_if(transfers, [staged](const auto& entry) {
+            return (entry.second.transfer.purpose != TransferPurpose::Default) == staged;
+        });
+        return static_cast<std::size_t>(count) >= (staged ? dragFileLimit : maxActive);
+    }
+
+    void start(Start& command) {
+        const auto& request = command.request;
+        const auto& id = command.id;
         auto friendlyName = sanitizeFilename(request.filename);
+        if (outgoing.contains(id) || incoming.contains(id)) {
+            return;
+        }
         try {
-            if (outgoing.size() >= maxActive) {
+            if (atCapacity(outgoing, request.purpose)) {
                 throw std::runtime_error("Too many outgoing file transfers");
             }
-            Descriptor source(::open(request.source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+            const int noFollow = request.purpose != TransferPurpose::Default ? O_NOFOLLOW : 0;
+            auto source = std::move(command.opened);
+            if (source.get() < 0) {
+                source = Descriptor(::open(request.source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | noFollow));
+            }
             if (source.get() < 0) {
                 ioError("Open source file");
             }
@@ -505,43 +555,62 @@ struct FileTransferManager::Impl {
                 throw std::runtime_error("Source must be a regular file");
             }
             const auto size = static_cast<std::uint64_t>(info.st_size);
-            auto packet = makeJsonPacket(MsgType::FileOffer, 0,
-                {{"transfer_id", request.id}, {"filename", request.filename}, {"size", size}});
+            Json offer{{"transfer_id", id}, {"filename", request.filename}, {"size", size}};
+            if (request.purpose != TransferPurpose::Default || !request.drag_id.empty()) {
+                offer["purpose"] = purposeNames.at(static_cast<std::size_t>(request.purpose));
+                offer["drag_id"] = request.drag_id;
+                if (!request.item_id.empty()) {
+                    offer["item_id"] = request.item_id;
+                }
+            }
+            auto packet = makeJsonPacket(MsgType::FileOffer, 0, offer);
             if (packet.payload.size() > maxMetadata) {
                 throw std::runtime_error("File offer metadata is too large");
             }
-            auto [it, inserted] = outgoing.try_emplace(request.id, friendlyName, size, std::move(source));
-            if (!inserted) {
-                throw std::runtime_error("Duplicate outgoing transfer ID");
-            }
+            auto it = outgoing.try_emplace(id, friendlyName, size, std::move(source)).first;
+            it->second.transfer.purpose = request.purpose;
+            it->second.transfer.drag_id = request.drag_id;
             queueSignal(std::move(packet));
-            publish(request.id, it->second.transfer, FileTransferState::Offered);
+            publish(id, it->second.transfer, FileTransferState::Offered);
         } catch (const std::exception& failure) {
-            outgoing.erase(request.id);
-            report({request.id, std::move(friendlyName), 0, 0, 0, FileTransferState::Failed, failure.what()});
+            outgoing.erase(id);
+            report({id, std::move(friendlyName), 0, 0, 0, FileTransferState::Failed, failure.what(),
+                    request.purpose, request.drag_id});
         }
     }
 
-    void offer(const std::string& id, const Json& value) {
+    void offer(const FileOffer& offer) {
+        const auto& id = offer.transfer_id;
         if (incoming.contains(id) || outgoing.contains(id)) {
             return;
         }
-        if (incoming.size() >= maxActive) {
+        if (offer.purpose == TransferPurpose::Default && atCapacity(incoming, offer.purpose)) {
             queueSignal(acceptPacket(id, false, 0, "Too many incoming file transfers"));
             return;
         }
-        auto filename = sanitizeFilename(value.at("filename").get<std::string>());
-        const auto total = jsonUnsigned(value, "size");
+        auto filename = sanitizeFilename(offer.filename);
         try {
-            auto [position, inserted] = incoming.try_emplace(id, directory, filename, total);
-            if (inserted) {
-                queueSignal(acceptPacket(id, true, 0));
-                publish(id, position->second.transfer, FileTransferState::Offered);
+            if (offer.purpose != TransferPurpose::Default && (!destination || (validate && !validate(offer)))) {
+                throw std::runtime_error("Unsolicited staged transfer");
             }
+            if (offer.purpose != TransferPurpose::Default && atCapacity(incoming, offer.purpose)) {
+                throw std::runtime_error("Too many incoming file transfers");
+            }
+            const auto target = offer.purpose == TransferPurpose::Default ? directory
+                : destination(offer.purpose, offer.drag_id);
+            if (target.empty()) {
+                throw std::runtime_error("No staging destination");
+            }
+            auto position = incoming.try_emplace(id, target, filename, offer.size).first;
+            position->second.transfer.purpose = offer.purpose;
+            position->second.transfer.drag_id = offer.drag_id;
+            queueSignal(acceptPacket(id, true, 0));
+            publish(id, position->second.transfer, FileTransferState::Offered);
         } catch (const std::exception& failure) {
             incoming.erase(id);
             queueSignal(acceptPacket(id, false, 0, "Could not open destination file"));
-            report({id, std::move(filename), 0, total, 0, FileTransferState::Failed, failure.what()});
+            report({id, std::move(filename), 0, offer.size, 0, FileTransferState::Failed, failure.what(),
+                    offer.purpose, offer.drag_id});
         }
     }
 
@@ -608,7 +677,7 @@ struct FileTransferManager::Impl {
                 throw std::runtime_error("File SHA-256 verification failed");
             }
             const auto finalName = it->second.file.publish(item.filename);
-            const auto saved = (directory / finalName).string();
+            const auto saved = (it->second.directory / finalName).string();
             queueSignal(completePacket(id, "verified", supplied));
             publish(id, item, FileTransferState::Completed, saved);
             incoming.erase(it);
@@ -638,7 +707,7 @@ struct FileTransferManager::Impl {
             auto finished = incoming.extract(it);
             auto& item = finished.mapped().transfer;
             // Partial file is destroyed before notifying the caller.
-            FileTransferProgress progress{id, item.filename, item.progressed, item.total, 0, state, reason};
+            FileTransferProgress progress{id, item.filename, item.progressed, item.total, 0, state, reason, item.purpose, item.drag_id};
             finished = {};
             report(std::move(progress));
             found = true;
@@ -667,7 +736,7 @@ struct FileTransferManager::Impl {
                 return;
             }
             if (packet.header.type == MsgType::FileOffer) {
-                offer(id, value);
+                offer(decodeFileOffer(packet));
             } else if (packet.header.type == MsgType::FileAccept) {
                 accept(id, value);
             } else {
@@ -805,7 +874,8 @@ struct FileTransferManager::Impl {
             }
             for (const auto& command : remaining) {
                 if (const auto* start = std::get_if<Start>(&command)) {
-                    report({start->id, sanitizeFilename(start->filename), 0, 0, 0, FileTransferState::Cancelled, reason});
+                    report({start->id, sanitizeFilename(start->request.filename), 0, 0, 0, FileTransferState::Cancelled,
+                            reason, start->request.purpose, start->request.drag_id});
                 }
             }
         } catch (...) {
@@ -817,6 +887,8 @@ struct FileTransferManager::Impl {
     const std::filesystem::path directory;
     SendPacket send;
     ProgressCallback callback;
+    DestinationResolver destination;
+    OfferValidator validate;
     std::map<std::string, Incoming> incoming;
     std::map<std::string, Outgoing> outgoing;
     std::deque<Packet> signals;
@@ -830,22 +902,39 @@ struct FileTransferManager::Impl {
     std::thread::id workerId;
 };
 
-FileTransferManager::FileTransferManager(std::filesystem::path download_directory, SendPacket send, ProgressCallback progress)
-    : impl_(std::make_unique<Impl>(std::move(download_directory), std::move(send), std::move(progress))) {}
+FileTransferManager::FileTransferManager(std::filesystem::path download_directory, SendPacket send,
+                                         ProgressCallback progress, DestinationResolver destination,
+                                         OfferValidator validate)
+    : impl_(std::make_unique<Impl>(std::move(download_directory), std::move(send), std::move(progress),
+                                  std::move(destination), std::move(validate))) {}
 FileTransferManager::~FileTransferManager() { close(); }
 
 std::string FileTransferManager::sendFile(const std::filesystem::path& source, std::string filename) {
-    if (source.empty()) {
+    return sendFile(FileTransferRequest{source, std::move(filename), TransferPurpose::Default, {}, {}, {}});
+}
+
+std::string FileTransferManager::sendFile(const FileTransferRequest& request) {
+    return sendOpenedFile(request, -1);
+}
+
+std::string FileTransferManager::sendOpenedFile(const FileTransferRequest& request, int descriptor) {
+    Descriptor opened(descriptor);
+    if (request.source.empty()) {
         throw std::invalid_argument("Source file path is empty");
     }
-    if (filename.empty()) {
-        filename = source.filename().string();
+    validatePurpose(request.purpose, request.drag_id, request.item_id);
+    auto copy = request;
+    if (copy.filename.empty()) {
+        copy.filename = copy.source.filename().string();
     }
-    if (filename.size() > 4096) {
+    if (copy.filename.size() > 4096) {
         throw std::invalid_argument("Filename is too long");
     }
-    auto id = generateRandomHex(idSize);
-    if (!impl_->enqueue(Start{id, source, std::move(filename)})) {
+    auto id = copy.transfer_id.empty() ? generateRandomHex(idSize) : copy.transfer_id;
+    if (!validId(id)) {
+        throw std::invalid_argument("Invalid transfer ID");
+    }
+    if (!impl_->enqueue(Start{id, std::move(copy), std::move(opened)})) {
         throw std::runtime_error("File transfer queue is full or closed");
     }
     return id;

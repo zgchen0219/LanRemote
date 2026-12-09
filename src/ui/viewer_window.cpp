@@ -4,6 +4,8 @@
 #include "core/session_viewer.hpp"
 #include "ui/file_transfer_ui.hpp"
 #include "ui/video_widget.hpp"
+#include "ui/outbound_drag_bridge.hpp"
+#include <QPointer>
 
 #include <QAction>
 #include <QCloseEvent>
@@ -98,6 +100,18 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     setCentralWidget(container);
     video_->onMouse = [this](const MouseEvent& event) { session_.sendMouseEvent(event); };
     video_->onKey = [this](const KeyEvent& event) { session_.sendKeyEvent(event); };
+    video_->canDropToTarget = [this] { return pending_target_drop_.empty() && session_.peerSupportsDragDrop(); };
+    video_->dropBackend = [this] { return session_.peerDragBackend(); };
+    video_->canReverseDrag = [this] { return reverse_drag_.empty() && session_.peerSupportsReverseDrag(); };
+    video_->onReverseProbe = [this](const DragReverseProbe& probe) { return session_.probeReverseDrag(probe); };
+    video_->onReverseCancel = [this](std::string_view drag) { session_.cancelReverseDrag(drag); };
+    video_->onDrag = [this](const DragMessage& message) {
+        if (const auto* enter = std::get_if<DragEnter>(&message)) return session_.sendDragEnter(*enter);
+        if (const auto* move = std::get_if<DragMove>(&message)) return session_.sendDragMove(*move);
+        if (const auto* leave = std::get_if<DragLeave>(&message)) return session_.sendDragLeave(*leave);
+        return false;
+    };
+    video_->onFileDrop = [this](const auto& paths, const auto& target) { sendDrop(paths, target); };
 
     auto* toolbar = addToolBar(tr("会话控制"));
     toolbar->setObjectName(QStringLiteral("sessionToolbar"));
@@ -185,6 +199,12 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     clipboard->setChecked(true);
     connect(clipboard, &QAction::toggled, this, [this](bool enabled) { session_.setClipboardEnabled(enabled); });
 
+    auto* seamless = toolbar->addAction(tr("无缝拖放"));
+    seamless->setCheckable(true);
+    seamless->setChecked(true);
+    seamless->setToolTip(tr("从 Wayland 被控端取回文件时，请用跨机文件复制粘贴"));
+    connect(seamless, &QAction::toggled, video_, &VideoWidget::setSeamlessDropsEnabled);
+
     auto* files = toolbar->addAction(tr("发送文件"));
     connect(files, &QAction::triggered, this, [this] {
         sendFiles(QFileDialog::getOpenFileNames(this, tr("发送文件")));
@@ -192,6 +212,9 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     transfers_ = new FileTransferPanel(this);
     statusBar()->addPermanentWidget(transfers_, 1);
     transfers_->onCancel = [this](const std::string& id) { session_.cancelFile(id); };
+    transfers_->onOpenDropDirectory = [this](const std::string& drag) {
+        if (!session_.openDropDirectory(drag)) statusBar()->showMessage(tr("无法请求被控端打开目录"), 5000);
+    };
 
     auto* refresh = toolbar->addAction(tr("刷新画面"));
     connect(refresh, &QAction::triggered, this, [this] { session_.requestIdr(); });
@@ -223,6 +246,8 @@ void ViewerWindow::setFrame(RawVideoFrame frame) { video_->setFrame(std::move(fr
 
 void ViewerWindow::setReconnecting(bool active, const QString& message) {
     if (active) {
+        pending_target_drop_.clear();
+        reverse_drag_.clear();
         reconnecting_label_->setText(message.isEmpty() ? tr("网络波动，正在重连…") : message);
         reconnecting_bar_->show();
         statusBar()->showMessage(reconnecting_label_->text());
@@ -266,6 +291,91 @@ void ViewerWindow::setTransferProgress(const FileTransferProgress& progress) {
     transfers_->updateTransfer(progress);
 }
 
+void ViewerWindow::handleReverseOffer(const DragReverseOffer& offer) {
+    if (!video_->takeReverseOffer(offer.drag_id)) {
+        if (offer.ok) session_.cancelReverseDrag(offer.drag_id);
+        return;
+    }
+    if (!offer.ok) return; // Ordinary window movement and text selection stay in the remote session.
+    reverse_drag_ = offer.drag_id;
+    video_->acknowledgeReverseHandoff();
+    const QPointer<ViewerWindow> window(this);
+    const auto id = offer.drag_id;
+    startOutboundDrag(*this, offer, {
+        .pull = [window, id](ReversePullCallback callback) {
+            return window && window->reverse_drag_ == id && window->session_.pullReverseDrag(id, std::move(callback));
+        },
+        .finish = [window, id](bool save) {
+            return window && window->reverse_drag_ == id ? window->session_.finishReverseDrag(id, save)
+                : ReversePullResult{{}, false, "Remote window is unavailable"};
+        },
+        .cancel = [window, id] {
+            if (window && window->reverse_drag_ == id) window->session_.cancelReverseDrag(id);
+        },
+        .status = [window, id](const QString& status) {
+            if (window && (window->reverse_drag_.empty() || window->reverse_drag_ == id)) {
+                window->statusBar()->showMessage(status, 8000);
+            }
+        },
+        .ended = [window, id] {
+            if (window && window->reverse_drag_ == id) {
+                window->reverse_drag_.clear();
+                window->video_->releaseInput();
+            }
+        }
+    });
+}
+
+void ViewerWindow::setDragFeedback(const DragFeedback& feedback) {
+    if (feedback.result != DragResult::Pending && feedback.drag_id == pending_target_drop_) {
+        pending_target_drop_.clear();
+    }
+    QString message;
+    switch (feedback.result) {
+    case DragResult::Pending: message = tr("正在投递到目标界面…"); break;
+    case DragResult::Delivered: message = tr("已投递到目标界面"); break;
+    case DragResult::FallbackPaste: message = tr("已向目标界面发送粘贴操作"); break;
+    case DragResult::FallbackDefault:
+        message = feedback.saved_paths.empty() ? tr("投递已取消或没有完整文件到达")
+                                               : tr("目标无法完成拖放，文件已保存至默认目录");
+        break;
+    case DragResult::Failed: message = tr("投递失败，请查看文件传输结果"); break;
+    }
+    statusBar()->showMessage(message, 8000);
+    transfers_->showDropFeedback(message, feedback);
+}
+
+void ViewerWindow::sendDrop(const std::vector<std::filesystem::path>& paths, const std::optional<DragEnter>& target) {
+    QStringList ordinary;
+    if (!target) {
+        for (const auto& path : paths) ordinary << QFile::decodeName(path.c_str());
+        sendFiles(ordinary);
+        return;
+    }
+
+    DragDrop drop{target->drag_id, target->position, {}};
+    drop.transfer_ids.reserve(paths.size());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto& file = target->files[i];
+        try {
+            const auto id = generateRandomHex(16);
+            drop.transfer_ids.push_back(session_.sendFile(
+                {paths[i], file.filename, TransferPurpose::DndStaging, target->drag_id, file.item_id, id}));
+        } catch (const std::exception&) {
+            ordinary << QFile::decodeName(paths[i].c_str());
+        }
+    }
+    if (drop.transfer_ids.empty()) {
+        session_.sendDragLeave({target->drag_id, "cancelled"});
+    } else if (session_.sendDragDrop(drop)) {
+        pending_target_drop_ = drop.drag_id;
+        setDragFeedback({drop.drag_id, "delivering", DragResult::Pending, {}, {}});
+    } else {
+        statusBar()->showMessage(tr("无法发送落点 · 已接收的文件将保存至默认目录"), 8000);
+    }
+    if (!ordinary.isEmpty()) sendFiles(ordinary);
+}
+
 void ViewerWindow::sendFiles(const QStringList& paths) {
     for (const auto& path : paths) {
         try {
@@ -307,6 +417,11 @@ void ViewerWindow::selectDisplay() {
 }
 
 void ViewerWindow::closeEvent(QCloseEvent* event) {
+    if (!reverse_drag_.empty()) {
+        session_.cancelReverseDrag(reverse_drag_);
+        reverse_drag_.clear();
+    }
+    video_->setSeamlessDropsEnabled(false);
     video_->setHideLocalCursor(false);
     video_->releaseInput();
     video_->onMouse = {};

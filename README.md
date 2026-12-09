@@ -3,7 +3,7 @@
 LanRemote 是面向局域网及公网 P2P 日常办公的跨平台远程桌面应用。同一个程序可以当被控端（Host），也可以当主控端（Viewer）。支持 macOS 12.3+（Apple Silicon / Intel）和 Ubuntu 22.04 / 24.04（X11 或 Wayland）。分发包的实际 macOS 最低版本还取决于打包时使用的 Qt、FFmpeg 和其他动态库。
 
 - H.264 硬件编码优先。画面静止时补发清晰帧，再降低编码频率，便于阅读代码和文档。
-- 支持 macOS ↔ Ubuntu 的 Cmd/Ctrl 办公快捷键互通、像素滚轮、多显示器、双向文本与 PNG 剪贴板，以及拖拽文件传输。
+- 支持 macOS ↔ Ubuntu 的 Cmd/Ctrl 办公快捷键互通、像素滚轮、多显示器、双向文本与 PNG 剪贴板，以及双向无缝文件拖拽和跨机文件复制粘贴。
 - 连接使用 TLS 1.3。首次连接在可信场合核对完整 SHA-256 证书指纹（TOFU），再使用 Host 显示的六位 PIN 配对。可选择记住已核对的设备。
 
 ## 连接与使用
@@ -19,14 +19,21 @@ LanRemote 是面向局域网及公网 P2P 日常办公的跨平台远程桌面�
 ./build/lanremote --version
 ./build/lanremote --discover
 ./build/lanremote --wan-id
-./build/lanremote --headless-host --pin 123456 --port 17890 \
+./build/lanremote --headless-host --pin <HOST_PIN> --port 17890 \
   [--signal-server <SIGNAL_HOST>] [--signal-psk-file /path/to/signal.psk] \
   [--wan-allow-pin] [--wan-bypass-tun 1]
 ./build/lanremote --wan-probe --signal-server <SIGNAL_HOST> --signal-psk-file /path/to/signal.psk \
   [--wan-id <SHORT_ID_OR_CARD>] [--wan-bypass-tun 1]
 ```
 
-将示例 PIN 与 `<SIGNAL_HOST>` 替换为实际配置。`--discover` 扫描约三秒；`--wan-id` 打印本机公网短 ID 与含完整 SHA-256 指纹的设备名片；`--headless-host` 使用 GUI 构建中的本机平台后端但不创建主窗口（可选接入公网信令待机，默认仅允许已信任设备公网接入，需显式 `--wan-allow-pin` 才临时开放公网 6 位 PIN）。Wayland 仍需在已登录的桌面中通过系统 Portal 授权。配置 `LANREMOTE_BUILD_GUI=OFF` 可以只构建核心库、支持 `--version` / `--discover` / `--wan-id` / `--wan-probe` 的 CLI 和单测，适合无图形环境的 CI。
+将 `<HOST_PIN>` 与 `<SIGNAL_HOST>` 替换为实际配置。`--discover` 扫描约三秒；`--wan-id` 打印本机公网短 ID 与含完整 SHA-256 指纹的设备名片；`--headless-host` 使用 GUI 构建中的本机平台后端但不创建主窗口（可选接入公网信令待机，默认仅允许已信任设备公网接入，需显式 `--wan-allow-pin` 才临时开放公网 6 位 PIN）。Wayland 仍需在已登录的桌面中通过系统 Portal 授权。配置 `LANREMOTE_BUILD_GUI=OFF` 可以只构建核心库、支持 `--version` / `--discover` / `--wan-id` / `--wan-probe` 的 CLI 和单测，适合无图形环境的 CI。
+
+### 双向无缝文件拖拽与跨机文件复制粘贴
+
+- **主控 → 被控**。开启远程窗口工具栏的「无缝拖放」，将本机常规文件拖到远程画面中的目标界面，再松开。画面高亮时将按落点投递。拖到黑边、工具栏或状态栏，关闭开关，使用「发送文件」，或目标拒绝投递时，文件保存到被控端的 `~/Downloads/LanRemote/`（或已配置的目录）。
+- **被控 → 主控**。在远程画面中按住左键拖起常规文件，向画面外拖动并越过视频控件边界。只有被控端确认当前是文件拖拽才接力。接力后可松手到本地 Finder、文件管理器或接受相应文件拖拽类型的应用。macOS 主控使用 AppKit 文件承诺，小批次预拉取，大批次由目标请求时传输。Linux 主控先拉取再开始本地拖放，拉取完成时若已松手，则保存到主控端的默认接收目录。
+- **平台能力**。macOS 被控端支持 AppKit 定向投递和常规文件反向捕获。X11 被控端使用 XDND，取决于源或目标窗口是否支持文件 URI。Wayland 被控端仅支持可关闭的正向自动粘贴兜底，反向取文件请用跨机复制粘贴。目录与符号链接不参与无缝拖放。
+- **跨机文件复制粘贴**。在任一端的文件管理器复制本地常规文件，保持两端的剪贴板同步开启。在接收端看到文件可粘贴后，使用系统粘贴快捷键。合计不超过 50 MiB 的文件会自动拉取到本机暂存目录。较大的文件可使用拖拽或「发送文件」。
 
 ### 公网 P2P 模式、自建信令与代理直绑绕过
 
@@ -124,7 +131,7 @@ packaging/linux/build_ubuntu.sh --install-deps
 
 ```bash
 packaging/linux/package_deb.sh
-sudo apt install "./dist/lanremote_0.2.0_$(dpkg --print-architecture).deb"
+sudo apt install "./dist/lanremote_0.3.0_$(dpkg --print-architecture).deb"
 lanremote
 ```
 

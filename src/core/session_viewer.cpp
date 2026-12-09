@@ -264,8 +264,10 @@ private:
         if (options.pin.empty() && !known) {
             throw std::runtime_error("A PIN is required for an unknown certificate");
         }
-        const Json hello{{"channel", "control"}, {"session_id", ""}, {"device_name", options.device_name},
-                         {"os", osName(options.os)}};
+        Json hello{{"channel", "control"}, {"session_id", ""}, {"device_name", options.device_name},
+                   {"os", osName(options.os)}};
+        const auto localCaps = localOfficeCapabilities(officeOptions_.clipboard, !wan || bound.bulk, nullptr, true);
+        writeOfficeCapabilities(hello, localCaps);
         std::optional<Json> challenge;
         const auto readChallenge = [&] {
             const auto first = control->recvPacket(handshakeTimeout);
@@ -354,7 +356,10 @@ private:
         std::shared_ptr<OfficeChannels> channels;
         {
             std::lock_guard lock(mutex_);
-            channels = std::make_shared<OfficeChannels>(control, officeOptions_);
+            auto officeOptions = officeOptions_;
+            officeOptions.local_capabilities = localCaps;
+            officeOptions.peer_capabilities = readOfficeCapabilities(auth);
+            channels = std::make_shared<OfficeChannels>(control, std::move(officeOptions));
             office_ = channels;
         }
         const auto weak = weak_from_this();
@@ -426,7 +431,11 @@ private:
 
     void controlPacket(Packet packet) {
         try {
-            if (packet.header.type == MsgType::ClipboardSync) {
+            if (isDragMessage(packet.header.type)) {
+                if (const auto channels = office()) {
+                    channels->receiveDragMessage(packet);
+                }
+            } else if (packet.header.type == MsgType::ClipboardSync) {
                 if (const auto channels = office()) {
                     channels->receiveClipboard(packet, ChannelType::Control);
                 }
@@ -684,6 +693,12 @@ void SessionViewer::connect(ViewerOptions options, PreboundChannels channels) {
     }
     auto optionsForOffice = impl_->officeOptions;
     optionsForOffice.on_transfer = impl_->callbacks.onTransferProgress;
+    optionsForOffice.drag_callbacks.accept_forward = false;
+    optionsForOffice.drag_callbacks.on_message = [callback = impl_->callbacks.onDragFeedback,
+                                                  reverse = impl_->callbacks.onReverseOffer](const DragMessage& message) {
+        if (const auto* feedback = std::get_if<DragFeedback>(&message); callback && feedback) callback(*feedback);
+        if (const auto* offer = std::get_if<DragReverseOffer>(&message); reverse && offer) reverse(*offer);
+    };
     auto state = std::make_shared<ViewerConnection>(impl_->identity, impl_->trust, impl_->callbacks,
                                                     std::move(optionsForOffice));
     impl_->worker = std::jthread([state, options = std::move(options), channels = std::move(channels)]
@@ -776,6 +791,87 @@ std::string SessionViewer::sendFile(const std::filesystem::path& path, std::stri
         }
     }
     throw std::runtime_error("No active Host session");
+}
+
+std::string SessionViewer::sendFile(const FileTransferRequest& request) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) return office->sendFile(request);
+    }
+    throw std::runtime_error("No active Host session");
+}
+
+bool SessionViewer::peerSupportsDragDrop() const {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) return office->canSendDrag();
+    }
+    return false;
+}
+
+bool SessionViewer::peerSupportsReverseDrag() const {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) return office->canReverseDrag();
+    }
+    return false;
+}
+
+bool SessionViewer::probeReverseDrag(const DragReverseProbe& probe) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->canReverseDrag()) {
+            return office->dragController()->probeReverse(probe);
+        }
+    }
+    return false;
+}
+
+bool SessionViewer::pullReverseDrag(std::string_view drag, ReversePullCallback completion) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->canReverseDrag()) {
+            return office->dragController()->pullReverse(drag, std::move(completion));
+        }
+    }
+    return false;
+}
+
+ReversePullResult SessionViewer::finishReverseDrag(std::string_view drag, bool save) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->dragController()) {
+            return office->dragController()->finishReverse(drag, save);
+        }
+    }
+    return {{}, false, "Remote session is no longer active"};
+}
+
+void SessionViewer::cancelReverseDrag(std::string_view drag) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->dragController()) {
+            office->dragController()->cancelReverse(drag);
+        }
+    }
+}
+
+DndBackend SessionViewer::peerDragBackend() const {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) return office->peerDragBackend();
+    }
+    return DndBackend::None;
+}
+
+bool SessionViewer::sendDrag(const DragMessage& message, bool required) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->canSendDrag()) {
+            return state->send(encodeDragMessage(message), required);
+        }
+    }
+    return false;
+}
+
+bool SessionViewer::sendDragEnter(const DragEnter& message) { return sendDrag(message, true); }
+bool SessionViewer::sendDragMove(const DragMove& message) { return sendDrag(message, false); }
+bool SessionViewer::sendDragLeave(const DragLeave& message) { return sendDrag(message, true); }
+bool SessionViewer::sendDragDrop(const DragDrop& message) { return sendDrag(message, true); }
+
+bool SessionViewer::openDropDirectory(std::string_view drag_id) {
+    return sendDrag(DragFeedback{std::string(drag_id), "open_directory", DragResult::FallbackDefault, {}, {}}, false);
 }
 
 void SessionViewer::cancelFile(std::string_view id) {

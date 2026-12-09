@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/drag_drop_controller.hpp"
 #include "core/types.hpp"
 #include "net/channel.hpp"
 
@@ -17,6 +18,7 @@ class TlsContext;
 class TrustStore;
 class IClipboard;
 struct FileTransferProgress;
+struct FileTransferRequest;
 
 struct ViewerOptions {
     std::string host;
@@ -60,6 +62,8 @@ struct ViewerCallbacks {
     std::function<bool(const std::string&, const std::string&)> onVerifyPeerFingerprint;
     std::function<bool()> onRememberPeer;
     std::function<void(FileTransferProgress)> onTransferProgress;
+    std::function<void(DragFeedback)> onDragFeedback{};
+    std::function<void(DragReverseOffer)> onReverseOffer{};
 };
 
 class SessionViewer {
@@ -84,9 +88,23 @@ public:
     void setClipboardEnabled(bool enabled);
     void clipboardChanged();
     std::string sendFile(const std::filesystem::path& path, std::string filename = {});
+    std::string sendFile(const FileTransferRequest& request);
     void cancelFile(std::string_view transfer_id);
+    bool peerSupportsDragDrop() const;
+    bool peerSupportsReverseDrag() const;
+    bool probeReverseDrag(const DragReverseProbe& probe);
+    bool pullReverseDrag(std::string_view drag, ReversePullCallback completion);
+    ReversePullResult finishReverseDrag(std::string_view drag, bool save);
+    void cancelReverseDrag(std::string_view drag);
+    DndBackend peerDragBackend() const;
+    bool sendDragEnter(const DragEnter& message);
+    bool sendDragMove(const DragMove& message);
+    bool sendDragLeave(const DragLeave& message);
+    bool sendDragDrop(const DragDrop& message);
+    bool openDropDirectory(std::string_view drag_id);
 
 private:
+    bool sendDrag(const DragMessage& message, bool required);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -416,7 +416,7 @@ int main(int argc, char** argv) {
             return app.exec();
         }
         std::cout << "Usage: lanremote [--version | --discover | --wan-id | "
-                     "--headless-host --pin 123456 --port 17890 [--signal-server HOST] [--signal-psk-file PATH] "
+                     "--headless-host --pin PIN --port 17890 [--signal-server HOST] [--signal-psk-file PATH] "
                      "[--wan-allow-pin [0|1]] [--wan-bypass-tun [0|1]]]\n";
 #else
         std::cout << "Usage: lanremote --version | --discover | --wan-id\n";

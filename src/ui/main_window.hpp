@@ -23,6 +23,7 @@ namespace lanremote {
 
 class Discovery;
 class IInputInjector;
+class IDragDropBackend;
 class IPermissionChecker;
 class IPowerAssertion;
 class IScreenCapturer;
@@ -72,6 +73,7 @@ private:
     std::unique_ptr<IPermissionChecker> permissions_;
     std::unique_ptr<IPowerAssertion> power_assertion_;
     std::unique_ptr<QtClipboard> clipboard_;
+    std::unique_ptr<IDragDropBackend> drag_backend_;
     std::unique_ptr<TlsContext> identity_;
     std::unique_ptr<TrustStore> trust_;
     std::unique_ptr<WanConfigStore> wan_store_;

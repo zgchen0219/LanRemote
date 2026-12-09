@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/types.hpp"
+#include <filesystem>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 
@@ -36,6 +38,7 @@ public:
     virtual void injectKey(const KeyEvent& event) = 0;
     virtual void releaseAll() {}
     virtual std::string_view backendName() const { return {}; }
+    virtual bool inputAvailable() const { return true; }
 };
 
 struct ClipboardContent {
@@ -43,11 +46,49 @@ struct ClipboardContent {
     std::vector<std::uint8_t> data;
 };
 
+struct ClipboardFiles {
+    std::vector<std::filesystem::path> paths;
+    std::uint64_t revision{};
+};
+
 class IClipboard {
 public:
     virtual ~IClipboard() = default;
     virtual std::optional<ClipboardContent> read() const = 0;
     virtual void write(const ClipboardContent& content) = 0;
+    virtual bool supportsFileClipboard() const { return false; }
+    virtual ClipboardFiles readFiles() const { return {}; }
+    virtual std::uint64_t revision() const { return 0; }
+    virtual void writeFiles(const ClipboardFiles&) {}
+    virtual bool writeFilesForDrop(const ClipboardFiles&, std::stop_token) { return false; }
+};
+
+enum class DropDeliveryStatus { Delivered, FallbackPasteUsed, Unsupported, Failed };
+
+struct DropDeliveryResult {
+    DropDeliveryStatus status{DropDeliveryStatus::Unsupported};
+    std::string detail;
+};
+
+struct DraggedFileMeta {
+    std::filesystem::path path;
+    std::string filename;
+    std::uint64_t size{};
+};
+
+class IDragDropBackend {
+public:
+    virtual ~IDragDropBackend() = default;
+    virtual std::string_view backendName() const noexcept = 0;
+    virtual bool supportsOutboundDelivery() const noexcept = 0;
+    virtual bool supportsReverseCapture() const noexcept { return false; }
+    // Called from a worker. Stop requests must interrupt waits and unwind native input.
+    virtual DropDeliveryResult deliverDrop(std::uint32_t display_id, double norm_x, double norm_y,
+                                           const std::vector<DraggedFileMeta>& files,
+                                           std::stop_token stop = {}) = 0;
+    virtual void recordDragStart() {}
+    virtual std::vector<DraggedFileMeta> captureActiveDrag(std::uint32_t, double, double) { return {}; }
+    virtual void setWaylandPasteFallback(IClipboard*, bool) {}
 };
 
 class IPermissionChecker {

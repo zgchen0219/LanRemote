@@ -43,11 +43,13 @@ struct StreamSettings {
 class HostSession : public std::enable_shared_from_this<HostSession> {
 public:
     HostSession(IScreenCapturer& capture, IInputInjector& input, std::shared_ptr<IChannel> control,
-                std::vector<DisplayInfo> displays, OfficeOptions officeOptions, HostIdleConfig idle)
+                std::vector<DisplayInfo> displays, OfficeOptions officeOptions, HostIdleConfig idle,
+                IDragDropBackend* dragBackend, std::function<void(bool)> onInputPaused)
         : token(generateRandomHex(24)), fingerprint(control->getPeerFingerprintSha256()),
           kind(control->transportKind()), control_(std::move(control)),
           capture_(capture), input_(input), displays_(std::move(displays)),
-          office_(std::make_shared<OfficeChannels>(control_, std::move(officeOptions))),
+          dragBackend_(dragBackend), onInputPaused_(std::move(onInputPaused)),
+          office_(makeOffice(std::move(officeOptions))),
           idleConfig_(adjustIdleForTransport(idle, kind)),
           attachedDeadline_(std::chrono::steady_clock::now() + 10s) {
         const auto primary = std::ranges::find(displays_, true, &DisplayInfo::is_primary);
@@ -133,6 +135,7 @@ public:
             inputQueue_.clear();
         }
         inputReady_.notify_one();
+        cancelDelivery();
         office_->close();
     }
 
@@ -148,6 +151,15 @@ public:
         if (inputThread_.joinable()) {
             inputThread_.join();
         }
+        std::jthread delivery;
+        std::jthread watchdog;
+        {
+            std::lock_guard lock(deliveryMutex_);
+            delivery = std::move(deliveryThread_);
+            watchdog = std::move(deliveryWatchdog_);
+        }
+        if (delivery.joinable()) delivery.join();
+        if (watchdog.joinable()) watchdog.join();
         if (media_) {
             media_->close();
         }
@@ -159,11 +171,143 @@ public:
     const TransportKind kind;
 
 private:
+    std::shared_ptr<OfficeChannels> makeOffice(OfficeOptions options) {
+        if (options.local_capabilities.dnd) {
+            options.delivery_timeout = 5s;
+            options.drag_callbacks.deliver = [this](const DragDrop& drop, const DragDropController::Paths& paths) {
+                return beginDelivery(drop, paths);
+            };
+            options.drag_callbacks.cancel_delivery = [this](std::string_view) { cancelDelivery(); };
+        }
+        if (options.local_capabilities.reverse) {
+            options.drag_callbacks.capture_reverse = [this](const DragReverseProbe& probe) {
+                const auto& pos = probe.position;
+                auto files = dragBackend_->captureActiveDrag(pos.display_id, pos.norm_x, pos.norm_y);
+                if (!files.empty()) {
+                    buttons_.erase(MouseButton::Left);
+                    releaseTrackedInput();
+                }
+                DragDropController::Paths paths;
+                for (auto& file : files) paths.push_back(std::move(file.path));
+                return paths;
+            };
+        }
+        return std::make_shared<OfficeChannels>(control_, std::move(options));
+    }
+
+    void releaseTrackedInput() {
+        // Also release explicitly tracked events for injectors that implement releaseAll as a no-op.
+        for (auto [usage, event] : keys_) {
+            event.down = false;
+            event.modifiers = 0;
+            try { input_.injectKey(event); } catch (...) {}
+        }
+        for (auto [button, event] : buttons_) {
+            event.event_kind = MouseEventKind::ButtonUp;
+            try { input_.injectMouse(event); } catch (...) {}
+        }
+        keys_.clear();
+        buttons_.clear();
+        try { input_.releaseAll(); } catch (...) {}
+    }
+
+    void setInputPaused(bool pause) {
+        {
+            std::lock_guard dispatch(inputDispatchMutex_);
+            if (inputPaused_.exchange(pause) == pause) return;
+            if (pause) {
+                std::lock_guard queue(inputMutex_);
+                ++inputEpoch_;
+                inputQueue_.clear();
+            }
+            releaseTrackedInput();
+        }
+        if (onInputPaused_) {
+            try { onInputPaused_(pause); } catch (...) {}
+        }
+    }
+
+    void cancelDelivery() {
+        std::lock_guard lock(deliveryMutex_);
+        deliveryStop_.request_stop();
+        deliveryWatchdog_.request_stop();
+        setInputPaused(false);
+    }
+
+    DeliveryResult beginDelivery(const DragDrop& drop, const DragDropController::Paths& paths) {
+        if (!dragBackend_ || std::ranges::find(displays_, drop.position.display_id, &DisplayInfo::id) == displays_.end()) {
+            return DeliveryResult::Unsupported;
+        }
+        std::lock_guard lock(deliveryMutex_);
+        if (stopped_) return DeliveryResult::Failed;
+        if (deliveryThread_.joinable()) deliveryThread_.join();
+        if (deliveryWatchdog_.joinable()) deliveryWatchdog_.join();
+        deliveryStop_ = std::stop_source{};
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        setInputPaused(true);
+        try {
+            deliveryWatchdog_ = std::jthread([this, deadline, cancel = deliveryStop_](std::stop_token stop) mutable {
+                std::mutex mutex;
+                std::unique_lock lock(mutex);
+                std::condition_variable_any timer;
+                timer.wait_until(lock, stop, deadline, [] { return false; });
+                if (!stop.stop_requested()) {
+                    cancel.request_stop();
+                    setInputPaused(false);
+                }
+            });
+            deliveryThread_ = std::jthread([this, drop, paths, stop = deliveryStop_.get_token(),
+                                             disarm = deliveryWatchdog_.get_stop_source()]() mutable {
+                auto result = DeliveryResult::Failed;
+                try {
+                    std::vector<DraggedFileMeta> files;
+                    files.reserve(paths.size());
+                    for (const auto& path : paths) {
+                        if (stop.stop_requested()) return;
+                        files.push_back({path, path.filename().string(), std::filesystem::file_size(path)});
+                    }
+                    if (stop.stop_requested()) return;
+                    const auto& pos = drop.position;
+                    const auto delivery = dragBackend_->deliverDrop(pos.display_id, pos.norm_x, pos.norm_y, files, stop);
+                    switch (delivery.status) {
+                    case DropDeliveryStatus::Delivered: result = DeliveryResult::Delivered; break;
+                    case DropDeliveryStatus::FallbackPasteUsed: result = DeliveryResult::FallbackPaste; break;
+                    case DropDeliveryStatus::Unsupported: result = DeliveryResult::Unsupported; break;
+                    case DropDeliveryStatus::Failed: break;
+                    }
+                    if (!delivery.detail.empty()) spdlog::debug("Host drop delivery: {}", delivery.detail);
+                } catch (const std::exception& error) {
+                    spdlog::debug("Host drop delivery failed: {}", error.what());
+                } catch (...) {
+                    spdlog::debug("Host drop delivery failed");
+                }
+                disarm.request_stop();
+                if (!stop.stop_requested()) {
+                    setInputPaused(false);
+                    office_->dragController()->completeDelivery(drop.drag_id, result);
+                }
+            });
+        } catch (...) {
+            deliveryWatchdog_.request_stop();
+            setInputPaused(false);
+            throw;
+        }
+        return DeliveryResult::Pending;
+    }
+
     void controlPacket(Packet packet) {
         if (stopped_) {
             return;
         }
         try {
+            if (packet.header.type == MsgType::DragReverseProbe) {
+                if (office_->reverseNegotiated()) queueInput(std::get<DragReverseProbe>(decodeDragMessage(packet)));
+                return;
+            }
+            if (isDragMessage(packet.header.type)) {
+                office_->receiveDragMessage(packet);
+                return;
+            }
             switch (packet.header.type) {
             case MsgType::ClipboardSync:
                 office_->receiveClipboard(packet, ChannelType::Control);
@@ -216,12 +360,12 @@ private:
         }
     }
 
-    using InputEvent = std::variant<MouseEvent, KeyEvent>;
+    using InputEvent = std::variant<MouseEvent, KeyEvent, DragReverseProbe>;
 
     void queueInput(InputEvent event) {
         {
             std::lock_guard lock(inputMutex_);
-            if (stopped_) {
+            if (stopped_ || inputPaused_) {
                 return;
             }
             const auto* move = std::get_if<MouseEvent>(&event);
@@ -243,6 +387,11 @@ private:
     }
 
     void handleInput(const MouseEvent& event) {
+        if (event.button == MouseButton::Left && event.event_kind == MouseEventKind::ButtonDown &&
+            !buttons_.contains(MouseButton::Left)) {
+            reverseProbed_ = false;
+            if (dragBackend_ && office_->reverseNegotiated()) dragBackend_->recordDragStart();
+        }
         input_.injectMouse(event);
         if (event.event_kind == MouseEventKind::ButtonDown) {
             buttons_[event.button] = event;
@@ -257,6 +406,13 @@ private:
         }
     }
 
+    void handleInput(const DragReverseProbe& probe) {
+        if (reverseProbed_ || !buttons_.contains(MouseButton::Left) ||
+            std::ranges::find(displays_, probe.position.display_id, &DisplayInfo::id) == displays_.end()) return;
+        reverseProbed_ = true;
+        office_->dragController()->receive(probe);
+    }
+
     void handleInput(const KeyEvent& event) {
         input_.injectKey(event);
         if (event.down) {
@@ -269,6 +425,7 @@ private:
     void inputLoop() {
         while (true) {
             InputEvent event;
+            std::uint64_t epoch{};
             {
                 std::unique_lock lock(inputMutex_);
                 inputReady_.wait(lock, [&] { return stopped_ || !inputQueue_.empty(); });
@@ -277,26 +434,21 @@ private:
                 }
                 event = std::move(inputQueue_.front());
                 inputQueue_.pop_front();
+                epoch = inputEpoch_;
             }
             try {
-                std::visit([this](const auto& input) { handleInput(input); }, event);
+                {
+                    std::lock_guard dispatch(inputDispatchMutex_);
+                    if (inputPaused_ || stopped_ || epoch != inputEpoch_) continue;
+                    std::visit([this](const auto& input) { handleInput(input); }, event);
+                }
                 noteActivity();
             } catch (const std::exception& error) {
                 spdlog::warn("Host input injection failed: {}", error.what());
             }
         }
-        for (auto [usage, event] : keys_) {
-            event.down = false;
-            event.modifiers = 0;
-            try { input_.injectKey(event); } catch (...) {}
-        }
-        for (auto [button, event] : buttons_) {
-            event.event_kind = MouseEventKind::ButtonUp;
-            try { input_.injectMouse(event); } catch (...) {}
-        }
-        keys_.clear();
-        buttons_.clear();
-        try { input_.releaseAll(); } catch (...) {}
+        std::lock_guard dispatch(inputDispatchMutex_);
+        releaseTrackedInput();
     }
 
     void noteActivity() {
@@ -612,6 +764,8 @@ private:
     IScreenCapturer& capture_;
     IInputInjector& input_;
     const std::vector<DisplayInfo> displays_;
+    IDragDropBackend* const dragBackend_;
+    const std::function<void(bool)> onInputPaused_;
     const std::shared_ptr<OfficeChannels> office_;
     const HostIdleConfig idleConfig_;
     const std::chrono::steady_clock::time_point attachedDeadline_;
@@ -633,14 +787,22 @@ private:
     const bool diagnostics_ = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
     std::atomic<unsigned> capturedFrames_{};
     std::atomic<unsigned> sentFrames_{};
+    std::mutex deliveryMutex_;
+    std::mutex inputDispatchMutex_;
+    std::atomic<bool> inputPaused_{};
+    std::atomic<std::uint64_t> inputEpoch_{};
     std::mutex inputMutex_;
     std::condition_variable inputReady_;
     std::deque<InputEvent> inputQueue_;
     std::map<std::uint16_t, KeyEvent> keys_;
     std::map<MouseButton, MouseEvent> buttons_;
+    bool reverseProbed_{};
     std::jthread encoderThread_;
     std::jthread senderThread_;
     std::jthread inputThread_;
+    std::stop_source deliveryStop_;
+    std::jthread deliveryThread_;
+    std::jthread deliveryWatchdog_;
 };
 
 } // namespace
@@ -873,18 +1035,26 @@ struct SessionHost::Impl {
             trust.remember(remote, name);
         }
         OfficeOptions options;
+        IDragDropBackend* backend{};
+        std::function<void(bool)> pause;
         {
             std::lock_guard lock(stateMutex);
             options = officeOptions;
+            backend = dragBackend;
+            pause = onInputPaused;
         }
+        options.local_capabilities = localOfficeCapabilities(options.clipboard, !wan || channels.bulk, backend);
+        options.peer_capabilities = readOfficeCapabilities(hello);
+        const auto localCaps = options.local_capabilities;
         auto accepted = std::make_shared<HostSession>(capture, input, connection, std::move(displays),
-                                                       std::move(options), idleConfig);
-        connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0,
-            {{"ok", true}, {"session_id", accepted->token}, {"reason", ""}, {"displays", std::move(listing)},
+                                                       std::move(options), idleConfig, backend, std::move(pause));
+        Json result{{"ok", true}, {"session_id", accepted->token}, {"reason", ""}, {"displays", std::move(listing)},
              {"host_os", osName(nativeOs)}, {"input_backend", input.backendName()},
              {"bulk", !wan || static_cast<bool>(channels.bulk)},
              {"cursor_offload", capture.supportsCursorOffload()}, {"cursor_embedded", capture.embedsCursor()},
-             {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}}));
+             {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}};
+        writeOfficeCapabilities(result, localCaps);
+        connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0, result));
         try {
             accepted->startControl();
             if ((channels.media && !accepted->attach(channels.media)) ||
@@ -958,6 +1128,9 @@ struct SessionHost::Impl {
     TrustStore& trust;
     const HostIdleConfig idleConfig;
     OfficeOptions officeOptions;
+    IDragDropBackend* dragBackend{};
+    std::function<void(bool)> onInputPaused;
+    bool waylandPasteFallback{true};
     std::weak_ptr<OfficeChannels> activeOffice;
     mutable std::mutex lifecycle;
     std::mutex stateMutex;
@@ -1045,6 +1218,25 @@ bool SessionHost::acceptPreboundSession(PreboundChannels channels) {
 void SessionHost::setClipboard(IClipboard* clipboard) {
     std::lock_guard lock(impl_->stateMutex);
     impl_->officeOptions.clipboard = clipboard;
+    if (impl_->dragBackend) impl_->dragBackend->setWaylandPasteFallback(clipboard, impl_->waylandPasteFallback);
+}
+
+void SessionHost::setDragDropBackend(IDragDropBackend* backend, std::function<void(bool)> onInputPaused) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->dragBackend = backend;
+    impl_->onInputPaused = std::move(onInputPaused);
+    if (backend) backend->setWaylandPasteFallback(impl_->officeOptions.clipboard, impl_->waylandPasteFallback);
+}
+
+void SessionHost::setWaylandPasteFallback(bool enabled) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->waylandPasteFallback = enabled;
+    if (impl_->dragBackend) impl_->dragBackend->setWaylandPasteFallback(impl_->officeOptions.clipboard, enabled);
+}
+
+void SessionHost::setOpenDropDirectory(std::function<void(std::filesystem::path)> open) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->officeOptions.drag_callbacks.open_directory = std::move(open);
 }
 
 void SessionHost::setDownloadDirectory(std::filesystem::path directory) {

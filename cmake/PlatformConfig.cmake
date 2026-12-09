@@ -43,10 +43,11 @@ function(lanremote_add_platform target)
         target_sources(${target} PRIVATE
             src/platform/macos/capture_sck.mm
             src/platform/macos/input_macos.mm
+            src/platform/macos/dnd_macos.mm
             src/platform/macos/permission_macos.mm
             src/platform/macos/power_macos.mm)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-        foreach(framework ScreenCaptureKit CoreFoundation CoreGraphics CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit)
+        foreach(framework ScreenCaptureKit CoreFoundation CoreGraphics CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit UniformTypeIdentifiers)
             find_library(LANREMOTE_${framework}_FRAMEWORK ${framework} REQUIRED)
             target_link_libraries(${target} PRIVATE "${LANREMOTE_${framework}_FRAMEWORK}")
         endforeach()
@@ -55,6 +56,7 @@ function(lanremote_add_platform target)
         target_sources(${target} PRIVATE
             src/platform/linux/capture_x11.cpp
             src/platform/linux/input_x11.cpp
+            src/platform/linux/dnd_x11.cpp
             src/platform/linux/permission_linux.cpp)
         target_link_libraries(${target} PRIVATE PkgConfig::LANREMOTE_X11)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LANREMOTE_ENABLE_WAYLAND)
@@ -62,7 +64,8 @@ function(lanremote_add_platform target)
             target_sources(${target} PRIVATE
                 src/platform/linux/wayland_portal.cpp
                 src/platform/linux/capture_wayland.cpp
-                src/platform/linux/input_wayland.cpp)
+                src/platform/linux/input_wayland.cpp
+                src/platform/linux/dnd_wayland.cpp)
             target_compile_definitions(${target} PRIVATE LANREMOTE_HAS_WAYLAND=1)
             target_link_libraries(${target} PRIVATE PkgConfig::LANREMOTE_WAYLAND)
             pkg_check_modules(LANREMOTE_DMABUF QUIET IMPORTED_TARGET libva libva-drm libdrm)

@@ -20,6 +20,7 @@ namespace lanremote::x11 {
 void initialize();
 std::unique_ptr<IScreenCapturer> createScreenCapturer();
 std::unique_ptr<IInputInjector> createInputInjector();
+std::unique_ptr<IDragDropBackend> createDragDropBackend();
 std::unique_ptr<IPermissionChecker> createPermissionChecker();
 std::unique_ptr<IPowerAssertion> createPowerAssertion(std::string reason);
 
@@ -30,6 +31,7 @@ namespace lanremote::wayland {
 
 std::unique_ptr<IScreenCapturer> createScreenCapturer(std::shared_ptr<WaylandPortal> portal);
 std::unique_ptr<IInputInjector> createInputInjector(std::shared_ptr<WaylandPortal> portal);
+std::unique_ptr<IDragDropBackend> createDragDropBackend(IInputInjector* input);
 std::unique_ptr<IPermissionChecker> createPermissionChecker(std::shared_ptr<WaylandPortal> portal);
 
 } // namespace lanremote::wayland
@@ -93,6 +95,15 @@ std::unique_ptr<IInputInjector> createInputInjector() {
     }
 #endif
     return native::createInputInjector();
+}
+
+std::unique_ptr<IDragDropBackend> createDragDropBackend(IInputInjector* input) {
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (usesWaylandPortal()) return wayland::createDragDropBackend(input);
+#else
+    static_cast<void>(input);
+#endif
+    return native::createDragDropBackend();
 }
 
 std::unique_ptr<IPermissionChecker> createPermissionChecker() {

@@ -15,6 +15,7 @@ namespace lanremote {
 class IScreenCapturer;
 class IInputInjector;
 class IClipboard;
+class IDragDropBackend;
 struct FileTransferProgress;
 class TlsContext;
 class TrustStore;
@@ -41,6 +42,10 @@ public:
 
     // Setup before start(). Keep the clipboard adapter alive until stop() returns.
     void setClipboard(IClipboard* clipboard);
+    // Configure before starting the Host. The backend must outlive the session.
+    void setDragDropBackend(IDragDropBackend* backend, std::function<void(bool)> on_input_paused = {});
+    void setWaylandPasteFallback(bool enabled);
+    void setOpenDropDirectory(std::function<void(std::filesystem::path)> open);
     void setDownloadDirectory(std::filesystem::path directory);
     void setFileTransferProgress(std::function<void(FileTransferProgress)> callback);
     void clipboardChanged();

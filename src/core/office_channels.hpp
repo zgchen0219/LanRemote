@@ -1,7 +1,8 @@
 #pragma once
 
-#include "core/file_transfer.hpp"
+#include "core/drag_drop_controller.hpp"
 
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -10,15 +11,25 @@
 namespace lanremote {
 
 class IClipboard;
+class IDragDropBackend;
 class ClipboardSync;
 class IChannel;
+class StagingStore;
 
 struct OfficeOptions {
     IClipboard* clipboard{};
     std::filesystem::path download_directory;
     std::function<void(FileTransferProgress)> on_transfer;
     bool clipboard_enabled{true};
+    OfficeCapabilities local_capabilities{};
+    OfficeCapabilities peer_capabilities{};
+    std::filesystem::path staging_root{};
+    DragDropController::Callbacks drag_callbacks{};
+    std::chrono::milliseconds delivery_timeout{10000};
 };
+
+OfficeCapabilities localOfficeCapabilities(const IClipboard* clipboard, bool bulk,
+                                           const IDragDropBackend* backend, bool viewer = false);
 
 // Each authenticated Control connection owns at most one OfficeChannels instance.
 class OfficeChannels : public std::enable_shared_from_this<OfficeChannels> {
@@ -27,6 +38,13 @@ public:
     ~OfficeChannels();
 
     bool attachBulk(const std::shared_ptr<IChannel>& bulk);
+    void receiveDragMessage(const Packet& packet);
+    DragDropController* dragController() const { return drag_.get(); }
+    bool canSendDrag() const;
+    bool canReverseDrag() const;
+    bool reverseNegotiated() const;
+    DndBackend peerDragBackend() const { return options_.peer_capabilities.backend; }
+    std::string sendFile(const FileTransferRequest& request);
     void receiveClipboard(const Packet& packet, ChannelType lane);
     void publishClipboard();
     void setClipboardEnabled(bool enabled);
@@ -37,18 +55,22 @@ public:
 private:
     void receiveBulk(Packet packet);
     void detachBulk();
+    std::shared_ptr<FileTransferManager> fileManager();
     void clipboardLoop(std::stop_token stop);
     bool sendClipboard(ChannelType lane, Packet packet);
 
     std::shared_ptr<IChannel> control_;
     OfficeOptions options_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable_any ready_;
     std::shared_ptr<IChannel> bulk_;
     std::shared_ptr<FileTransferManager> files_;
+    std::unique_ptr<StagingStore> staging_;
+    std::unique_ptr<DragDropController> drag_;
     std::unique_ptr<ClipboardSync> clipboard_;
     bool closed_{};
     bool clipboardChanged_{};
+    std::deque<DragMessage> pendingDrag_;
     std::jthread clipboardWorker_;
 };
 

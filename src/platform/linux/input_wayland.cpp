@@ -31,6 +31,7 @@ public:
     ~InputInjector() override { releaseAll(); }
 
     std::string_view backendName() const override { return portal_->inputBackend(); }
+    bool inputAvailable() const override { return portal_->canInjectInput(); }
 
     void injectMouse(const MouseEvent& event) override {
         std::lock_guard lock(mutex_);

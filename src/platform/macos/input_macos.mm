@@ -1,5 +1,5 @@
 #include "core/mouse_coalescer.hpp"
-#import <CoreGraphics/CoreGraphics.h>
+#include "platform/macos/display_coordinates.hpp"
 
 #include "platform/factory.hpp"
 
@@ -74,15 +74,9 @@ public:
     std::string_view backendName() const override { return "macos-cgevent"; }
 
     void injectMouse(const MouseEvent& event) override {
-        if (!CGDisplayIsActive(event.display_id) || !std::isfinite(event.norm_x) ||
-            !std::isfinite(event.norm_y)) {
-            return;
-        }
-        const auto bounds = CGDisplayBounds(event.display_id);
-        const CGPoint point{
-            bounds.origin.x + std::clamp(event.norm_x, 0.0f, 1.0f) * std::max(0.0, bounds.size.width - 1),
-            bounds.origin.y + std::clamp(event.norm_y, 0.0f, 1.0f) * std::max(0.0, bounds.size.height - 1)
-        };
+        const auto mapped = displayPoint(event.display_id, event.norm_x, event.norm_y);
+        if (!mapped) return;
+        const auto point = *mapped;
         std::lock_guard lock(mutex_);
         const auto [dx, dy] = pointerDelta_.update(event.display_id, point.x, point.y);
         lastPoint_ = point;

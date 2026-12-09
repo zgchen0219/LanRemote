@@ -1,6 +1,7 @@
 #pragma once
 
-#include "core/types.hpp"
+#include "core/protocol.hpp"
+#include <filesystem>
 
 #include <QMainWindow>
 #include <QStringList>
@@ -33,6 +34,8 @@ public:
     void setStats(const ViewerStats& stats);
     void setReconnecting(bool active, const QString& message = {});
     void setTransferProgress(const FileTransferProgress& progress);
+    void setDragFeedback(const DragFeedback& feedback);
+    void handleReverseOffer(const DragReverseOffer& offer);
     std::function<void()> onClose;
 
 protected:
@@ -43,6 +46,7 @@ protected:
 private:
     void selectDisplay();
     void sendFiles(const QStringList& paths);
+    void sendDrop(const std::vector<std::filesystem::path>& paths, const std::optional<DragEnter>& target);
 
     SessionViewer& session_;
     VideoWidget* video_{};
@@ -56,6 +60,8 @@ private:
     QWidget* reconnecting_bar_{};
     QLabel* reconnecting_label_{};
     FileTransferPanel* transfers_{};
+    std::string pending_target_drop_;
+    std::string reverse_drag_;
 };
 
 } // namespace lanremote

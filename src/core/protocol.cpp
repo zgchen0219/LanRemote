@@ -1,5 +1,8 @@
 #include "core/protocol.hpp"
 
+#include <set>
+#include <type_traits>
+
 #include <algorithm>
 #include <bit>
 #include <climits>
@@ -40,7 +43,7 @@ void require(bool valid, const char* message) {
 void validateHeader(const PacketHeader& header) {
     require(header.magic == packetMagic, "Invalid packet magic");
     require(header.version == packetVersion, "Unsupported packet version");
-    require(header.payload_len <= maxPayloadSize, "Payload exceeds 16 MiB");
+    require(header.payload_len <= (isDragMessage(header.type) ? dragPayloadLimit : maxPayloadSize), "Payload exceeds 16 MiB");
 }
 
 void validateMouse(const MouseEvent& event) {
@@ -128,7 +131,7 @@ PacketHeader decodeHeader(ByteView data) {
 }
 
 Packet makePacket(MsgType type, std::uint32_t seq_or_ts, std::vector<std::uint8_t> payload) {
-    require(payload.size() <= maxPayloadSize, "Payload exceeds 16 MiB");
+    require(payload.size() <= (isDragMessage(type) ? dragPayloadLimit : maxPayloadSize), "Payload exceeds message limit");
     return {{packetMagic, packetVersion, type, static_cast<std::uint32_t>(payload.size()), seq_or_ts},
             std::move(payload)};
 }
@@ -158,6 +161,277 @@ Packet makeJsonPacket(MsgType type, std::uint32_t seq_or_ts, const nlohmann::jso
 
 nlohmann::json decodeJson(const Packet& packet) {
     return nlohmann::json::parse(packet.payload);
+}
+
+bool validTransferId(std::string_view id) {
+    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+namespace {
+
+using Json = nlohmann::json;
+constexpr std::array<std::string_view, 4> backendNames{"none", "macos", "x11", "wayland-fallback"};
+constexpr std::array<std::string_view, 5> dragResults{
+    "pending", "delivered", "fallback_paste", "fallback_default", "failed"};
+
+template<class T, std::size_t N>
+T readEnum(const Json& value, const std::array<std::string_view, N>& names) {
+    const auto name = value.get<std::string_view>();
+    const auto it = std::ranges::find(names, name);
+    require(it != names.end(), "Invalid drag enum value");
+    return static_cast<T>(it - names.begin());
+}
+
+std::string readString(const Json& value, std::size_t limit) {
+    auto result = value.get<std::string>();
+    require(result.size() <= limit && result.find('\0') == std::string::npos, "Invalid drag string");
+    return result;
+}
+
+std::string readId(const Json& value) {
+    auto id = readString(value, 32);
+    require(validTransferId(id), "Invalid drag, item or transfer ID");
+    return id;
+}
+
+void requireObject(const Json& value, std::size_t fields) {
+    require(value.is_object() && value.size() == fields, "Unexpected drag fields");
+}
+
+void requireList(const Json& value) {
+    require(value.is_array() && value.size() <= dragFileLimit, "Invalid drag list length");
+}
+
+DragPosition readPosition(const Json& value) {
+    const auto& display = value.at("display_id");
+    const auto& x = value.at("norm_x");
+    const auto& y = value.at("norm_y");
+    require(display.is_number_unsigned() && display.get<std::uint64_t>() <= UINT32_MAX &&
+            x.is_number() && y.is_number(), "Invalid drag position");
+    DragPosition result{display.get<std::uint32_t>(), x.get<double>(), y.get<double>()};
+    require(std::isfinite(result.norm_x) && result.norm_x >= 0 && result.norm_x <= 1 &&
+            std::isfinite(result.norm_y) && result.norm_y >= 0 && result.norm_y <= 1,
+            "Drag coordinates must be finite and normalized");
+    return result;
+}
+
+Json writeFiles(const std::vector<DragFile>& files) {
+    require(files.size() <= dragFileLimit, "Too many drag files");
+    auto value = Json::array();
+    for (const auto& file : files) {
+        value.push_back({{"item_id", file.item_id}, {"filename", file.filename}, {"size", file.size}});
+    }
+    return value;
+}
+
+std::vector<DragFile> readFiles(const Json& value) {
+    requireList(value);
+    std::vector<DragFile> files;
+    std::set<std::string> ids;
+    for (const auto& entry : value) {
+        requireObject(entry, 3);
+        auto id = readId(entry.at("item_id"));
+        auto name = readString(entry.at("filename"), 200);
+        const auto& size = entry.at("size");
+        require(!name.empty() && name.find_first_of("/\\") == std::string::npos && name != "." &&
+                name != ".." && size.is_number_unsigned() && ids.insert(id).second, "Invalid drag file");
+        files.push_back({std::move(id), std::move(name), size.get<std::uint64_t>()});
+    }
+    return files;
+}
+
+DragMessage readDrag(MsgType type, const Json& value) {
+    auto id = readId(value.at("drag_id"));
+    switch (type) {
+    case MsgType::DragEnter: {
+        requireObject(value, 5);
+        auto files = readFiles(value.at("files"));
+        require(!files.empty(), "Empty drag enter");
+        return DragEnter{std::move(id), readPosition(value), std::move(files)};
+    }
+    case MsgType::DragMove:
+        requireObject(value, 4);
+        return DragMove{std::move(id), readPosition(value)};
+    case MsgType::DragLeave:
+        requireObject(value, 2);
+        return DragLeave{std::move(id), readString(value.at("reason"), 512)};
+    case MsgType::DragDrop: {
+        requireObject(value, 5);
+        const auto& list = value.at("transfer_ids");
+        requireList(list);
+        std::vector<std::string> ids;
+        std::set<std::string> unique;
+        for (const auto& entry : list) {
+            auto entryId = readId(entry);
+            require(unique.insert(entryId).second, "Duplicate drag transfer ID");
+            ids.push_back(std::move(entryId));
+        }
+        require(!ids.empty(), "Empty drag drop");
+        return DragDrop{std::move(id), readPosition(value), std::move(ids)};
+    }
+    case MsgType::DragFeedback: {
+        requireObject(value, 5);
+        const auto& list = value.at("saved_paths");
+        requireList(list);
+        std::vector<std::string> paths;
+        for (const auto& entry : list) {
+            paths.push_back(readString(entry, 4096));
+        }
+        auto state = readString(value.at("state"), 64);
+        require(!state.empty(), "Missing drag state");
+        return DragFeedback{std::move(id), std::move(state), readEnum<DragResult>(value.at("result"), dragResults),
+                            std::move(paths), readString(value.at("reason"), 512)};
+    }
+    case MsgType::DragReverseProbe:
+        requireObject(value, 4);
+        return DragReverseProbe{std::move(id), readPosition(value)};
+    case MsgType::DragReverseOffer: {
+        requireObject(value, 4);
+        const auto ok = value.at("ok").get<bool>();
+        auto files = readFiles(value.at("files"));
+        require(ok != files.empty(), "Inconsistent reverse offer");
+        return DragReverseOffer{std::move(id), ok, std::move(files), readString(value.at("reason"), 512)};
+    }
+    case MsgType::DragPullRequest: {
+        requireObject(value, 2);
+        const auto& list = value.at("items");
+        requireList(list);
+        std::vector<DragPullItem> items;
+        std::set<std::string> itemIds;
+        std::set<std::string> transferIds;
+        for (const auto& entry : list) {
+            requireObject(entry, 2);
+            auto item = readId(entry.at("item_id"));
+            auto transfer = readId(entry.at("transfer_id"));
+            require(itemIds.insert(item).second && transferIds.insert(transfer).second, "Duplicate pull ID");
+            items.push_back({std::move(item), std::move(transfer)});
+        }
+        require(!items.empty(), "Empty pull request");
+        return DragPullRequest{std::move(id), std::move(items)};
+    }
+    default:
+        throw std::invalid_argument("Not a drag message");
+    }
+}
+
+} // namespace
+
+void writeOfficeCapabilities(Json& handshake, OfficeCapabilities caps) {
+    auto& capabilities = handshake["capabilities"] = Json::array();
+    if (caps.dnd) {
+        capabilities.push_back("dnd_v1");
+    }
+    if (caps.reverse) {
+        capabilities.push_back("dnd_reverse_v1");
+    }
+    if (caps.file_clipboard) {
+        capabilities.push_back("file_clipboard_v1");
+    }
+    handshake["dnd_backend"] = backendNames.at(static_cast<std::size_t>(caps.backend));
+}
+
+OfficeCapabilities readOfficeCapabilities(const Json& handshake) {
+    OfficeCapabilities result;
+    if (const auto it = handshake.find("capabilities"); it != handshake.end() && it->is_array()) {
+        for (const auto& cap : *it) {
+            result.dnd |= cap == "dnd_v1";
+            result.reverse |= cap == "dnd_reverse_v1";
+            result.file_clipboard |= cap == "file_clipboard_v1";
+        }
+    }
+    if (const auto it = handshake.find("dnd_backend"); it != handshake.end() && it->is_string()) {
+        const auto backend = std::ranges::find(backendNames, it->get<std::string_view>());
+        if (backend != backendNames.end()) {
+            result.backend = static_cast<DndBackend>(backend - backendNames.begin());
+        }
+    }
+    return result;
+}
+
+Packet encodeDragMessage(const DragMessage& message) {
+    return std::visit([](const auto& entry) {
+        using T = std::decay_t<decltype(entry)>;
+        constexpr auto type = [] {
+            if constexpr (std::is_same_v<T, DragEnter>) return MsgType::DragEnter;
+            if constexpr (std::is_same_v<T, DragMove>) return MsgType::DragMove;
+            if constexpr (std::is_same_v<T, DragLeave>) return MsgType::DragLeave;
+            if constexpr (std::is_same_v<T, DragDrop>) return MsgType::DragDrop;
+            if constexpr (std::is_same_v<T, DragFeedback>) return MsgType::DragFeedback;
+            if constexpr (std::is_same_v<T, DragReverseProbe>) return MsgType::DragReverseProbe;
+            if constexpr (std::is_same_v<T, DragReverseOffer>) return MsgType::DragReverseOffer;
+            return MsgType::DragPullRequest;
+        }();
+        Json value{{"drag_id", entry.drag_id}};
+        if constexpr (requires { entry.position; }) {
+            require(std::isfinite(entry.position.norm_x) && std::isfinite(entry.position.norm_y),
+                    "Invalid drag coordinates");
+        }
+        if constexpr (requires { entry.files; }) {
+            value["files"] = writeFiles(entry.files);
+        }
+        if constexpr (requires { entry.reason; }) {
+            value["reason"] = entry.reason;
+        }
+        if constexpr (type == MsgType::DragDrop) {
+            value["transfer_ids"] = entry.transfer_ids;
+        } else if constexpr (type == MsgType::DragFeedback) {
+            require(static_cast<std::size_t>(entry.result) < dragResults.size(), "Invalid drag result");
+            value.update({{"state", entry.state}, {"result", dragResults[static_cast<std::size_t>(entry.result)]},
+                          {"saved_paths", entry.saved_paths}});
+        } else if constexpr (type == MsgType::DragReverseOffer) {
+            value["ok"] = entry.ok;
+        } else if constexpr (type == MsgType::DragPullRequest) {
+            require(entry.items.size() <= dragFileLimit, "Too many pull items");
+            auto& items = value["items"] = Json::array();
+            for (const auto& item : entry.items) {
+                items.push_back({{"item_id", item.item_id}, {"transfer_id", item.transfer_id}});
+            }
+        }
+        try {
+            if constexpr (requires { entry.position; }) {
+                value.update({{"display_id", entry.position.display_id}, {"norm_x", entry.position.norm_x},
+                              {"norm_y", entry.position.norm_y}});
+            }
+            static_cast<void>(readDrag(type, value));
+            return makeJsonPacket(type, 0, value);
+        } catch (const Json::exception& error) {
+            throw std::invalid_argument(error.what());
+        }
+    }, message);
+}
+
+DragMessage decodeDragMessage(const Packet& packet) {
+    require(isDragMessage(packet.header.type) && packet.payload.size() <= dragPayloadLimit &&
+            packet.payload.size() == packet.header.payload_len, "Invalid drag packet length or type");
+    try {
+        return readDrag(packet.header.type, decodeJson(packet));
+    } catch (const Json::exception& error) {
+        throw std::invalid_argument(error.what());
+    }
+}
+
+std::vector<std::uint8_t> encodeClipboardFileList(const ClipboardFileList& list) {
+    require(validTransferId(list.drag_id) && !list.files.empty(), "Invalid clipboard file list");
+    const auto files = writeFiles(list.files);
+    static_cast<void>(readFiles(files));
+    try {
+        return makeJsonPacket(MsgType::DragEnter, 0, {{"drag_id", list.drag_id}, {"files", files}}).payload;
+    } catch (const Json::exception& error) {
+        throw std::invalid_argument(error.what());
+    }
+}
+
+ClipboardFileList decodeClipboardFileList(ByteView data) {
+    require(data.size() <= dragPayloadLimit, "Clipboard file list too large");
+    try {
+        const auto value = Json::parse(data.begin(), data.end());
+        requireObject(value, 2);
+        auto files = readFiles(value.at("files"));
+        require(!files.empty(), "Empty clipboard file list");
+        return {readId(value.at("drag_id")), std::move(files)};
+    } catch (const Json::exception& error) {
+        throw std::invalid_argument(error.what());
+    }
 }
 
 // Video metadata: signed 64-bit PTS, unsigned 32-bit width and height,
@@ -280,7 +554,7 @@ void validateClipboardMetadata(std::string_view origin, std::string_view mime) {
     constexpr std::string_view allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
     require(!origin.empty() && origin.size() <= 64 && origin.find_first_not_of(allowed) == std::string_view::npos,
             "Invalid clipboard origin");
-    require(mime == clipboardTextMime || mime == clipboardPngMime, "Unsupported clipboard MIME type");
+    require(mime == clipboardTextMime || mime == clipboardPngMime || mime == clipboardFileListMime, "Unsupported clipboard MIME type");
 }
 
 } // namespace
@@ -309,7 +583,7 @@ ClipboardMessage decodeClipboardSync(ByteView payload) {
     const auto originLength = readBigEndian<std::uint16_t>(payload, 0);
     const auto mimeLength = readBigEndian<std::uint16_t>(payload, 2);
     const auto dataOffset = clipboardHeader + originLength + mimeLength;
-    require(originLength <= 64 && mimeLength <= clipboardTextMime.size() && dataOffset < payload.size(),
+    require(originLength <= 64 && mimeLength <= clipboardFileListMime.size() && dataOffset < payload.size(),
             "Truncated or oversized clipboard metadata");
 
     const auto* origin = reinterpret_cast<const char*>(payload.data() + clipboardHeader);

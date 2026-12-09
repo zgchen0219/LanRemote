@@ -5,7 +5,7 @@
 #include <QCursor>
 #include "core/mouse_coalescer.hpp"
 #include <QTimer>
-#include "core/types.hpp"
+#include "core/protocol.hpp"
 
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions>
@@ -14,12 +14,19 @@
 #include <QRectF>
 
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 
 class QOpenGLShaderProgram;
+class QDragEnterEvent;
+class QDragLeaveEvent;
+class QDragMoveEvent;
+class QDropEvent;
+class QMimeData;
 
 namespace lanremote {
 
@@ -38,6 +45,16 @@ public:
     void setReverseScroll(bool enabled) { reverse_scroll_ = enabled; }
     std::function<void(const MouseEvent&)> onMouse;
     std::function<void(const KeyEvent&)> onKey;
+    std::function<bool()> canDropToTarget;
+    std::function<bool()> canReverseDrag;
+    std::function<bool(const DragReverseProbe&)> onReverseProbe;
+    std::function<void(std::string_view)> onReverseCancel;
+    bool takeReverseOffer(std::string_view drag);
+    void acknowledgeReverseHandoff();
+    std::function<DndBackend()> dropBackend;
+    std::function<bool(const DragMessage&)> onDrag;
+    std::function<void(const std::vector<std::filesystem::path>&, const std::optional<DragEnter>&)> onFileDrop;
+    void setSeamlessDropsEnabled(bool enabled);
 
 protected:
     void initializeGL() override;
@@ -56,6 +73,10 @@ protected:
     void hideEvent(QHideEvent* event) override;
     void focusInEvent(QFocusEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private:
     QRectF videoRect() const;
@@ -67,6 +88,11 @@ private:
     void flushMouse();
     void scheduleMouseFlush();
     void dispatchKey(QKeyEvent* event, bool down);
+    void updateDrag(QPointF point);
+    void clearDrag(bool leave);
+    void showDropHint(const QString& label, bool target);
+    void trackReverseGesture(const QMouseEvent& event);
+    void cancelReverseProbe();
 
     std::optional<RawVideoFrame> frame_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
@@ -94,6 +120,19 @@ private:
     std::optional<QCursor> remote_cursor_;
     CursorVisibility cursor_visibility_{CursorVisibility::UseLocalDefault};
     bool cursor_active_{true};
+    bool seamless_drops_{true};
+    bool drag_has_directories_{};
+    std::vector<std::filesystem::path> drag_paths_;
+    std::optional<DragEnter> target_drag_;
+    std::chrono::steady_clock::time_point last_drag_move_;
+    QWidget* drop_hint_{};
+    QTimer reverse_probe_timer_;
+    std::optional<QPointF> reverse_inside_;
+    double reverse_distance_{};
+    bool reverse_attempted_{};
+    bool reverse_handoff_{};
+    std::string reverse_probe_id_;
+    std::chrono::steady_clock::time_point reverse_probe_deadline_;
 };
 
 } // namespace lanremote

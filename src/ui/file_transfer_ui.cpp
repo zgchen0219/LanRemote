@@ -6,6 +6,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QTimer>
+#include <QStringList>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -17,6 +18,19 @@ FileTransferPanel::FileTransferPanel(QWidget* parent) : QWidget(parent), scroll_
     setAccessibleName(tr("文件传输"));
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
+    drop_feedback_ = new QWidget(this);
+    auto* drop_layout = new QHBoxLayout(drop_feedback_);
+    drop_layout->setContentsMargins(8, 0, 8, 0);
+    drop_message_ = new QLabel(drop_feedback_);
+    drop_message_->setTextFormat(Qt::PlainText);
+    open_drop_directory_ = new QPushButton(tr("在被控端打开目录"), drop_feedback_);
+    drop_layout->addWidget(drop_message_, 1);
+    drop_layout->addWidget(open_drop_directory_);
+    connect(open_drop_directory_, &QPushButton::clicked, this, [this] {
+        if (onOpenDropDirectory) onOpenDropDirectory(feedback_drag_id_);
+    });
+    drop_feedback_->hide();
+    outer->addWidget(drop_feedback_);
     outer->addWidget(scroll_);
     scroll_->setFrameShape(QFrame::NoFrame);
     scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -116,11 +130,23 @@ void FileTransferPanel::updateTransfer(const FileTransferProgress& value) {
     }
 }
 
+void FileTransferPanel::showDropFeedback(const QString& message, const DragFeedback& feedback) {
+    drop_message_->setText(message);
+    QStringList paths;
+    for (const auto& path : feedback.saved_paths) paths << QString::fromStdString(path).toHtmlEscaped();
+    drop_message_->setToolTip(paths.join(QChar('\n')));
+    feedback_drag_id_ = feedback.drag_id;
+    open_drop_directory_->setVisible(feedback.result == DragResult::FallbackDefault && !paths.isEmpty());
+    drop_feedback_->show();
+    resizeRows();
+}
+
 void FileTransferPanel::resizeRows() {
     if (!rows_.empty()) {
         scroll_->setFixedHeight(std::min(150, layout_->sizeHint().height()));
     }
-    setVisible(!rows_.empty());
+    scroll_->setVisible(!rows_.empty());
+    setVisible(!rows_.empty() || !drop_feedback_->isHidden());
 }
 
 } // namespace lanremote

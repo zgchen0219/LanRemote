@@ -1,5 +1,8 @@
 #include "ui/clipboard_qt.hpp"
 
+#include "core/protocol.hpp"
+#include "ui/file_urls.hpp"
+
 #include <QBuffer>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -8,7 +11,11 @@
 #include <QMimeData>
 #include <QPixmap>
 #include <QScopedValueRollback>
+#include <QThread>
+#include <QUrl>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <utility>
 
@@ -19,6 +26,7 @@ constexpr qsizetype maxClipboardBytes = 16 * 1024 * 1024;
 constexpr qint64 maxImagePixels = 64 * 1024 * 1024;
 const auto pngMime = QStringLiteral("image/png");
 const auto utf8Mime = QStringLiteral("text/plain;charset=utf-8");
+const auto stagedUrlsMime = QStringLiteral("application/x-lanremote-local-staged-files");
 
 bool supportedImageSize(QSize size) {
     return size.isValid() && size.width() > 0 && size.height() > 0 &&
@@ -32,7 +40,7 @@ std::optional<ClipboardContent> asContent(std::string mime, const QByteArray& da
     return ClipboardContent{std::move(mime), {data.begin(), data.end()}};
 }
 
-std::optional<ClipboardContent> readClipboard(const QClipboard& clipboard) {
+std::optional<ClipboardContent> readClipboard(const QClipboard& clipboard, bool allowImplicitImage) {
     const auto* mime = clipboard.mimeData();
     if (!mime) {
         return std::nullopt;
@@ -40,7 +48,7 @@ std::optional<ClipboardContent> readClipboard(const QClipboard& clipboard) {
     if (mime->hasFormat(pngMime)) {
         return asContent("image/png", mime->data(pngMime));
     }
-    if (mime->hasImage()) {
+    if (allowImplicitImage && mime->hasImage()) {
         const auto value = mime->imageData();
         auto image = qvariant_cast<QImage>(value);
         if (image.isNull()) {
@@ -80,12 +88,72 @@ void QtClipboard::write(const ClipboardContent& content) {
         (content.mime_type != "image/png" && content.mime_type != "text/plain;charset=utf-8")) {
         return;
     }
+    queueWrite(content);
+}
+
+ClipboardFiles QtClipboard::readFiles() const {
+    std::lock_guard lock(mutex_);
+    return files_;
+}
+
+std::uint64_t QtClipboard::revision() const {
+    std::lock_guard lock(mutex_);
+    return files_.revision;
+}
+
+void QtClipboard::writeFiles(const ClipboardFiles& files) {
+    if (!files.paths.empty() && files.paths.size() <= dragFileLimit) {
+        queueWrite(files);
+    }
+}
+
+bool QtClipboard::writeFilesForDrop(const ClipboardFiles& files, std::stop_token stop) {
+    if (stop.stop_requested()) return false;
+    if (QThread::currentThread() == thread()) return applyFileUrls(files);
+
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    auto done = std::make_shared<std::promise<bool>>();
+    auto result = done->get_future();
+    if (!QMetaObject::invokeMethod(this, [this, files, stop, done, deadline] {
+        done->set_value(!stop.stop_requested() && std::chrono::steady_clock::now() < deadline && applyFileUrls(files));
+    }, Qt::QueuedConnection)) return false;
+
+    while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
+        if (result.wait_for(10ms) == std::future_status::ready) return result.get();
+    }
+    return false;
+}
+
+bool QtClipboard::applyFileUrls(const ClipboardFiles& files) {
+    if (files.paths.empty() || files.paths.size() > dragFileLimit || files.revision != revision()) return false;
+    QList<QUrl> urls;
+    for (const auto& path : files.paths) {
+        std::error_code error;
+        if (!path.is_absolute() ||
+            !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) return false;
+        urls.push_back(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
+    }
+    auto mime = std::make_unique<QMimeData>();
+    const QScopedValueRollback applying(applyingRemote_, true);
+    mime->setUrls(urls);
+    // Suppress both file-list and Qt text echoes of staged URLs.
+    mime->setData(stagedUrlsMime, QByteArrayLiteral("1"));
+    clipboard_->setMimeData(mime.release());
+    updateSnapshot();
+    const auto* current = clipboard_->mimeData();
+    return current && current->urls() == urls;
+}
+
+void QtClipboard::queueWrite(Pending pending) {
     {
         std::lock_guard lock(mutex_);
-        pending_ = content;
-        if (applyScheduled_) {
+        if (const auto* files = std::get_if<ClipboardFiles>(&pending);
+            files && files->revision != files_.revision) {
             return;
         }
+        pending_ = std::move(pending);
+        if (applyScheduled_) return;
         applyScheduled_ = true;
     }
     QMetaObject::invokeMethod(this, [this] { applyPending(); }, Qt::QueuedConnection);
@@ -98,10 +166,18 @@ void QtClipboard::copyLocalText(const QString& text) {
 }
 
 void QtClipboard::updateSnapshot() {
-    auto snapshot = readClipboard(*clipboard_);
+    const auto* mime = clipboard_->mimeData();
+    const bool remoteFiles = mime && mime->hasFormat(stagedUrlsMime);
+    auto paths = !remoteFiles && !applyingRemote_ && mime && !mime->hasFormat(pngMime)
+        ? localFileUrls(mime).files : std::vector<std::filesystem::path>{};
+    if (paths.size() > dragFileLimit) paths.resize(dragFileLimit);
+    // Finder can supply a TIFF icon alongside its file URL. Only explicit PNG
+    // data takes priority over a valid file URL.
+    auto snapshot = remoteFiles ? std::nullopt : readClipboard(*clipboard_, paths.empty());
     if (!localOnlyText_.isEmpty()) {
         if (clipboard_->text() == localOnlyText_) {
             snapshot.reset();
+            paths.clear();
         } else {
             localOnlyText_.clear();
         }
@@ -109,8 +185,11 @@ void QtClipboard::updateSnapshot() {
     bool notify{};
     {
         std::lock_guard lock(mutex_);
-        notify = snapshot && (!snapshot_ || snapshot->mime_type != snapshot_->mime_type ||
-                              snapshot->data != snapshot_->data);
+        notify = !paths.empty() || !files_.paths.empty() ||
+                 (snapshot && (!snapshot_ || snapshot->mime_type != snapshot_->mime_type ||
+                               snapshot->data != snapshot_->data));
+        files_.paths = std::move(paths);
+        ++files_.revision;
         snapshot_ = std::move(snapshot);
     }
     if (notify && !applyingRemote_ && onChange) {
@@ -119,18 +198,21 @@ void QtClipboard::updateSnapshot() {
 }
 
 void QtClipboard::applyPending() {
-    std::optional<ClipboardContent> content;
+    std::optional<Pending> pending;
     {
         std::lock_guard lock(mutex_);
-        content.swap(pending_);
+        pending.swap(pending_);
         applyScheduled_ = false;
     }
-    if (!content) {
+    if (!pending) return;
+    auto mime = std::make_unique<QMimeData>();
+    if (const auto* files = std::get_if<ClipboardFiles>(&*pending)) {
+        static_cast<void>(applyFileUrls(*files));
         return;
     }
+    const auto* content = std::get_if<ClipboardContent>(&*pending);
     const QByteArray data(reinterpret_cast<const char*>(content->data.data()),
                           static_cast<qsizetype>(content->data.size()));
-    auto mime = std::make_unique<QMimeData>();
     if (content->mime_type == "image/png") {
         QByteArray encoded = data;
         QBuffer buffer(&encoded);

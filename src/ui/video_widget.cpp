@@ -1,5 +1,11 @@
 #include "ui/video_widget.hpp"
 
+#include "core/file_transfer.hpp"
+#include "ui/file_urls.hpp"
+#include <QDragEnterEvent>
+#include <QPainter>
+#include <QLineF>
+
 #include "core/cursor_visibility.hpp"
 
 #include "core/keycode_map.hpp"
@@ -206,7 +212,53 @@ std::uint8_t modifierMask(const std::set<std::uint16_t>& pressed, Qt::KeyboardMo
 
 } // namespace
 
+namespace {
+
+class DropHint final : public QWidget {
+public:
+    explicit DropHint(QWidget* parent) : QWidget(parent) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+    void setLabel(QString label, bool target) {
+        label_ = std::move(label);
+        target_ = target;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        if (target_) {
+            painter.setPen(QPen(QColor("#4bb0ff"), 3));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 8, 8);
+        }
+        const auto padding = 14;
+        const auto width = std::clamp(painter.fontMetrics().horizontalAdvance(label_) + 2 * padding, 0,
+                                      std::max(0, this->width() - 12));
+        const QRect capsule((this->width() - width) / 2, std::max(0, height() - 42), width, 30);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(17, 29, 43, 235));
+        painter.drawRoundedRect(capsule, 15, 15);
+        painter.setPen(Qt::white);
+        painter.drawText(capsule.adjusted(padding, 0, -padding, 0), Qt::AlignCenter,
+                         painter.fontMetrics().elidedText(label_, Qt::ElideRight, std::max(0, width - 2 * padding)));
+    }
+
+private:
+    QString label_;
+    bool target_{};
+};
+
+} // namespace
+
 VideoWidget::VideoWidget(QWidget* parent) : QOpenGLWidget(parent) {
+    setAcceptDrops(true);
+    reverse_probe_timer_.setSingleShot(true);
+    reverse_probe_timer_.setTimerType(Qt::PreciseTimer);
+    connect(&reverse_probe_timer_, &QTimer::timeout, this, &VideoWidget::cancelReverseProbe);
     QSurfaceFormat format;
     format.setRenderableType(QSurfaceFormat::OpenGL);
     format.setVersion(3, 3);
@@ -289,6 +341,8 @@ void VideoWidget::updateLocalCursor(bool shapeChanged) {
 
 void VideoWidget::setDisplay(std::uint32_t id) {
     if (display_id_ != id) {
+        clearDrag(true);
+        cancelReverseProbe();
         releaseInput();
         display_id_ = id;
         frame_.reset();
@@ -311,6 +365,125 @@ QRectF VideoWidget::videoRect() const {
     // Use the same physical edges for drawing and mouse mapping, even with half-pixel letterboxing.
     return QRectF(QPointF(snap(left), snap(top)),
                   QPointF(snap(left + video.width()), snap(top + video.height())));
+}
+
+void VideoWidget::setSeamlessDropsEnabled(bool enabled) {
+    seamless_drops_ = enabled;
+    if (!enabled) {
+        clearDrag(true);
+        cancelReverseProbe();
+    }
+}
+
+void VideoWidget::showDropHint(const QString& label, bool target) {
+    if (!drop_hint_) drop_hint_ = new DropHint(this);
+    const auto rect = videoRect();
+    drop_hint_->setGeometry((rect.isEmpty() ? QRectF(this->rect()) : rect).toAlignedRect());
+    static_cast<DropHint*>(drop_hint_)->setLabel(label, target);
+    drop_hint_->show();
+    drop_hint_->raise();
+}
+
+void VideoWidget::clearDrag(bool leave) {
+    if (leave && target_drag_ && onDrag) onDrag(DragLeave{target_drag_->drag_id, "left"});
+    target_drag_.reset();
+    drag_paths_.clear();
+    drag_has_directories_ = false;
+    if (drop_hint_) drop_hint_->hide();
+}
+
+void VideoWidget::updateDrag(QPointF point) {
+    const auto rect = videoRect();
+    const bool validTarget = seamless_drops_ && !rect.isEmpty() && rect.contains(point) &&
+        canDropToTarget && canDropToTarget() && onDrag;
+    const bool validBatch = !drag_paths_.empty() && drag_paths_.size() <= dragFileLimit;
+    const auto now = std::chrono::steady_clock::now();
+    if (validTarget && validBatch) {
+        const DragPosition position{display_id_,
+            std::clamp((point.x() - rect.left()) / rect.width(), 0.0, 1.0),
+            std::clamp((point.y() - rect.top()) / rect.height(), 0.0, 1.0)};
+        if (!target_drag_) {
+            DragEnter enter{generateRandomHex(16), position, {}};
+            for (const auto& path : drag_paths_) {
+                std::error_code error;
+                const auto size = std::filesystem::file_size(path, error);
+                if (error) break;
+                enter.files.push_back({generateRandomHex(16), sanitizeFilename(path.filename().string()), size});
+            }
+            if (enter.files.size() == drag_paths_.size()) {
+                try {
+                    if (onDrag(enter)) {
+                        target_drag_ = std::move(enter);
+                        last_drag_move_ = now;
+                    }
+                } catch (const std::invalid_argument&) {
+                    // Oversized metadata follows the existing default-download route.
+                }
+            }
+        } else if (now - last_drag_move_ >= std::chrono::milliseconds(34)) {
+            onDrag(DragMove{target_drag_->drag_id, position});
+            last_drag_move_ = now;
+        }
+        if (target_drag_) target_drag_->position = position;
+    } else if (target_drag_) {
+        onDrag(DragLeave{target_drag_->drag_id, "left"});
+        target_drag_.reset();
+    }
+
+    QString label;
+    const auto count = static_cast<qsizetype>(drag_paths_.size());
+    if (target_drag_) {
+        label = dropBackend && dropBackend() == DndBackend::WaylandFallback
+            ? tr("松手后粘贴 %1 个文件 · 不支持时保存到默认目录").arg(count)
+            : tr("松手投递 %1 个文件到远程落点").arg(count);
+    } else if (count > 0) {
+        label = tr("松手发送 %1 个文件到默认下载目录").arg(count);
+    }
+    if (drag_has_directories_) {
+        if (!label.isEmpty()) label += tr(" · ");
+        label += tr("暂不支持拖放目录");
+    }
+    if (!label.isEmpty()) showDropHint(label, target_drag_.has_value());
+}
+
+void VideoWidget::dragEnterEvent(QDragEnterEvent* event) {
+    if (!onFileDrop || !event->possibleActions().testFlag(Qt::CopyAction)) return;
+    clearDrag(true);
+    auto urls = localFileUrls(event->mimeData());
+    drag_paths_ = std::move(urls.files);
+    drag_has_directories_ = urls.has_directories;
+    if (drag_paths_.empty() && !drag_has_directories_) return;
+    updateDrag(event->position());
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void VideoWidget::dragMoveEvent(QDragMoveEvent* event) {
+    if (drag_paths_.empty() && !drag_has_directories_) {
+        auto urls = localFileUrls(event->mimeData());
+        drag_paths_ = std::move(urls.files);
+        drag_has_directories_ = urls.has_directories;
+        if (drag_paths_.empty() && !drag_has_directories_) return;
+    }
+    updateDrag(event->position());
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void VideoWidget::dragLeaveEvent(QDragLeaveEvent* event) {
+    clearDrag(true);
+    event->accept();
+}
+
+void VideoWidget::dropEvent(QDropEvent* event) {
+    if (drag_paths_.empty()) drag_paths_ = localFileUrls(event->mimeData()).files;
+    updateDrag(event->position());
+    if (!drag_paths_.empty() && onFileDrop) {
+        onFileDrop(drag_paths_, target_drag_);
+    }
+    clearDrag(false);
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 void VideoWidget::initializeGL() {
@@ -473,10 +646,65 @@ bool VideoWidget::dispatchMouse(MouseEventKind kind, MouseButton button, QPointF
     return true;
 }
 
+void VideoWidget::cancelReverseProbe() {
+    reverse_probe_timer_.stop();
+    const auto drag = std::exchange(reverse_probe_id_, {});
+    if (!drag.empty() && onReverseCancel) onReverseCancel(drag);
+}
+
+bool VideoWidget::takeReverseOffer(std::string_view drag) {
+    if (reverse_probe_id_ != drag || !reverse_probe_timer_.isActive()) return false;
+    if (std::chrono::steady_clock::now() >= reverse_probe_deadline_) {
+        cancelReverseProbe();
+        return false;
+    }
+    reverse_probe_timer_.stop();
+    reverse_probe_id_.clear();
+    return true;
+}
+
+void VideoWidget::acknowledgeReverseHandoff() {
+    reverse_handoff_ = true;
+    pressed_buttons_.erase(MouseButton::Left);
+    releaseInput();
+}
+
+void VideoWidget::trackReverseGesture(const QMouseEvent& event) {
+    if (reverse_attempted_ || !event.buttons().testFlag(Qt::LeftButton) ||
+        !pressed_buttons_.contains(MouseButton::Left)) return;
+    const auto point = event.position();
+    const auto video = videoRect();
+    if (video.contains(point)) {
+        if (reverse_inside_) reverse_distance_ += QLineF(*reverse_inside_, point).length();
+        reverse_inside_ = point;
+    } else {
+        reverse_inside_.reset();
+    }
+    if (reverse_distance_ < 12 || QRectF(rect()).contains(point) || video.isEmpty() ||
+        !seamless_drops_ || !canReverseDrag || !canReverseDrag() || !onReverseProbe) return;
+    reverse_attempted_ = true;
+    flushMouse();
+    DragReverseProbe probe{generateRandomHex(16), {display_id_,
+        std::clamp((point.x() - video.left()) / video.width(), 0.0, 1.0),
+        std::clamp((point.y() - video.top()) / video.height(), 0.0, 1.0)}};
+    if (onReverseProbe(probe)) {
+        reverse_probe_id_ = std::move(probe.drag_id);
+        reverse_probe_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
+        reverse_probe_timer_.start(300);
+    }
+}
+
 void VideoWidget::mouseMoveEvent(QMouseEvent* event) {
     cursor_position_ = event->position();
     updateLocalCursor();
-    if (dispatchMouse(MouseEventKind::Move, MouseButton::None, event->position(), !pressed_buttons_.empty())) {
+    if (reverse_handoff_ && event->buttons().testFlag(Qt::LeftButton)) {
+        event->accept();
+        return;
+    }
+    reverse_handoff_ = false;
+    const bool sent = dispatchMouse(MouseEventKind::Move, MouseButton::None, event->position(), !pressed_buttons_.empty());
+    trackReverseGesture(*event);
+    if (sent) {
         event->accept();
     } else {
         event->ignore();
@@ -487,6 +715,13 @@ void VideoWidget::mousePressEvent(QMouseEvent* event) {
     const auto button = fromQtButton(event->button());
     if (button != MouseButton::None && dispatchMouse(MouseEventKind::ButtonDown, button, event->position(), false)) {
         pressed_buttons_.insert(button);
+        if (button == MouseButton::Left) {
+            cancelReverseProbe();
+            reverse_handoff_ = false;
+            reverse_attempted_ = false;
+            reverse_distance_ = 0;
+            reverse_inside_ = event->position();
+        }
         setFocus(Qt::MouseFocusReason);
         event->accept();
     } else {
@@ -498,6 +733,10 @@ void VideoWidget::mouseDoubleClickEvent(QMouseEvent* event) { mousePressEvent(ev
 
 void VideoWidget::mouseReleaseEvent(QMouseEvent* event) {
     const auto button = fromQtButton(event->button());
+    if (button == MouseButton::Left) {
+        reverse_handoff_ = false;
+        reverse_inside_.reset();
+    }
     if (pressed_buttons_.erase(button) != 0) {
         dispatchMouse(MouseEventKind::ButtonUp, button, event->position(), true);
         event->accept();
@@ -635,6 +874,8 @@ void VideoWidget::resizeEvent(QResizeEvent* event) {
 }
 
 void VideoWidget::hideEvent(QHideEvent* event) {
+    cancelReverseProbe();
+    clearDrag(true);
     cursor_position_.reset();
     updateLocalCursor();
     QOpenGLWidget::hideEvent(event);

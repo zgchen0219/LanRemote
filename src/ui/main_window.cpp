@@ -20,7 +20,9 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QDesktopServices>
 #include <QDialog>
+#include <QFile>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QFormLayout>
@@ -196,7 +198,7 @@ struct MainWindow::ViewerUiState {
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent), capture_(createScreenCapturer()), input_(createInputInjector()),
       permissions_(createPermissionChecker()), power_assertion_(createPowerAssertion()),
-      clipboard_(std::make_unique<QtClipboard>()),
+      clipboard_(std::make_unique<QtClipboard>()), drag_backend_(createDragDropBackend(input_.get())),
       discovery_(std::make_unique<Discovery>()),
       local_name_(QSysInfo::machineHostName()), pin_(text(generatePin6())) {
     if (local_name_.isEmpty()) {
@@ -480,6 +482,18 @@ MainWindow::MainWindow(QWidget* parent)
             }, Qt::QueuedConnection);
         });
         host_->setClipboard(clipboard_.get());
+        host_->setDragDropBackend(drag_backend_.get());
+        host_->setOpenDropDirectory([this](std::filesystem::path path) {
+            QMetaObject::invokeMethod(this, [this, path = std::move(path)] {
+                if (!closing_) QDesktopServices::openUrl(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
+            }, Qt::QueuedConnection);
+        });
+        if (usesWaylandPortal()) {
+            auto* paste = new QCheckBox(tr("Wayland 拖放时自动粘贴"), local);
+            paste->setChecked(true);
+            local_layout->addWidget(paste, local_layout->rowCount(), 0, 1, 4);
+            connect(paste, &QCheckBox::toggled, this, [this](bool enabled) { host_->setWaylandPasteFallback(enabled); });
+        }
         auto* transfers = new FileTransferPanel(this);
         statusBar()->addPermanentWidget(transfers, 1);
         transfers->onCancel = [this](const std::string& id) { host_->cancelFile(id); };
@@ -1206,6 +1220,16 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
             if (viewer_state_ == state && viewer_window_) {
                 viewer_window_->setStats(stats);
             }
+        }, Qt::QueuedConnection);
+    };
+    callbacks.onReverseOffer = [this, state](DragReverseOffer offer) {
+        QMetaObject::invokeMethod(this, [this, state, offer = std::move(offer)] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->handleReverseOffer(offer);
+        }, Qt::QueuedConnection);
+    };
+    callbacks.onDragFeedback = [this, state](DragFeedback feedback) {
+        QMetaObject::invokeMethod(this, [this, state, feedback = std::move(feedback)] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setDragFeedback(feedback);
         }, Qt::QueuedConnection);
     };
     callbacks.onTransferProgress = [this, state](FileTransferProgress progress) {

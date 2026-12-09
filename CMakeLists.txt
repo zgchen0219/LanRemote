@@ -61,6 +61,7 @@ add_library(lanremote_core STATIC
     src/core/protocol.cpp src/core/keycode_map.cpp
     src/core/session_host.cpp src/core/session_viewer.cpp
     src/core/clipboard_sync.cpp src/core/file_transfer.cpp src/core/office_channels.cpp
+    src/core/staging_store.cpp src/core/drag_drop_controller.cpp
     src/core/host_idle.cpp src/core/office_keys.cpp
     src/core/wayland_support.cpp src/core/wayland_portal_store.cpp
     src/net/wan_udp_mux.cpp src/net/signal_client.cpp src/net/nat_puncher.cpp src/net/quic_transport.cpp src/net/connection_arbiter.cpp
@@ -102,7 +103,10 @@ if(LANREMOTE_BUILD_GUI)
     set(CMAKE_AUTOMOC ON)
     add_library(lanremote_app STATIC
         src/ui/main_window.cpp src/ui/viewer_window.cpp src/ui/video_widget.cpp
-        src/ui/clipboard_qt.cpp src/ui/file_transfer_ui.cpp)
+        src/ui/clipboard_qt.cpp src/ui/file_transfer_ui.cpp src/ui/outbound_drag_qt.cpp)
+    if(APPLE)
+        target_sources(lanremote_app PRIVATE src/ui/outbound_drag_macos.mm)
+    endif()
     target_link_libraries(lanremote_app PUBLIC lanremote_core Qt6::Widgets Qt6::OpenGLWidgets Qt6::OpenGL)
     lanremote_add_platform(lanremote_app)
     lanremote_warnings(lanremote_app)
@@ -141,6 +145,8 @@ if(LANREMOTE_BUILD_TESTS)
     add_executable(lanremote_tests tests/test_protocol.cpp tests/test_keycode_map.cpp
         tests/test_frame_queue.cpp tests/test_tls_loopback.cpp tests/test_codec_loopback.cpp
         tests/test_session_loopback.cpp tests/test_office_features.cpp
+        tests/test_dnd_protocol.cpp tests/test_staging_store.cpp tests/test_dnd_controller.cpp
+        tests/test_dnd_session_loopback.cpp
         tests/test_office_policy.cpp tests/test_file_transfer_reliability.cpp
         tests/test_wayland_support.cpp tests/test_wan_foundation.cpp
         tests/test_quic_session_loopback.cpp tests/test_wan_abr_and_reconnect.cpp)
