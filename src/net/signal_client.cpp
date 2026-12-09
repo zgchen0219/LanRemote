@@ -277,6 +277,7 @@ void SignalClient::start() {
 }
 
 void SignalClient::refresh() { if (impl_->started) impl_->refresh(); }
+void SignalClient::reannounce() { if (impl_->started) impl_->announce(); }
 
 bool SignalClient::dial(const signal::Target& target) {
     const auto& v4 = impl_->lanes[0];

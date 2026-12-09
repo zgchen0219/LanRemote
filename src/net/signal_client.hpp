@@ -43,6 +43,8 @@ public:
     void start();
     // Re-register the current source port and wait for a fresh acknowledgement.
     void refresh();
+    // Send a registration keepalive without clearing current online status.
+    void reannounce();
     bool dial(const signal::Target& target);
     bool requestRelay(const signal::Target& target);
     SignalStatus snapshot() const;

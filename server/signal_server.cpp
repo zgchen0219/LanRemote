@@ -409,9 +409,8 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
     }
 
     Target target;
-    if ((message.op != Op::Dial && message.op != Op::RelayReq) || !peer || !peer->observations[family].active(mono) ||
-        peer->observations[family].endpoint != source || !decodeTarget(message.payload, target) ||
-        !peer->acceptSequence(message)) return replies;
+    if ((message.op != Op::Dial && message.op != Op::RelayReq) || !peer || !peer->active(mono) ||
+        !decodeTarget(message.payload, target) || !peer->acceptSequence(message)) return replies;
     PeerSlot* opponent = nullptr;
     if (target.kind == Target::Kind::Full) {
         opponent = find(target.fingerprint, mono);
@@ -443,8 +442,8 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
         RelaySlot* chosen = nullptr;
         for (auto& slot : slots) {
             if (slot.active(mono) &&
-                ((slot.endpointA == source && slot.endpointB == other.endpoint) ||
-                 (slot.endpointA == other.endpoint && slot.endpointB == source))) {
+                ((slot.peerA == peer->fingerprint && slot.peerB == opponent->fingerprint) ||
+                 (slot.peerA == opponent->fingerprint && slot.peerB == peer->fingerprint))) {
                 chosen = &slot;
                 break;
             }
@@ -465,6 +464,8 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
         std::array<std::uint8_t, 24> secrets{};
         if (!randomBytes(random_, secrets)) return replies;
         *chosen = {};
+        chosen->peerA = peer->fingerprint;
+        chosen->peerB = opponent->fingerprint;
         std::copy_n(secrets.begin(), 8, chosen->sessionId.begin());
         std::copy_n(secrets.begin() + 8, 8, chosen->tokenA.begin());
         std::copy_n(secrets.begin() + 16, 8, chosen->tokenB.begin());
@@ -480,28 +481,31 @@ std::array<SignalServer::Reply, 2> SignalServer::process(const Endpoint& source,
     }
     Nonce nonce;
     if (!randomNonce(random_, nonce)) return replies;
-    const auto commandFor = [&](const PeerSlot& partner) {
+    const auto commandFor = [&](const PeerSlot& partner, const Endpoint* liveSource = nullptr) {
         PunchCommand command{nonce, partner.fingerprint, partner.registration.nat, partner.registration.stride};
         const auto add = [&](const Endpoint& candidate) {
             const auto current = std::span(command.endpoints).first(command.count);
-            if (std::ranges::find(current, candidate) == current.end()) {
+            if (command.count < command.endpoints.size() &&
+                std::ranges::find(current, candidate) == current.end()) {
                 command.endpoints[command.count++] = candidate;
             }
         };
+        if (liveSource && liveSource->family == 6) add(*liveSource);
         const auto& measuredV6 = partner.observations[1];
-        if (measuredV6.active(mono)) add(measuredV6.endpoint);
+        if (measuredV6.active(mono) && (!liveSource || liveSource->family != 6)) add(measuredV6.endpoint);
         for (const auto& candidate : std::span(partner.registration.globalEndpoints).first(partner.registration.globalCount)) {
             add(candidate);
         }
+        if (liveSource && liveSource->family == 4) add(*liveSource);
         const auto& measuredV4 = partner.observations[0];
-        if (measuredV4.active(mono)) add(measuredV4.endpoint);
+        if (measuredV4.active(mono) && (!liveSource || liveSource->family != 4)) add(measuredV4.endpoint);
         for (const auto& candidate : std::span(partner.registration.privateEndpoints).first(partner.registration.count)) {
             add(candidate);
         }
         return encodeCommand(command);
     };
     replies[0] = makeReply(source, Op::PunchCmd, commandFor(*opponent));
-    replies[1] = makeReply(other.endpoint, Op::PunchCmd, commandFor(*peer));
+    replies[1] = makeReply(other.endpoint, Op::PunchCmd, commandFor(*peer, &source));
     return replies;
 }
 

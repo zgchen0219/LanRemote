@@ -548,5 +548,67 @@ TEST(SignalServer, RelaySessionAuthForwardRateLimitAndExpiry) {
     EXPECT_EQ(disMsg.payload[0], static_cast<std::uint8_t>(DialError::RelayDisabled));
 }
 
+TEST(SignalServer, SameDeviceStandbyKeepaliveDoesNotBlockDialOrRelayAndReusesSlot) {
+    Key key{};
+    key[0] = 0x6b;
+    SignalServer server(key);
+    ASSERT_TRUE(server.open({"127.0.0.1", "::1", 0, 0, true, 8000, 1}));
+
+    const auto a = device(201);
+    const auto b = device(202);
+    const auto hostStandbyA = endpoint("198.51.100.11", 41001);
+    const auto dialPortA1 = endpoint("198.51.100.11", 52001);
+    const auto dialPortA2 = endpoint("198.51.100.11", 52002);
+    const auto dialPortA3 = endpoint("198.51.100.11", 52003);
+    const auto epB = endpoint("198.51.100.22", 42002);
+    const auto regPayload = encodeRegistration({NatType::Symmetric, 0, 0, {}, 0, {}});
+
+    // Register A's standby host port and B's host port.
+    ASSERT_TRUE(server.process(hostStandbyA, false, encode(key, {Op::Register, 0, 1, 1000, a, regPayload.view()}).view(), 1000, 100)[0].destination);
+    ASSERT_TRUE(server.process(epB, false, encode(key, {Op::Register, 0, 1, 1000, b, regPayload.view()}).view(), 1000, 100)[0].destination);
+
+    // A's outbound viewer registers from dialPortA1, then A's standby host sends a keepalive from hostStandbyA.
+    ASSERT_TRUE(server.process(dialPortA1, false, encode(key, {Op::Register, 0, 500, 1000, a, regPayload.view()}).view(), 1000, 120)[0].destination);
+    ASSERT_TRUE(server.process(hostStandbyA, false, encode(key, {Op::Register, 0, 2, 1000, a, regPayload.view()}).view(), 1000, 140)[0].destination);
+
+    // Dial from dialPortA1 must still succeed and advertise dialPortA1 (not hostStandbyA) to B.
+    const auto targetB = encodeTarget({Target::Kind::Full, b, {}});
+    const auto dialReplies = server.process(dialPortA1, false, encode(key, {Op::Dial, 0, 501, 1000, a, targetB.view()}).view(), 1000, 160);
+    ASSERT_EQ(dialReplies[0].destination, dialPortA1);
+    ASSERT_EQ(dialReplies[1].destination, epB);
+    Message peerCmdMsg;
+    ASSERT_TRUE(decode(key, dialReplies[1].data.view(), 1000, peerCmdMsg));
+    ASSERT_EQ(peerCmdMsg.op, Op::PunchCmd);
+    PunchCommand cmdForB;
+    ASSERT_TRUE(decodeCommand(peerCmdMsg.payload, cmdForB));
+    ASSERT_GE(cmdForB.count, 1u);
+    EXPECT_EQ(cmdForB.endpoints[0], dialPortA1);
+
+    // Standby keepalive during punch must NOT cause RelayReq from dialPortA1 to be dropped.
+    ASSERT_TRUE(server.process(hostStandbyA, false, encode(key, {Op::Register, 0, 3, 1000, a, regPayload.view()}).view(), 1000, 180)[0].destination);
+    const auto relay1 = server.process(dialPortA1, false, encode(key, {Op::RelayReq, 0, 502, 1000, a, targetB.view()}).view(), 1000, 200);
+    ASSERT_EQ(relay1[0].destination, dialPortA1);
+    ASSERT_EQ(relay1[1].destination, epB);
+    Message grantMsg1;
+    ASSERT_TRUE(decode(key, relay1[0].data.view(), 1000, grantMsg1));
+    EXPECT_EQ(grantMsg1.op, Op::RelayReady);
+    EXPECT_EQ(server.relaySessionCount(200), 1u);
+
+    // Rapid reconnects between the same pair (A, B) from fresh ephemeral ports must reuse the single slot (no RelayBusy).
+    const auto relay2 = server.process(dialPortA2, false, encode(key, {Op::RelayReq, 0, 601, 1000, a, targetB.view()}).view(), 1000, 220);
+    ASSERT_EQ(relay2[0].destination, dialPortA2);
+    Message grantMsg2;
+    ASSERT_TRUE(decode(key, relay2[0].data.view(), 1000, grantMsg2));
+    EXPECT_EQ(grantMsg2.op, Op::RelayReady);
+    EXPECT_EQ(server.relaySessionCount(220), 1u);
+
+    const auto relay3 = server.process(dialPortA3, false, encode(key, {Op::RelayReq, 0, 701, 1000, a, targetB.view()}).view(), 1000, 240);
+    ASSERT_EQ(relay3[0].destination, dialPortA3);
+    Message grantMsg3;
+    ASSERT_TRUE(decode(key, relay3[0].data.view(), 1000, grantMsg3));
+    EXPECT_EQ(grantMsg3.op, Op::RelayReady);
+    EXPECT_EQ(server.relaySessionCount(240), 1u);
+}
+
 } // namespace
 } // namespace lanremote

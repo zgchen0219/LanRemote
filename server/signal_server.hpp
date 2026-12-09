@@ -92,6 +92,8 @@ private:
     };
 
     struct RelaySlot {
+        Fingerprint peerA{};
+        Fingerprint peerB{};
         RelayId sessionId{};
         RelayToken tokenA{};
         RelayToken tokenB{};

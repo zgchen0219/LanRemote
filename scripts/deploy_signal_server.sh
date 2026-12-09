@@ -251,5 +251,5 @@ printf '\n请确保云服务器安全组/防火墙已放行入方向 UDP 17891 �
 printf '客户端「公网信令设置」填写：\n'
 printf '  - 信令服务器地址: %s\n' "$PUBLIC_IP"
 printf '  - 共享密钥 PSK  : 在本机执行以下命令导出 64 位十六进制后复制（绝不提交到 Git）：\n'
-printf "      sudo od -An -tx1 -v %s | tr -d ' \\n'; echo\n" "$PSK_FILE"
+printf "      sudo od -An -tx1 -v %s | tr -d ' \\\\n'; echo\n" "$PSK_FILE"
 printf '后续升级只需直接重新运行：sudo ./deploy_signal_server.sh\n'

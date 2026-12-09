@@ -135,6 +135,24 @@ private:
         scheduleDial(50ms);
     }
 
+    void scheduleRelayTimeout(std::chrono::milliseconds delay, bool finalAttempt) {
+        timer_.expires_after(delay);
+        timer_.async_wait([weak = weak_from_this(), finalAttempt](const asio::error_code& error) {
+            if (!error) {
+                if (const auto self = weak.lock()) {
+                    if (!self->relayRequested_ || self->relayConnecting_) return;
+                    if (!finalAttempt && !self->expired()) {
+                        self->client_.reannounce();
+                        self->client_.requestRelay(self->target_);
+                        self->scheduleRelayTimeout(1700ms, true);
+                        return;
+                    }
+                    self->finish({}, self->p2pFailure_);
+                }
+            }
+        });
+    }
+
     void startRelayFallback(std::string p2pReason) {
         if (expired() || relayRequested_) {
             finish({}, std::move(p2pReason));
@@ -142,21 +160,15 @@ private:
         }
         relayRequested_ = true;
         p2pFailure_ = std::move(p2pReason);
+        // Re-announce the dialing socket right before RelayReq so older servers
+        // also accept the request even if a co-located host runtime sent a keepalive.
+        client_.reannounce();
         if (!client_.requestRelay(target_)) {
             finish({}, p2pFailure_);
             return;
         }
-        // If an older signaling server ignores Op::RelayReq, preserve the original P2P failure.
-        timer_.expires_after(2s);
-        timer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
-            if (!error) {
-                if (const auto self = weak.lock()) {
-                    if (self->relayRequested_ && !self->relayConnecting_) {
-                        self->finish({}, self->p2pFailure_);
-                    }
-                }
-            }
-        });
+        // Retry once against transient UDP loss, then preserve original P2P error against older servers.
+        scheduleRelayTimeout(800ms, false);
     }
 
     void relayReady(const WanUdpMux::Endpoint& server, const signal::RelayGrant& grant) {
