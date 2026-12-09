@@ -231,7 +231,7 @@ int runWanProbe(int argc, char** argv) {
             else fail(status.v4_online || status.v6_online ? PunchFailure::Timeout : PunchFailure::SignalUnreachable);
             return;
         }
-        if (!dialing && target.kind != Target::Kind{} && (status.nat_type != NatType::Unknown || now - began > 1s)) {
+        if (!dialing && target.kind != Target::Kind{} && (status.nat_registered || now - began > 1s)) {
             dialing = client.dial(target);
         }
         tick.expires_after(100ms);

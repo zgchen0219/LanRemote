@@ -25,6 +25,7 @@ struct SignalStatus {
     std::int16_t port_stride{};
     double signal_rtt_ms{};
     bool suspected_proxy_interference{};
+    bool nat_registered{};
 };
 
 class SignalClient {
@@ -39,6 +40,7 @@ public:
     SignalClient& operator=(const SignalClient&) = delete;
 
     void start();
+    // Re-register the current source port and wait for a fresh acknowledgement.
     void refresh();
     bool dial(const signal::Target& target);
     SignalStatus snapshot() const;

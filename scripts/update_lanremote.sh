@@ -257,6 +257,8 @@ PY
 
     local target_host="$SIGNAL_SERVER"
     local target_psk="$SIGNAL_PSK"
+    target_host="${target_host#"${target_host%%[![:space:]]*}"}"
+    target_host="${target_host%"${target_host##*[![:space:]]}"}"
     if [[ -z "$target_host" ]]; then
         if [[ ! -t 0 ]]; then
             printf '首次部署提示：尚未配置公网信令服务器，请在 LanRemote 主窗口「公网信令设置」中输入服务器公网 IP 与 PSK。\n'
@@ -277,6 +279,7 @@ PY
         printf '\n'
     fi
 
+    target_psk="$(printf '%s' "$target_psk" | tr -d '[:space:]')"
     if [[ -n "$target_psk" && ! "$target_psk" =~ ^[0-9a-fA-F]{64}$ ]]; then
         fail "PSK 格式错误：必须为 64 位十六进制字符（32 字节）。"
     fi

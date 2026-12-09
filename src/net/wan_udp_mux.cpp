@@ -152,6 +152,10 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
         if (!lane.socket.is_open() || !peer.port() || packet.empty()) return false;
         asio::error_code error;
         const auto sent = lane.socket.send_to(asio::buffer(packet.data(), packet.size()), peer, 0, error);
+        if (error) {
+            spdlog::debug("WanUdpMux: send_to {}:{} failed: {} ({})",
+                          peer.address().to_string(), peer.port(), error.message(), error.value());
+        }
         return !error && sent == packet.size();
     }
 

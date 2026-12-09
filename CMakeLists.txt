@@ -169,4 +169,6 @@ if(LANREMOTE_BUILD_TESTS)
         add_test(NAME "PackagingSyntax.${name}" COMMAND "${LANREMOTE_BASH_EXECUTABLE}"
             -n "${CMAKE_CURRENT_SOURCE_DIR}/packaging/${script}")
     endforeach()
+    add_test(NAME PackagingSyntax.update_lanremote COMMAND "${LANREMOTE_BASH_EXECUTABLE}"
+        -n "${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_lanremote.sh")
 endif()

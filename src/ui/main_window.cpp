@@ -108,6 +108,14 @@ QString connectionReason(const std::string& reason, bool connecting) {
     if (lower.contains(QStringLiteral("display")) || lower.contains(QStringLiteral("screen recording"))) {
         return MainWindow::tr("被控端没有可用画面，请检查屏幕录制权限。");
     }
+    if (lower.contains(QStringLiteral("wanpunchtimeout")) ||
+        lower.contains(QStringLiteral("wan punch timed out")) ||
+        lower.contains(QStringLiteral("wan handshake timed out")) ||
+        lower.contains(QStringLiteral("quic connection cancelled or timed out")) ||
+        lower == QStringLiteral("timeout")) {
+        return MainWindow::tr("公网连接超时，请确认双端「公网状态」均显示公网就绪，检查是否存在随机端口对称 NAT 或双端对称 NAT，并排查 UDP 防火墙或代理干扰。详情：%1")
+            .arg(detail);
+    }
     if (lower.contains(QStringLiteral("timed out")) || lower.contains(QStringLiteral("timeout")) ||
         lower.contains(QStringLiteral("refused")) || lower.contains(QStringLiteral("unreachable")) ||
         lower.contains(QStringLiteral("permission denied")) ||
@@ -135,7 +143,7 @@ QString localIpv4() {
         addresses.append(QString::fromStdString(interface.address));
     }
     addresses.removeDuplicates();
-    return addresses.join(QStringLiteral(" · "));
+    return addresses.isEmpty() ? QStringLiteral("—") : addresses.join(QStringLiteral(" · "));
 }
 
 QString osLabel(OsType os) {
@@ -280,8 +288,8 @@ MainWindow::MainWindow(QWidget* parent)
     add_value(tr("本机名称"), valueLabel(local_name_, local), 1, 0);
     port_label_ = valueLabel(QStringLiteral("—"), local);
     add_value(tr("监听端口"), port_label_, 1, 2);
-    const auto addresses = localIpv4();
-    add_value(tr("局域网 IPv4"), valueLabel(addresses.isEmpty() ? QStringLiteral("—") : addresses, local), 2, 0);
+    lan_ipv4_label_ = valueLabel(localIpv4(), local);
+    add_value(tr("局域网 IPv4"), lan_ipv4_label_, 2, 0);
     fingerprint_label_ = valueLabel(QStringLiteral("—"), local);
     auto* certificate = new QHBoxLayout;
     auto* show_fingerprint = new QPushButton(tr("查看"), local);
@@ -919,9 +927,17 @@ void MainWindow::observeDevice(const DeviceInfo& device) {
 }
 
 void MainWindow::expireDevices() {
+    const auto addresses = localIpv4();
+    if (lan_ipv4_label_->text() != addresses) lan_ipv4_label_->setText(addresses);
     const auto now = monotonicMilliseconds();
     for (int row = devices_->rowCount() - 1; row >= 0; --row) {
-        if (now - devices_->item(row, 0)->data(lastSeenRole).toLongLong() > 12'000) {
+        const auto* item = devices_->item(row, 0);
+        const auto host = item->data(hostRole).toString().toStdString();
+        asio::error_code error;
+        const auto address = asio::ip::make_address_v4(host, error);
+        const bool offSubnet = !error && signal::isPrivateV4(toSignalEndpoint({address, 1})) &&
+            !isLocalLanPeer(host);
+        if (now - item->data(lastSeenRole).toLongLong() > 12'000 || offSubnet) {
             devices_->removeRow(row);
         }
     }
@@ -997,10 +1013,11 @@ void MainWindow::connectManual() {
         const auto fpPrefix = !card->fingerprint.empty() ? text(card->fingerprint).left(12) : QString{};
         for (int row = 0; row < devices_->rowCount(); ++row) {
             const auto rowPrefix = devices_->item(row, 3)->text();
-            const auto rowHost = devices_->item(row, 0)->data(hostRole).toString();
+            const auto rowHost = devices_->item(row, 0)->data(hostRole).toString().toStdString();
             const auto rowPort = static_cast<std::uint16_t>(devices_->item(row, 0)->data(portRole).toUInt());
-            if (!fpPrefix.isEmpty() && rowPrefix == fpPrefix && !rowHost.isEmpty() && rowPort) {
-                target.lan.push_back({rowHost.toStdString(), rowPort, true});
+            if (!fpPrefix.isEmpty() && rowPrefix == fpPrefix && rowPort &&
+                (rowHost == "127.0.0.1" || rowHost == "::1" || isLocalLanPeer(rowHost))) {
+                target.lan.push_back({rowHost, rowPort, true});
             }
         }
         for (const auto& peer : wan_config_.recent_wan_peers) {

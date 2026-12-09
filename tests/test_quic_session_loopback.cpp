@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <ctime>
 #include <fstream>
 #include <future>
 #include <random>
@@ -562,6 +563,210 @@ TEST(ConnectionArbiter, PrefersLanOnSameSubnetAndNeverDoubleConnectsHost) {
     viewer.disconnect();
     host.stop();
 }
+
+TEST(ConnectionArbiter, ReportsWanErrorAfterLanTlsTimeout) {
+    TestDirectory dir;
+    TlsContext viewer(dir.path / "viewer");
+    asio::io_context io;
+    asio::ip::tcp::acceptor stalled(io, {asio::ip::address_v4::loopback(), 0});
+    ConnectionArbiter arbiter(viewer, [](const auto&, std::stop_token) -> PreboundChannels {
+        throw std::runtime_error("TargetOffline");
+    });
+    ConnectionTarget target;
+    target.lan = {{"127.0.0.1", stalled.local_endpoint().port(), true}};
+    const auto began = Clock::now();
+    try {
+        static_cast<void>(arbiter.connect(target));
+        FAIL() << "Expected both paths to fail";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "TargetOffline");
+        EXPECT_GE(Clock::now() - began, 4s);
+    }
+}
+
+#ifdef LANREMOTE_TEST_SIGNAL_SERVER
+// Drive the real rendezvous state machine while controlling viewer packet delivery.
+class ControlledSignal {
+public:
+    ControlledSignal(asio::io_context& io, signal::Fingerprint viewer, bool dropAux, bool dropDial)
+        : io_(io), viewer_(viewer), dropAux_(dropAux), dropDial_(dropDial),
+          main_(io, {asio::ip::address_v4::loopback(), 0}),
+          aux_(io, {asio::ip::address_v4::loopback(), 0}) {}
+
+    bool start() {
+        if (!server_.open({"127.0.0.1", "::1", 0, 0, true})) return false;
+        receive(main_);
+        receive(aux_);
+        return true;
+    }
+
+    SignalOptions options(signal::Fingerprint fingerprint) const {
+        return {"127.0.0.1", {}, main_.local_endpoint().port(), aux_.local_endpoint().port(), fingerprint, key_};
+    }
+
+    SignalClient* viewerClient{};
+    std::atomic<bool> sawKeepalive{};
+    bool classifiedButUnacknowledged{};
+    bool natRegisteredAtPunch{};
+    unsigned viewerRegisters{};
+    std::vector<Clock::time_point> dials;
+    std::vector<unsigned> registrationsAtDial;
+
+private:
+    void receive(udp::socket& socket) {
+        auto& lane = &socket == &main_ ? mainLane_ : auxLane_;
+        socket.async_receive_from(asio::buffer(lane.bytes), lane.sender,
+            [this, &socket, &lane](const asio::error_code& error, std::size_t size) {
+                if (error) return;
+                process(socket, lane.sender, std::span(lane.bytes).first(size));
+                receive(socket);
+            });
+    }
+
+    void process(udp::socket& socket, const udp::endpoint& source, std::span<const std::uint8_t> data) {
+        using namespace signal;
+        const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+        Message message;
+        if (!decode(key_, data, now, message)) return;
+        const bool viewer = message.sender == viewer_;
+        const bool auxiliary = &socket == &aux_;
+        if (viewer && message.op == Op::Dial) {
+            dials.push_back(Clock::now());
+            registrationsAtDial.push_back(viewerRegisters);
+            if (dropDial_ && dials.size() == 1) return;
+        }
+        auto endpoint = toSignalEndpoint(source);
+        if (viewer && auxiliary && message.op == Op::NatProbe) {
+            if (dropAux_) return;
+            endpoint.port = static_cast<std::uint16_t>(endpoint.port + (endpoint.port > 65526 ? -9 : 9));
+        }
+        const auto mono = std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now().time_since_epoch()).count();
+        auto replies = server_.process(endpoint, auxiliary, data, now, static_cast<std::uint64_t>(mono));
+        auto delay = 0ms;
+        if (viewer && auxiliary && message.op == Op::NatProbe) delay = 150ms;
+        if (viewer && message.op == Op::Register) {
+            ++viewerRegisters;
+            if (!dropAux_ && viewerRegisters == 2) {
+                const auto status = viewerClient->snapshot();
+                classifiedButUnacknowledged = status.v4_online && !status.nat_registered &&
+                    status.nat_type == NatType::Symmetric;
+                delay = 250ms;
+            }
+            if (!dropAux_ && viewerRegisters == 3) {
+                if (dropDial_) {
+                    EXPECT_FALSE(viewerClient->snapshot().v4_online);
+                    delay = 150ms;
+                } else {
+                    EXPECT_TRUE(viewerClient->snapshot().nat_registered);
+                    sawKeepalive = true;
+                }
+            }
+        }
+        for (const auto& reply : replies) {
+            if (!reply.destination) continue;
+            const auto destination = auxiliary ? source : toUdpEndpoint(reply.destination);
+            auto& sender = reply.auxiliary ? aux_ : main_;
+            if (delay == 0ms) {
+                sender.send_to(asio::buffer(reply.data.bytes.data(), reply.data.size), destination);
+            } else {
+                auto timer = std::make_shared<asio::steady_timer>(io_, delay);
+                timer->async_wait([timer, &sender, destination, data = reply.data](const asio::error_code& error) {
+                    if (!error) sender.send_to(asio::buffer(data.bytes.data(), data.size), destination);
+                });
+            }
+        }
+    }
+
+    struct Lane {
+        std::array<std::uint8_t, signal::maxDatagram> bytes{};
+        udp::endpoint sender;
+    };
+    asio::io_context& io_;
+    signal::Fingerprint viewer_;
+    bool dropAux_;
+    bool dropDial_;
+    signal::Key key_{};
+    signal::SignalServer server_{key_};
+    udp::socket main_, aux_;
+    Lane mainLane_, auxLane_;
+};
+
+void verifySignaledDial(bool dropAux, bool dropFirstDial) {
+    TestDirectory dir;
+    TlsContext hostIdentity(dir.path / "host"), viewerIdentity(dir.path / "viewer");
+    signal::Fingerprint hostFp{}, viewerFp{};
+    ASSERT_TRUE(signal::parseFingerprint(hostIdentity.getCertFingerprintSha256(), hostFp));
+    ASSERT_TRUE(signal::parseFingerprint(viewerIdentity.getCertFingerprintSha256(), viewerFp));
+
+    asio::io_context io;
+    ControlledSignal rendezvous(io, viewerFp, dropAux, dropFirstDial);
+    ASSERT_TRUE(rendezvous.start());
+    WanUdpMux hostMux(io), viewerMux(io);
+    SignalClient hostSignal(io, hostMux, rendezvous.options(hostFp));
+    SignalClient viewerSignal(io, viewerMux, rendezvous.options(viewerFp));
+    rendezvous.viewerClient = &viewerSignal;
+    NatPuncher hostPuncher(io, hostMux, hostFp), viewerPuncher(io, viewerMux, viewerFp);
+    std::optional<signal::PunchCommand> received;
+    hostSignal.setCommandHandler([&](const auto& command) {
+        received = command;
+        rendezvous.natRegisteredAtPunch = viewerSignal.snapshot().nat_registered;
+        EXPECT_EQ(hostSignal.snapshot().nat_type, signal::NatType::Cone);
+        hostPuncher.start(command, hostSignal.snapshot().nat_type, [](const auto&) {});
+    });
+    PreboundChannels accepted;
+    QuicEndpoint host(io, hostMux, hostIdentity,
+        {[&](PreboundChannels channels) { accepted = std::move(channels); }, {}});
+    QuicEndpoint viewer(io, viewerMux, viewerIdentity);
+    asio::post(io, [&] { hostSignal.start(); });
+    ConnectionArbiter arbiter(viewerIdentity, ConnectionArbiter::signaledQuic(io, viewerSignal, viewerPuncher, viewer));
+    ConnectionTarget target;
+    target.expectedFingerprint = hostIdentity.getCertFingerprintSha256();
+    target.mode = ConnectionMode::WanOnly;
+    const auto began = Clock::now();
+    {
+        LoopThread loop(io);
+        auto selected = arbiter.connect(target);
+        ASSERT_TRUE(selected.channels.control);
+        EXPECT_EQ(selected.channels.control->transportKind(), TransportKind::WanQuicIpv4);
+        selected.channels.cancel();
+        if (!dropAux && !dropFirstDial) {
+            EXPECT_TRUE(waitFor([&] { return rendezvous.sawKeepalive.load(); }, 17s));
+        }
+    }
+    ASSERT_TRUE(received);
+    ASSERT_EQ(rendezvous.dials.size(), dropFirstDial ? 2u : 1u);
+    if (dropAux) {
+        EXPECT_GE(rendezvous.dials.front() - began, 790ms);
+        EXPECT_LT(rendezvous.dials.front() - began, 1500ms);
+        EXPECT_EQ(received->nat, signal::NatType::Unknown);
+        EXPECT_FALSE(rendezvous.natRegisteredAtPunch);
+    } else {
+        EXPECT_TRUE(rendezvous.classifiedButUnacknowledged);
+        EXPECT_TRUE(rendezvous.natRegisteredAtPunch);
+        EXPECT_GE(rendezvous.dials.front() - began, 380ms);
+        EXPECT_EQ(received->nat, signal::NatType::Symmetric);
+        const int port = viewerMux.localPortV4();
+        EXPECT_EQ(received->stride, port > 65526 ? -9 : 9);
+    }
+    if (dropFirstDial) {
+        EXPECT_GE(rendezvous.dials[1] - rendezvous.dials[0], 2100ms);
+        EXPECT_GT(rendezvous.registrationsAtDial[1], rendezvous.registrationsAtDial[0]);
+    }
+}
+
+TEST(ConnectionArbiter, WaitsForClassifiedNatAckAndRetainsItThroughKeepalive) {
+    verifySignaledDial(false, false);
+}
+
+TEST(ConnectionArbiter, DialsWhenAuxiliaryNatProbeIsLost) {
+    verifySignaledDial(true, false);
+}
+
+TEST(ConnectionArbiter, RegistersAgainAndRetriesLostDial) {
+    verifySignaledDial(false, true);
+}
+#endif
 
 } // namespace
 } // namespace lanremote

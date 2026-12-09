@@ -20,6 +20,7 @@ using asio::ip::udp;
 using namespace signal;
 
 constexpr auto freshness = 45s;
+constexpr auto requestTimeout = 5s;
 
 std::array<udp::endpoint, 2> resolve(asio::io_context& io, const SignalOptions& options) {
     std::array<udp::endpoint, 2> addresses{};
@@ -136,10 +137,16 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void refresh() {
+        // A new dial must wait for the server to acknowledge this source port.
+        for (auto& lane : lanes) lane.seen = {};
+        preClassificationRegister = {};
         announce();
+        if (registration.nat != NatType::Unknown) return;
         for (auto& lane : lanes) {
             auto aux = lane.server;
-            if (!aux.port()) continue;
+            // Preserve a partially completed probe pair across refreshes.
+            if (!aux.port() || (lane.probes[0].sent != Clock::time_point{} &&
+                                Clock::now() - lane.probes[0].sent <= requestTimeout)) continue;
             aux.port(options.auxPort);
             send(lane.server, Op::NatProbe, {}, lane.probes[0]);
             send(aux, Op::NatProbe, {}, lane.probes[1]);
@@ -159,7 +166,7 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
             int difference = static_cast<int>(b.port) - a.port;
             if (difference > 32767) difference -= 65536;
             if (difference < -32768) difference += 65536;
-            const auto& announced = lanes[0].registration.endpoint;
+            const auto& announced = observed[0];
             const bool stableMain = !announced || announced == a;
             registration.stride = stableMain && a.address == b.address ? static_cast<std::int16_t>(difference) : 0;
         } else {
@@ -171,11 +178,15 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
             registration.nat = a.port == mux.localPortV4() && directlyAttached ? NatType::Open : NatType::Cone;
             registration.stride = 0;
         }
+        // An initial ACK can arrive after the probe replies. It can establish
+        // reachability for the fallback, but cannot confirm the classification.
+        preClassificationRegister = lanes[0].registration;
         announce();
     }
 
     bool acknowledge(Probe& request, const Message& response, unsigned index) {
-        if (!request.waiting || request.seq != response.seq || Clock::now() - request.sent > 5s) return false;
+        if (!request.waiting || request.seq != response.seq ||
+            Clock::now() - request.sent > requestTimeout) return false;
         Endpoint observed;
         if (!decodeObserved(response.payload, observed) || observed.family != (index ? 6 : 4)) return false;
         request.endpoint = observed;
@@ -196,9 +207,15 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
         if (source.port() != lane.server.port()) return;
-        if (response.op == Op::RegisterAck && acknowledge(lane.registration, response, index)) {
-            lane.seen = Clock::now();
-            observed[index] = lane.registration.endpoint;
+        if (response.op == Op::RegisterAck) {
+            if (acknowledge(lane.registration, response, index)) {
+                lane.seen = Clock::now();
+                observed[index] = lane.registration.endpoint;
+                if (!index && registration.nat != NatType::Unknown) natAcknowledged = true;
+            } else if (!index && !online(lane) && acknowledge(preClassificationRegister, response, index)) {
+                lane.seen = Clock::now();
+                observed[index] = preClassificationRegister.endpoint;
+            }
         } else if (response.op == Op::DialErr && dialRequest.waiting && dialRequest.seq == response.seq &&
                    response.payload[0] >= 1 && response.payload[0] <= 2) {
             dialRequest.waiting = false;
@@ -217,7 +234,8 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
         const bool missed = (lanes[0].server.port() && Clock::now() - lanes[0].registration.sent > 3s && !v4) ||
             (lanes[1].server.port() && mux.localPortV6() && Clock::now() - lanes[1].registration.sent > 3s && !v6);
         return {v4, v6, v4 ? observed[0] : Endpoint{}, v6 ? observed[1] : Endpoint{},
-                registration.nat, registration.stride, rtt, !mux.isBoundToPhysicalInterface() && proxy && missed};
+                registration.nat, registration.stride, rtt, !mux.isBoundToPhysicalInterface() && proxy && missed,
+                lanes[0].server.port() ? v4 && natAcknowledged : v6};
     }
 
     WanUdpMux& mux;
@@ -228,12 +246,14 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
     std::array<Lane, 2> lanes{};
     std::array<Endpoint, 2> observed{};
     Registration registration{};
+    Probe preClassificationRegister{};
     Probe dialRequest{};
     CommandHandler onCommand;
     DialHandler dialError;
     double rtt{};
     bool proxy{};
     bool started{};
+    bool natAcknowledged{};
 };
 
 SignalClient::SignalClient(asio::io_context& io, WanUdpMux& mux, SignalOptions options)

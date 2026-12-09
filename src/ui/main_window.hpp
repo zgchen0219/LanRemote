@@ -99,6 +99,7 @@ private:
     QLabel* host_state_{};
     QLabel* pin_label_{};
     QLabel* port_label_{};
+    QLabel* lan_ipv4_label_{};
     QLabel* fingerprint_label_{};
     QLabel* wan_id_label_{};
     QLabel* wan_status_label_{};
