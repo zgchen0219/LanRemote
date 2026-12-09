@@ -82,8 +82,40 @@ download_with_gh() {
     fi
 }
 
+download_direct_public() {
+    local resolved_tag="$TAG"
+    if [[ "$resolved_tag" == "latest" ]]; then
+        local effective_url
+        effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+        if [[ "$effective_url" == *"/releases/tag/"* ]]; then
+            resolved_tag="${effective_url##*/}"
+        else
+            return 1
+        fi
+    fi
+    local ver="${resolved_tag#v}"
+    local exact_name=""
+    if [[ "$os" == "Darwin" ]]; then
+        exact_name="LanRemote-${ver}-macos-arm64.dmg"
+    else
+        exact_name="lanremote_${ver}_ubuntu${VERSION_ID}_amd64.deb"
+    fi
+    local base_url="https://github.com/${REPO}/releases/download/${resolved_tag}"
+    curl -fsSL "${base_url}/${exact_name}" -o "$workdir/$exact_name" || {
+        rm -f "$workdir/$exact_name"
+        return 1
+    }
+    if [[ $VERIFY_SHA -eq 1 ]]; then
+        curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$workdir/SHA256SUMS.txt" 2>/dev/null || rm -f "$workdir/SHA256SUMS.txt"
+    fi
+    return 0
+}
+
 download_with_curl() {
     command -v curl >/dev/null || fail "缺少 curl。"
+    if [[ -z "${GITHUB_TOKEN:-}" ]] && download_direct_public; then
+        return 0
+    fi
     command -v python3 >/dev/null || fail "缺少 python3（用于解析 GitHub Release API）。"
     local api_url
     if [[ "$TAG" == "latest" ]]; then
@@ -96,10 +128,10 @@ download_with_curl() {
         auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
     fi
     local json="$workdir/release.json"
-    curl -fsSL "${auth_args[@]}" \
+    curl -fsSL ${auth_args[@]+"${auth_args[@]}"} \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$api_url" -o "$json" || fail "读取 Release 信息失败（请检查网络；若触发 API 限流或使用私有 Fork，请先 gh auth login 或设置 GITHUB_TOKEN）。"
+        "$api_url" -o "$json" || fail "读取 Release 信息失败（请检查网络/代理；若触发 API 限流或使用私有 Fork，请先 gh auth login 或设置 GITHUB_TOKEN）。"
 
     local asset_info
     asset_info="$(python3 - "$json" "$pattern" <<'PY'
@@ -116,7 +148,7 @@ PY
     local name url
     name="$(printf '%s' "$asset_info" | cut -f1)"
     url="$(printf '%s' "$asset_info" | cut -f2)"
-    curl -fsSL "${auth_args[@]}" -H "Accept: application/octet-stream" "$url" -o "$workdir/$name"
+    curl -fsSL ${auth_args[@]+"${auth_args[@]}"} -H "Accept: application/octet-stream" "$url" -o "$workdir/$name"
 
     local sha_url
     sha_url="$(python3 - "$json" <<'PY'
@@ -129,7 +161,7 @@ for asset in data.get("assets", []):
 PY
 )"
     if [[ -n "$sha_url" ]]; then
-        curl -fsSL "${auth_args[@]}" -H "Accept: application/octet-stream" "$sha_url" -o "$workdir/SHA256SUMS.txt"
+        curl -fsSL ${auth_args[@]+"${auth_args[@]}"} -H "Accept: application/octet-stream" "$sha_url" -o "$workdir/SHA256SUMS.txt"
     fi
 }
 
@@ -166,7 +198,9 @@ fi
 if [[ "$os" == "Linux" ]]; then
     printf '正在停止旧版 lanremote 进程并安装 %s ...\n' "$pkg_name"
     pkill -x lanremote >/dev/null 2>&1 || true
-    sudo apt-get update
+    chmod 0755 "$workdir"
+    chmod 0644 "$pkg"
+    sudo apt-get update || printf '提示：部分 APT 软件源更新失败，尝试继续安装本地安装包...\n' >&2
     sudo apt-get install -y --reinstall "$pkg"
     printf '\n安装完成！当前版本：%s\n' "$(lanremote --version)"
     printf '启动命令：lanremote &\n'

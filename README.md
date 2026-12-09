@@ -43,17 +43,21 @@ LanRemote 是面向局域网及公网 P2P 日常办公的跨平台远程桌面�
    - 公网视频流启用迟滞 ABR（`8000 kbps` 起步、`1500 ~ 14000 kbps`、运行期调码率防 IDR 风暴、1.25x VBV、900ms 静止刷新）与 30 秒内短断线自动重连（保持 Wayland Portal 授权会话不销毁）。
 2. **自建轻量化信令服务器（零视频中继，仓库不含任何私密公网 IP）**：
    - 信令服务端位于 `server/`，仅负责 UDP `17891`（注册/撮合）与 `17892`（NAT 类型与端口步长探测），不转发任何音视频或文件流量，常驻内存 `< 2 MB`。
-   - **首次部署必须由运维者在目标机输入服务器公网 IP**（配置仅以 `0600` 保存在目标机 `/etc/lanremote/`，绝不提交到 Git），后续直接从 GitHub Release 拉取升级：
+   - **首次部署必须由运维者在目标机输入服务器公网 IP**（配置仅以 `0600` 保存在目标机 `/etc/lanremote/`，绝不提交到 Git），无需克隆仓库，直接从 GitHub Release 拉取脚本安装/升级：
      ```bash
-     # 服务端首次部署（自动生成 0600 PSK 并启用 16MB/5% CPU 硬隔离 systemd 服务）
-     sudo ./scripts/deploy_signal_server.sh --public-ip <YOUR_SERVER_PUBLIC_IP>
-     # 服务端后续从 GitHub 拉取升级（自动保留已有 PSK 与配置）
-     sudo ./scripts/deploy_signal_server.sh
+     # 1. 信令服务端首次部署（Linux x86_64 + systemd，自动生成 0600 PSK 并启用 16MB/5% CPU 硬隔离服务）
+     curl -fsSLO https://github.com/zgchen0219/LanRemote/releases/latest/download/deploy_signal_server.sh
+     chmod +x deploy_signal_server.sh
+     sudo ./deploy_signal_server.sh --public-ip <YOUR_SERVER_PUBLIC_IP>
+     # 服务端后续升级（自动保留已有 PSK 与配置）
+     sudo ./deploy_signal_server.sh
 
-     # 客户端首次从 GitHub 拉取安装（交互式输入你的信令服务器公网 IP 与 PSK）
-     ./scripts/update_lanremote.sh
-     # 客户端后续直接从 GitHub 拉取升级（自动保留本机 wan_config.json 与已信任设备）
-     ./scripts/update_lanremote.sh
+     # 2. 客户端首次安装（macOS 15+ Apple Silicon / Ubuntu 22.04 & 24.04 x86_64，按提示输入服务器公网 IP 与 PSK）
+     curl -fsSLO https://github.com/zgchen0219/LanRemote/releases/latest/download/update_lanremote.sh
+     chmod +x update_lanremote.sh
+     ./update_lanremote.sh
+     # 客户端后续升级（自动保留本机 wan_config.json 与已信任设备）
+     ./update_lanremote.sh
      ```
    - 服务器安全组 / 防火墙放行入方向 UDP `17891` 与 `17892` 即可。
 3. **单 Socket 直绑物理网卡绕过代理 TUN（零系统路由修改）**：

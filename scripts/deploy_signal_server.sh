@@ -104,8 +104,26 @@ download_asset_gh() {
     fi
 }
 
+download_asset_direct_public() {
+    local base_url
+    if [[ "$TAG" == "latest" ]]; then
+        base_url="https://github.com/${REPO}/releases/latest/download"
+    else
+        base_url="https://github.com/${REPO}/releases/download/${TAG}"
+    fi
+    curl -fsSL "${base_url}/lanremote-signal-linux-amd64" -o "$workdir/lanremote-signal-linux-amd64" || return 1
+    curl -fsSL "${base_url}/lanremote-signal.service" -o "$workdir/lanremote-signal.service" || return 1
+    if [[ $VERIFY_SHA -eq 1 ]]; then
+        curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$workdir/SHA256SUMS.txt" 2>/dev/null || rm -f "$workdir/SHA256SUMS.txt"
+    fi
+    return 0
+}
+
 download_asset_curl() {
     command -v curl >/dev/null || fail "缺少 curl。"
+    if [[ -z "${GITHUB_TOKEN:-}" ]] && download_asset_direct_public; then
+        return 0
+    fi
     command -v python3 >/dev/null || fail "缺少 python3。"
     local api_url
     if [[ "$TAG" == "latest" ]]; then
@@ -118,10 +136,10 @@ download_asset_curl() {
         auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
     fi
     local json="$workdir/release.json"
-    curl -fsSL "${auth_args[@]}" \
+    curl -fsSL ${auth_args[@]+"${auth_args[@]}"} \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$api_url" -o "$json" || fail "读取 GitHub Release 失败（请检查网络；若触发 API 限流或使用私有 Fork，请先 gh auth login 或设置 GITHUB_TOKEN）。"
+        "$api_url" -o "$json" || fail "读取 GitHub Release 失败（请检查网络/代理；若触发 API 限流或使用私有 Fork，请先 gh auth login 或设置 GITHUB_TOKEN）。"
 
     for asset_name in lanremote-signal-linux-amd64 lanremote-signal.service SHA256SUMS.txt; do
         local url
@@ -135,7 +153,7 @@ for item in data.get("assets", []):
 PY
 )"
         if [[ -n "$url" ]]; then
-            curl -fsSL "${auth_args[@]}" -H "Accept: application/octet-stream" "$url" -o "$workdir/$asset_name"
+            curl -fsSL ${auth_args[@]+"${auth_args[@]}"} -H "Accept: application/octet-stream" "$url" -o "$workdir/$asset_name"
         fi
     done
 }
@@ -153,11 +171,13 @@ verify_file_sha() {
     fi
 }
 
-script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 new_bin=""
 new_service=""
 
 if [[ $FROM_SOURCE -eq 1 ]]; then
+    local_script="${BASH_SOURCE[0]:-}"
+    [[ -n "$local_script" ]] || fail "--from-source 不能通过管道执行，请在克隆后的仓库目录内运行 sudo ./scripts/deploy_signal_server.sh --from-source。"
+    script_root="$(cd -- "$(dirname -- "$local_script")/.." && pwd -P)"
     [[ -f "$script_root/server/CMakeLists.txt" ]] || fail "未找到 server/CMakeLists.txt，请在仓库目录内执行 --from-source。"
     printf '正在以最低优先级单核编译独立 lanremote-signal（不影响已有业务）...\n'
     nice -n 19 ionice -c 3 cmake -S "$script_root/server" -B "$workdir/build-signal" -G Ninja \
