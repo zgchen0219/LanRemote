@@ -266,14 +266,14 @@ void SignalServer::Bucket::refill(std::uint64_t now, unsigned rate) {
 
 bool SignalServer::ByteBucket::consume(std::uint64_t nowMs, std::uint64_t bytesPerSec, std::size_t cost) {
     if (!bytesPerSec) return false;
-    const std::uint64_t capacityBytes = std::max<std::uint64_t>(65536ULL, bytesPerSec / 4ULL);
+    const std::uint64_t capacityBytes = std::max<std::uint64_t>(std::uint64_t{65536}, bytesPerSec / std::uint64_t{4});
     if (!initialized) {
         bytes = capacityBytes;
         updated = nowMs;
         initialized = true;
     } else if (nowMs > updated) {
-        const auto elapsedMs = std::min<std::uint64_t>(nowMs - updated, 1000ULL);
-        bytes = std::min(capacityBytes, bytes + (bytesPerSec * elapsedMs) / 1000ULL);
+        const std::uint64_t elapsedMs = std::min<std::uint64_t>(nowMs - updated, std::uint64_t{1000});
+        bytes = std::min<std::uint64_t>(capacityBytes, bytes + (bytesPerSec * elapsedMs) / std::uint64_t{1000});
         updated = nowMs;
     }
     if (bytes < cost) return false;
@@ -370,7 +370,8 @@ SignalServer::RelayForward SignalServer::processRelay(const Endpoint& source, st
     if (packet.size() == relayHeaderSize) return result;
     // Relay only carries end-to-end encrypted QUIC datagrams (first byte >= 0x40).
     if (packet[relayHeaderSize] < 0x40) return result;
-    const std::uint64_t bytesPerSec = std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(relayKbps_) * 1000ULL / 8ULL);
+    const std::uint64_t bytesPerSec = std::max<std::uint64_t>(
+        std::uint64_t{1}, static_cast<std::uint64_t>(relayKbps_) * std::uint64_t{1000} / std::uint64_t{8});
     if (!relayBucket_.consume(mono, bytesPerSec, packet.size())) return result;
     std::copy_n(packet.begin(), packet.size(), result.data.begin());
     std::ranges::copy(outboundToken, result.data.begin() + 9);
