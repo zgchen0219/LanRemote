@@ -52,6 +52,11 @@ WaylandPortalStore::WaylandPortalStore(std::filesystem::path directory)
     : path_(std::move(directory) / "wayland_portal.json") {}
 
 std::optional<std::string> WaylandPortalStore::loadToken() const {
+    auto state = loadState();
+    return state ? std::optional(std::move(state->token)) : std::nullopt;
+}
+
+std::optional<PortalTokenState> WaylandPortalStore::loadState() const {
     const Descriptor input(::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     struct stat status{};
     if (input.get() < 0 || ::fstat(input.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
@@ -88,14 +93,20 @@ std::optional<std::string> WaylandPortalStore::loadToken() const {
     if (!validToken(token)) {
         return std::nullopt;
     }
-    return token;
+    const auto checked = document.find("clipboard_checked");
+    if (checked != document.end() && !checked->is_boolean()) return std::nullopt;
+    return PortalTokenState{std::move(token), checked != document.end() && checked->get<bool>()};
 }
 
 void WaylandPortalStore::saveToken(std::string_view token) const {
+    saveState(token, false);
+}
+
+void WaylandPortalStore::saveState(std::string_view token, bool clipboard_checked) const {
     if (!validToken(token)) {
         throw std::invalid_argument("Invalid Wayland restore token");
     }
-    const auto contents = nlohmann::json{{"restore_token", token}}.dump() + '\n';
+    const auto contents = nlohmann::json{{"restore_token", token}, {"clipboard_checked", clipboard_checked}}.dump() + '\n';
     std::filesystem::create_directories(path_.parent_path());
     const auto pattern = path_.string() + ".XXXXXX";
     std::vector<char> temporary(pattern.begin(), pattern.end());

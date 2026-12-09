@@ -77,6 +77,12 @@ bool usesWaylandPortal() noexcept {
 #endif
 }
 
+#ifdef LANREMOTE_HAS_WAYLAND
+std::shared_ptr<wayland::WaylandPortal> waylandClipboardPortal() {
+    return usesWaylandPortal() ? sharedPortal() : nullptr;
+}
+#endif
+
 void initializePlatform() { native::initialize(); }
 
 std::unique_ptr<IScreenCapturer> createScreenCapturer() {

@@ -64,6 +64,7 @@ struct ViewerCallbacks {
     std::function<void(FileTransferProgress)> onTransferProgress;
     std::function<void(DragFeedback)> onDragFeedback{};
     std::function<void(DragReverseOffer)> onReverseOffer{};
+    std::function<void(DragTargetHint)> onDragTargetHint{};
 };
 
 class SessionViewer {

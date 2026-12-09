@@ -1,3 +1,4 @@
+#include "clipboard_fixtures.hpp"
 #include "core/file_transfer.hpp"
 #include "core/session_host.hpp"
 #include "core/session_protocol.hpp"
@@ -395,10 +396,22 @@ TEST_F(QuicSessionLoopback, ThreeStreamsUnderLossyLinkNoControlBlocking) {
     ASSERT_TRUE(waitFor([&] { return connected.load(); }, 4s));
     ASSERT_TRUE(waitFor([&] { return frames > 1 && cursor > 0; }, 4s));
 
-    clipboardHost.write({std::string(clipboardTextMime), {'Q', 'U', 'I', 'C'}});
-    host.clipboardChanged();
-    ASSERT_TRUE(waitFor([&] { return clipboardViewer.read().has_value(); }, 3s));
-    EXPECT_EQ(clipboardViewer.read()->data, (std::vector<std::uint8_t>{'Q','U','I','C'}));
+    const auto syncs = [&](Clipboard& from, Clipboard& to, const ClipboardContent& content, auto& session) {
+        from.write(content);
+        session.clipboardChanged();
+        return waitFor([&] {
+            const auto received = to.read();
+            return received && received->mime_type == content.mime_type && received->data == content.data;
+        }, 4s);
+    };
+    const ClipboardContent first{std::string(clipboardTextMime), {'A'}};
+    const ClipboardContent second{std::string(clipboardTextMime), {'B'}};
+    ASSERT_TRUE(syncs(clipboardHost, clipboardViewer, first, host));
+    ASSERT_TRUE(syncs(clipboardViewer, clipboardHost, second, viewer));
+    ASSERT_TRUE(syncs(clipboardViewer, clipboardHost, first, viewer));
+
+    ASSERT_TRUE(syncs(clipboardViewer, clipboardHost, test::largePng('v'), viewer));
+    ASSERT_TRUE(syncs(clipboardHost, clipboardViewer, test::largePng('h'), host));
 
     const auto source = tmp.path / "weak-link.bin";
     {

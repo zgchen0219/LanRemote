@@ -40,6 +40,12 @@ public:
     void setCursorOffload(bool enabled, bool embedded);
     void setCursorShape(const CursorShape& shape);
     void setDisplay(std::uint32_t id);
+    std::uint32_t displayId() const { return display_id_; }
+    void setDragTargetHint(const DragTargetHint& hint);
+    std::optional<QRectF> dragTargetBounds() const;
+    void showDropResultOverlay(const QPointF& normPoint, const std::optional<QRectF>& normBounds,
+                               DragResult result, const QString& label);
+    void hideDropOverlay();
     void releaseInput();
     void setShortcutMapping(OsType local, OsType remote, bool enabled);
     void setReverseScroll(bool enabled) { reverse_scroll_ = enabled; }
@@ -90,7 +96,8 @@ private:
     void dispatchKey(QKeyEvent* event, bool down);
     void updateDrag(QPointF point);
     void clearDrag(bool leave);
-    void showDropHint(const QString& label, bool target);
+    void updateDropHint();
+    void positionDropHint();
     void trackReverseGesture(const QMouseEvent& event);
     void cancelReverseProbe();
 
@@ -124,6 +131,8 @@ private:
     bool drag_has_directories_{};
     std::vector<std::filesystem::path> drag_paths_;
     std::optional<DragEnter> target_drag_;
+    std::optional<DragTargetHint> target_hint_;
+    bool showing_drop_result_{};
     std::chrono::steady_clock::time_point last_drag_move_;
     QWidget* drop_hint_{};
     QTimer reverse_probe_timer_;

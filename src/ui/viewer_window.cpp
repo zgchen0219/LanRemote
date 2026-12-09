@@ -198,7 +198,10 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     auto* clipboard = toolbar->addAction(tr("剪贴板同步"));
     clipboard->setCheckable(true);
     clipboard->setChecked(true);
-    connect(clipboard, &QAction::toggled, this, [this](bool enabled) { session_.setClipboardEnabled(enabled); });
+    connect(clipboard, &QAction::toggled, this, [this](bool enabled) {
+        session_.setClipboardEnabled(enabled);
+        if (enabled && onClipboardEnabled) onClipboardEnabled();
+    });
 
     auto* seamless = toolbar->addAction(tr("无缝拖放"));
     seamless->setCheckable(true);
@@ -248,6 +251,7 @@ void ViewerWindow::setFrame(RawVideoFrame frame) { video_->setFrame(std::move(fr
 void ViewerWindow::setReconnecting(bool active, const QString& message) {
     if (active) {
         pending_target_drop_.clear();
+        video_->hideDropOverlay();
         reverse_drag_.clear();
         reconnecting_label_->setText(message.isEmpty() ? tr("网络波动，正在重连…") : message);
         reconnecting_bar_->show();
@@ -327,20 +331,36 @@ void ViewerWindow::handleReverseOffer(const DragReverseOffer& offer) {
     });
 }
 
+void ViewerWindow::setDragTargetHint(const DragTargetHint& hint) {
+    video_->setDragTargetHint(hint);
+}
+
 void ViewerWindow::setDragFeedback(const DragFeedback& feedback) {
-    if (feedback.result != DragResult::Pending && feedback.drag_id == pending_target_drop_) {
-        pending_target_drop_.clear();
-    }
     QString message;
     switch (feedback.result) {
-    case DragResult::Pending: message = tr("正在投递到目标界面…"); break;
-    case DragResult::Delivered: message = tr("已投递到目标界面"); break;
-    case DragResult::FallbackPaste: message = tr("已向目标界面发送粘贴操作"); break;
+    case DragResult::Pending: message = tr("正在传输并投递到目标位置…"); break;
+    case DragResult::Delivered: message = tr("✓ 已投递到目标界面"); break;
+    case DragResult::FallbackPaste: message = tr("✓ 目标窗口已接收粘贴"); break;
     case DragResult::FallbackDefault:
-        message = feedback.saved_paths.empty() ? tr("投递已取消或没有完整文件到达")
-                                               : tr("目标无法完成拖放，文件已保存至默认目录");
+        if (feedback.saved_paths.empty()) {
+            message = tr("投递已取消或没有完整文件到达");
+        } else {
+            const auto path = QString::fromStdString(feedback.saved_paths.front());
+            const auto summary = feedback.saved_paths.size() == 1 ? path
+                : tr("%1（%2 个文件）").arg(QFileInfo(path).path()).arg(feedback.saved_paths.size());
+            message = tr("目标界面未接收拖放，文件已保存至：%1").arg(summary);
+        }
         break;
     case DragResult::Failed: message = tr("投递失败，请查看文件传输结果"); break;
+    }
+    if (feedback.drag_id == pending_target_drop_) {
+        if (video_->displayId() == pending_drop_position_.display_id) {
+            const auto label = feedback.result == DragResult::FallbackDefault && !feedback.saved_paths.empty()
+                ? tr("已保存至默认下载目录") : message;
+            video_->showDropResultOverlay({pending_drop_position_.norm_x, pending_drop_position_.norm_y},
+                                           pending_drop_bounds_, feedback.result, label);
+        }
+        if (feedback.result != DragResult::Pending) pending_target_drop_.clear();
     }
     statusBar()->showMessage(message, 8000);
     transfers_->showDropFeedback(message, feedback);
@@ -370,6 +390,8 @@ void ViewerWindow::sendDrop(const std::vector<std::filesystem::path>& paths, con
         session_.sendDragLeave({target->drag_id, "cancelled"});
     } else if (session_.sendDragDrop(drop)) {
         pending_target_drop_ = drop.drag_id;
+        pending_drop_position_ = drop.position;
+        pending_drop_bounds_ = video_->dragTargetBounds();
         setDragFeedback({drop.drag_id, "delivering", DragResult::Pending, {}, {}});
     } else {
         statusBar()->showMessage(tr("无法发送落点 · 已接收的文件将保存至默认目录"), 8000);
@@ -415,6 +437,12 @@ void ViewerWindow::selectDisplay() {
         session_.selectDisplay(id, bitrate_->currentData().toInt(), 60, limit.width(), limit.height());
         video_->setFocus(Qt::OtherFocusReason);
     }
+}
+
+bool ViewerWindow::event(QEvent* event) {
+    const auto handled = QMainWindow::event(event);
+    if (event->type() == QEvent::WindowActivate && onActivated) onActivated();
+    return handled;
 }
 
 void ViewerWindow::closeEvent(QCloseEvent* event) {

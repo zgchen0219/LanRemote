@@ -7,6 +7,11 @@
 
 namespace lanremote {
 
+struct PortalTokenState {
+    std::string token;
+    bool clipboard_checked{};
+};
+
 class WaylandPortalStore {
 public:
     WaylandPortalStore();
@@ -14,6 +19,8 @@ public:
 
     std::optional<std::string> loadToken() const;
     void saveToken(std::string_view token) const;
+    std::optional<PortalTokenState> loadState() const;
+    void saveState(std::string_view token, bool clipboard_checked) const;
     void clearToken() const;
 
 private:

@@ -182,6 +182,15 @@ private:
                 return beginDelivery(drop, paths);
             };
             options.drag_callbacks.cancel_delivery = [this](std::string_view) { cancelDelivery(); };
+            options.drag_callbacks.on_hover = [this](const DragPosition& position) {
+                if (!canHover(position)) return;
+                queueInput(MouseEvent{position.display_id, MouseEventKind::Move, static_cast<float>(position.norm_x),
+                                      static_cast<float>(position.norm_y), MouseButton::None});
+            };
+            options.drag_callbacks.probe_target = [this](const DragPosition& position) -> std::optional<DragTargetHint> {
+                if (!canHover(position)) return {};
+                return dragBackend_->probeDropTarget(position.display_id, position.norm_x, position.norm_y);
+            };
         }
         if (options.local_capabilities.reverse) {
             options.drag_callbacks.capture_reverse = [this](const DragReverseProbe& probe) {
@@ -197,6 +206,11 @@ private:
             };
         }
         return std::make_shared<OfficeChannels>(control_, std::move(options));
+    }
+
+    bool canHover(const DragPosition& position) const {
+        return !stopped_ && !inputPaused_ &&
+               std::ranges::find(displays_, position.display_id, &DisplayInfo::id) != displays_.end();
     }
 
     void releaseTrackedInput() {
@@ -1055,6 +1069,7 @@ struct SessionHost::Impl {
             backend = dragBackend;
             pause = onInputPaused;
         }
+        options.expect_bulk = !wan || static_cast<bool>(channels.bulk);
         options.local_capabilities = localOfficeCapabilities(options.clipboard, !wan || channels.bulk, backend);
         options.peer_capabilities = readOfficeCapabilities(hello);
         const auto localCaps = options.local_capabilities;

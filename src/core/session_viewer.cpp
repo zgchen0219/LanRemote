@@ -359,6 +359,7 @@ private:
             auto officeOptions = officeOptions_;
             officeOptions.local_capabilities = localCaps;
             officeOptions.peer_capabilities = readOfficeCapabilities(auth);
+            officeOptions.expect_bulk = auth.value("bulk", false);
             channels = std::make_shared<OfficeChannels>(control, std::move(officeOptions));
             office_ = channels;
         }
@@ -387,8 +388,9 @@ private:
                         {{"channel", "bulk"}, {"session_id", sessionId}, {"device_name", options.device_name},
                          {"os", osName(options.os)}}));
                 }
-                channels->attachBulk(bulk);
+                if (!channels->attachBulk(bulk)) channels->markBulkUnavailable();
             } catch (const std::exception& error) {
+                channels->markBulkUnavailable();
                 if (!stop.stop_requested()) {
                     spdlog::warn("Bulk channel unavailable: {}", error.what());
                 }
@@ -694,6 +696,7 @@ void SessionViewer::connect(ViewerOptions options, PreboundChannels channels) {
     auto optionsForOffice = impl_->officeOptions;
     optionsForOffice.on_transfer = impl_->callbacks.onTransferProgress;
     optionsForOffice.drag_callbacks.accept_forward = false;
+    optionsForOffice.drag_callbacks.on_target_hint = impl_->callbacks.onDragTargetHint;
     optionsForOffice.drag_callbacks.on_message = [callback = impl_->callbacks.onDragFeedback,
                                                   reverse = impl_->callbacks.onReverseOffer](const DragMessage& message) {
         if (const auto* feedback = std::get_if<DragFeedback>(&message); callback && feedback) callback(*feedback);

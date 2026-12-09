@@ -2,10 +2,147 @@
 
 #include "core/keycode_map.hpp"
 
+#include "core/protocol.hpp"
+
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <ranges>
 
 namespace lanremote {
+
+namespace {
+
+std::optional<std::filesystem::path> localUriPath(std::string_view uri) {
+    if (uri.find_first_of("?#") != uri.npos) return {};
+    if (uri.starts_with("file://localhost/")) uri.remove_prefix(16);
+    else if (uri.starts_with("file:///")) uri.remove_prefix(7);
+    else return {};
+    std::string bytes;
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] != '%') {
+            bytes.push_back(uri[i]);
+            continue;
+        }
+        if (uri.size() - i < 3) return {};
+        unsigned value{};
+        const char* end = uri.data() + i + 3;
+        const auto decoded = std::from_chars(uri.data() + i + 1, end, value, 16);
+        if (decoded.ec != std::errc{} || decoded.ptr != end || value == 0) return {};
+        bytes.push_back(static_cast<char>(value));
+        i += 2;
+    }
+    if (bytes.find('\0') != bytes.npos) return {};
+    std::filesystem::path path(std::move(bytes));
+    std::error_code error;
+    if (!path.is_absolute() || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) return {};
+    return path;
+}
+
+} // namespace
+
+std::string_view selectWaylandClipboardMime(std::span<const std::string> mimes) {
+    for (std::string_view mime : {"image/png", "image/jpeg", "image/bmp", "image/webp", "image/tiff",
+                                  "text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"}) {
+        if (std::ranges::find(mimes, mime) != mimes.end()) return mime;
+    }
+    return {};
+}
+
+std::vector<std::string_view> waylandOfferedMimeTypes(std::string_view mime) {
+    if (mime == clipboardTextMime) return {clipboardTextMime, "UTF8_STRING", "text/plain"};
+    if (mime == clipboardPngMime) return {clipboardPngMime};
+    if (mime == clipboardFileListMime) return {"x-special/gnome-copied-files", "text/uri-list"};
+    return {};
+}
+
+std::string formatWaylandFileSelection(std::string_view mime, const std::vector<std::filesystem::path>& paths) {
+    constexpr std::string_view hex = "0123456789ABCDEF";
+    std::string result;
+    const bool gnome = mime == "x-special/gnome-copied-files";
+    if (!gnome && mime != "text/uri-list") return {};
+    for (const auto& path : paths | std::views::take(dragFileLimit)) {
+        if (!path.is_absolute() || path.native().find('\0') != std::string::npos) continue;
+        if (gnome) result += result.empty() ? "copy\n" : "\n";
+        result += "file://";
+        for (const unsigned char ch : path.native()) {
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                ch == '-' || ch == '_' || ch == '.' || ch == '~' || ch == '/') {
+                result.push_back(static_cast<char>(ch));
+            } else {
+                result += {'%', hex[ch >> 4], hex[ch & 15]};
+            }
+        }
+        if (!gnome) result += "\r\n";
+    }
+    return result;
+}
+
+std::vector<std::filesystem::path> parseWaylandUriList(std::string_view data) {
+    std::vector<std::filesystem::path> paths;
+    while (!data.empty() && paths.size() < dragFileLimit) {
+        const auto newline = data.find('\n');
+        auto line = data.substr(0, newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (auto path = localUriPath(line)) paths.push_back(std::move(*path));
+        if (newline == data.npos) break;
+        data.remove_prefix(newline + 1);
+    }
+    return paths;
+}
+
+DropDeliveryResult deliverWaylandFilePaste(IInputInjector& input, IClipboard& clipboard, DragPosition position,
+                                           const std::vector<DraggedFileMeta>& files, const std::atomic<bool>& enabled,
+                                           std::stop_token stop) {
+    using namespace std::chrono_literals;
+    if (!enabled || !input.inputAvailable() || !clipboard.canConfirmFilePaste()) {
+        return {DropDeliveryStatus::Unsupported, "Clipboard paste confirmation unavailable"};
+    }
+    ClipboardFiles urls{{}, clipboard.revision()};
+    for (const auto& file : files) urls.paths.push_back(file.path);
+    if (stop.stop_requested() || !clipboard.writeFilesForDrop(urls, stop)) {
+        return {DropDeliveryStatus::Unsupported, "Could not publish file URLs to the Wayland clipboard"};
+    }
+    std::mutex injection;
+    const std::stop_callback cancel(stop, [&] {
+        std::lock_guard lock(injection);
+        try { input.releaseAll(); } catch (...) {}
+    });
+    auto click = MouseEvent{position.display_id, MouseEventKind::ButtonDown, static_cast<float>(position.norm_x),
+                            static_cast<float>(position.norm_y), MouseButton::Left};
+    {
+        std::lock_guard lock(injection);
+        if (stop.stop_requested() || !enabled) return {DropDeliveryStatus::Failed, "Wayland paste cancelled"};
+        input.injectMouse(click);
+        click.event_kind = MouseEventKind::ButtonUp;
+        input.injectMouse(click);
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::unique_lock lock(mutex);
+    ready.wait_for(lock, stop, 200ms, [] { return false; });
+    std::uint64_t before{};
+    {
+        std::lock_guard inputLock(injection);
+        if (stop.stop_requested() || !enabled || !input.inputAvailable() || !clipboard.canConfirmFilePaste()) {
+            return {DropDeliveryStatus::Failed, "Wayland paste cancelled"};
+        }
+        before = clipboard.filePasteConsumptionCounter();
+        input.injectKey({hid::LeftCtrl, true, ModLeftCtrl});
+        if (!stop.stop_requested()) {
+            input.injectKey({hid::V, true, ModLeftCtrl});
+            input.injectKey({hid::V, false, ModLeftCtrl});
+        }
+        input.injectKey({hid::LeftCtrl, false, 0});
+    }
+    if (clipboard.waitForFilePasteConsumed(before, 800ms, stop) && !stop.stop_requested() && enabled) {
+        return {DropDeliveryStatus::FallbackPasteUsed, "Target window accepted pasted files"};
+    }
+    return {DropDeliveryStatus::Unsupported, "Target window did not accept pasted files"};
+}
 
 LinuxSessionKind detectLinuxSessionKind(std::string_view type, std::string_view wayland,
                                         std::string_view x11) noexcept {

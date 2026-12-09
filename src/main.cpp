@@ -12,6 +12,7 @@
 #include <openssl/crypto.h>
 
 #include <chrono>
+#include <csignal>
 #include <iostream>
 #include <string_view>
 #include <thread>
@@ -24,8 +25,6 @@
 
 #include <QApplication>
 #include <QSurfaceFormat>
-
-#include <csignal>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
@@ -380,6 +379,9 @@ void runHeadlessHost(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     const std::string_view option = argc > 1 ? argv[1] : "";
     try {
         if (argc == 2 && option == "--version") {

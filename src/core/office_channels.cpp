@@ -28,7 +28,8 @@ OfficeCapabilities localOfficeCapabilities(const IClipboard* clipboard, bool bul
     else if (name == "wayland-fallback") kind = DndBackend::WaylandFallback;
     return {bulk && (viewer || (backend && backend->supportsOutboundDelivery())),
             bulk && (viewer || (backend && backend->supportsReverseCapture())),
-            bulk && clipboard && clipboard->supportsFileClipboard(), kind};
+            bulk && clipboard && clipboard->supportsFileClipboard(), kind,
+            bulk && (viewer || (backend && backend->supportsTargetHint()))};
 }
 
 OfficeChannels::OfficeChannels(std::shared_ptr<IChannel> control, OfficeOptions options)
@@ -78,6 +79,12 @@ OfficeChannels::OfficeChannels(std::shared_ptr<IChannel> control, OfficeOptions 
 
 OfficeChannels::~OfficeChannels() { close(); }
 
+void OfficeChannels::markBulkUnavailable() {
+    std::lock_guard lock(mutex_);
+    bulkDetached_ = true;
+    ready_.notify_one();
+}
+
 bool OfficeChannels::attachBulk(const std::shared_ptr<IChannel>& bulk) {
     {
         std::lock_guard lock(mutex_);
@@ -103,6 +110,7 @@ bool OfficeChannels::attachBulk(const std::shared_ptr<IChannel>& bulk) {
             return drag_->acceptOffer(offer);
         });
         bulk_ = bulk;
+        bulkDetached_ = false;
     }
     const auto weak = weak_from_this();
     try {
@@ -119,6 +127,7 @@ bool OfficeChannels::attachBulk(const std::shared_ptr<IChannel>& bulk) {
         detachBulk();
         throw;
     }
+    ready_.notify_one();
     return true;
 }
 
@@ -248,6 +257,8 @@ void OfficeChannels::detachBulk() {
     std::shared_ptr<FileTransferManager> files;
     {
         std::lock_guard lock(mutex_);
+        bulkDetached_ = true;
+        ready_.notify_one();
         bulk = std::exchange(bulk_, {});
         files = std::exchange(files_, {});
     }
@@ -303,7 +314,7 @@ void OfficeChannels::clipboardLoop(std::stop_token stop) {
             }
             if (publish && clipboard_ && !clipboard_->publish() && !stop.stop_requested()) {
                 std::unique_lock lock(mutex_);
-                ready_.wait_for(lock, stop, 25ms, [this] { return clipboardChanged_; });
+                ready_.wait_for(lock, stop, 25ms, [this] { return clipboardChanged_ || (waitingForBulk_ && (bulk_ || bulkDetached_)); });
                 clipboardChanged_ = true;
             }
         } catch (const std::exception& error) {
@@ -319,6 +330,9 @@ bool OfficeChannels::sendClipboard(ChannelType lane, Packet packet) {
         if (closed_) {
             return true;
         }
+        waitingForBulk_ = lane == ChannelType::Bulk && !bulk_ && options_.expect_bulk && !bulkDetached_ &&
+                          std::chrono::steady_clock::now() - createdAt_ < 5s;
+        if (waitingForBulk_) return false;
         connection = lane == ChannelType::Bulk ? bulk_ : control_;
     }
     // There may be only a Control connection when interoperating with a previous release.

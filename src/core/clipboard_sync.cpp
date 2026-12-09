@@ -6,6 +6,8 @@ ClipboardSync::ClipboardSync(IClipboard& clipboard, Send send, FileCallbacks fil
     : clipboard_(clipboard), send_(std::move(send)), files_(std::move(files)), origin_(generateRandomHex(16)) {}
 
 void ClipboardSync::setEnabled(bool enabled) noexcept {
+    std::lock_guard lock(mutex_);
+    if (enabled && !enabled_) last_sent_sha256_.clear();
     enabled_ = enabled;
 }
 
@@ -53,6 +55,7 @@ bool ClipboardSync::publishContent(ClipboardContent content) {
     }
     std::lock_guard lock(mutex_);
     last_sent_sha256_ = digest;
+    last_remote_sha256_.clear();
     return true;
 }
 
@@ -81,10 +84,13 @@ bool ClipboardSync::receive(ByteView payload) {
     }
 
     const auto current = clipboard_.read();
-    const bool same = current && sha256Hex(current->data) == message.sha256;
+    const bool same = current && current->mime_type == message.mime_type && sha256Hex(current->data) == message.sha256;
     {
         std::lock_guard lock(mutex_);
-        if (!enabled_ || same) {
+        if (!enabled_) return false;
+        if (same) {
+            last_remote_sha256_ = message.sha256;
+            last_sent_sha256_.clear();
             return false;
         }
         last_remote_sha256_ = std::move(message.sha256);

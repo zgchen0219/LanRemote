@@ -4,6 +4,9 @@
 #include "ui/file_urls.hpp"
 #include <QDragEnterEvent>
 #include <QPainter>
+#include <QElapsedTimer>
+#include <QPainterPath>
+#include <QShowEvent>
 #include <QLineF>
 
 #include "core/cursor_visibility.hpp"
@@ -30,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <utility>
 
 namespace lanremote {
@@ -217,39 +221,119 @@ namespace {
 class DropHint final : public QWidget {
 public:
     explicit DropHint(QWidget* parent) : QWidget(parent) {
-        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        timer_.setInterval(30);
+        connect(&timer_, &QTimer::timeout, this, [this] {
+            if (result_ && *result_ != DragResult::Pending && fade_.elapsed() >= 1400) hide();
+            else update();
+        });
+        phase_.start();
     }
 
-    void setLabel(QString label, bool target) {
+    void setScene(QString label, std::optional<QPointF> point, std::optional<QRectF> bounds, QColor color,
+                  std::optional<DragResult> result = {}) {
         label_ = std::move(label);
-        target_ = target;
+        point_ = point;
+        bounds_ = bounds;
+        color_ = color;
+        if (result_ != result && result && *result != DragResult::Pending) fade_.start();
+        result_ = result;
+        if (point_ && isVisible() && !timer_.isActive()) timer_.start();
+        if (!point_) timer_.stop();
         update();
     }
 
 protected:
+    void showEvent(QShowEvent* event) override {
+        QWidget::showEvent(event);
+        if (point_) timer_.start();
+    }
+
+    void hideEvent(QHideEvent* event) override {
+        timer_.stop();
+        QWidget::hideEvent(event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        if (target_) {
-            painter.setPen(QPen(QColor("#4bb0ff"), 3));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 8, 8);
+        if (result_ && *result_ != DragResult::Pending) {
+            painter.setOpacity(std::clamp(1.0 - (fade_.elapsed() - 850.0) / 550.0, 0.0, 1.0));
         }
-        const auto padding = 14;
-        const auto width = std::clamp(painter.fontMetrics().horizontalAdvance(label_) + 2 * padding, 0,
-                                      std::max(0, this->width() - 12));
-        const QRect capsule((this->width() - width) / 2, std::max(0, height() - 42), width, 30);
+        QRectF selection;
+        if (point_) {
+            const QPointF point(point_->x() * width(), point_->y() * height());
+            const double pulse = 0.5 + 0.5 * std::sin(phase_.elapsed() / 185.0);
+            if (bounds_) {
+                selection = QRectF(bounds_->x() * width(), bounds_->y() * height(),
+                                   bounds_->width() * width(), bounds_->height() * height())
+                    .intersected(QRectF(rect()).adjusted(3, 3, -3, -3));
+            } else {
+                selection = QRectF(point.x() - 54, point.y() - 38, 108, 76)
+                    .intersected(QRectF(rect()).adjusted(3, 3, -3, -3));
+            }
+            if (selection.width() >= 8 && selection.height() >= 8) {
+                QColor glow(color_);
+                glow.setAlpha(35 + static_cast<int>(pulse * 50));
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(glow, 6 + pulse * 5));
+                painter.drawRoundedRect(selection, bounds_ ? 4 : 10, bounds_ ? 4 : 10);
+                QColor fill(color_);
+                fill.setAlpha(24);
+                painter.setBrush(fill);
+                painter.setPen(QPen(color_, 2.5));
+                painter.drawRoundedRect(selection, bounds_ ? 4 : 10, bounds_ ? 4 : 10);
+                const auto length = std::min({14.0, selection.width() / 3, selection.height() / 3});
+                QPainterPath corners;
+                for (int dx : {-1, 1}) {
+                    for (int dy : {-1, 1}) {
+                        const QPointF corner(dx > 0 ? selection.left() : selection.right(),
+                                             dy > 0 ? selection.top() : selection.bottom());
+                        corners.moveTo(corner + QPointF(dx * length, 0));
+                        corners.lineTo(corner);
+                        corners.lineTo(corner + QPointF(0, dy * length));
+                    }
+                }
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(color_, 4.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                painter.drawPath(corners);
+            }
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(color_, 2));
+            const double radius = bounds_ ? 9.0 : 13.0 + pulse * 8.0;
+            painter.drawEllipse(point, radius, radius);
+            painter.setBrush(color_);
+            painter.setPen(Qt::NoPen);
+            painter.drawEllipse(point, 3.0, 3.0);
+        }
+
+        const int available = width() - 16;
+        if (available < 40 || height() < 38) return;
+        const int capsuleWidth = std::min(painter.fontMetrics().horizontalAdvance(label_) + 28, available);
+        const auto textBounds = painter.fontMetrics().boundingRect(QRect(0, 0, capsuleWidth - 24, height()),
+                                                                   Qt::TextWordWrap, label_);
+        const int capsuleHeight = std::min(height() - 16, std::max(30, textBounds.height() + 12));
+        const double anchor = bounds_ && !selection.isEmpty() ? selection.center().x() : width() / 2.0;
+        const double left = std::clamp(anchor - capsuleWidth / 2.0, 8.0, width() - capsuleWidth - 8.0);
+        const double top = bounds_ && selection.top() > capsuleHeight + 10
+            ? selection.top() - capsuleHeight - 6 : height() - capsuleHeight - 8;
+        const QRectF capsule(left, top, capsuleWidth, capsuleHeight);
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(17, 29, 43, 235));
         painter.drawRoundedRect(capsule, 15, 15);
         painter.setPen(Qt::white);
-        painter.drawText(capsule.adjusted(padding, 0, -padding, 0), Qt::AlignCenter,
-                         painter.fontMetrics().elidedText(label_, Qt::ElideRight, std::max(0, width - 2 * padding)));
+        painter.drawText(capsule.adjusted(12, 4, -12, -4), Qt::AlignCenter | Qt::TextWordWrap, label_);
     }
 
 private:
     QString label_;
-    bool target_{};
+    std::optional<QPointF> point_;
+    std::optional<QRectF> bounds_;
+    QColor color_;
+    std::optional<DragResult> result_;
+    QTimer timer_;
+    QElapsedTimer phase_;
+    QElapsedTimer fade_;
 };
 
 } // namespace
@@ -293,6 +377,7 @@ void VideoWidget::setFrame(RawVideoFrame frame) {
         return;
     }
     frame_ = std::move(frame);
+    if (drop_hint_ && drop_hint_->isVisible()) positionDropHint();
     pending_upload_ = true;
     updateLocalCursor();
     update();
@@ -375,21 +460,47 @@ void VideoWidget::setSeamlessDropsEnabled(bool enabled) {
     }
 }
 
-void VideoWidget::showDropHint(const QString& label, bool target) {
-    if (!drop_hint_) drop_hint_ = new DropHint(this);
+void VideoWidget::positionDropHint() {
+    if (!drop_hint_) return;
     const auto rect = videoRect();
     drop_hint_->setGeometry((rect.isEmpty() ? QRectF(this->rect()) : rect).toAlignedRect());
-    static_cast<DropHint*>(drop_hint_)->setLabel(label, target);
+}
+
+void VideoWidget::setDragTargetHint(const DragTargetHint& hint) {
+    if (!target_drag_ || hint.drag_id != target_drag_->drag_id || hint.display_id != display_id_) return;
+    target_hint_ = hint;
+    updateDropHint();
+}
+
+std::optional<QRectF> VideoWidget::dragTargetBounds() const {
+    if (!target_hint_ || !target_hint_->has_bounds) return {};
+    return QRectF(target_hint_->norm_x, target_hint_->norm_y, target_hint_->norm_w, target_hint_->norm_h);
+}
+
+void VideoWidget::showDropResultOverlay(const QPointF& normPoint, const std::optional<QRectF>& normBounds,
+                                       DragResult result, const QString& label) {
+    if (!drop_hint_) drop_hint_ = new DropHint(this);
+    showing_drop_result_ = true;
+    positionDropHint();
+    const auto color = result == DragResult::Delivered || result == DragResult::FallbackPaste
+        ? QColor("#2ECC71") : QColor(result == DragResult::Pending ? "#4BB0FF" : "#F5A623");
+    static_cast<DropHint*>(drop_hint_)->setScene(label, normPoint, normBounds, color, result);
     drop_hint_->show();
     drop_hint_->raise();
+}
+
+void VideoWidget::hideDropOverlay() {
+    showing_drop_result_ = false;
+    if (drop_hint_) drop_hint_->hide();
 }
 
 void VideoWidget::clearDrag(bool leave) {
     if (leave && target_drag_ && onDrag) onDrag(DragLeave{target_drag_->drag_id, "left"});
     target_drag_.reset();
+    target_hint_.reset();
     drag_paths_.clear();
     drag_has_directories_ = false;
-    if (drop_hint_) drop_hint_->hide();
+    if (leave || !showing_drop_result_) hideDropOverlay();
 }
 
 void VideoWidget::updateDrag(QPointF point) {
@@ -428,14 +539,31 @@ void VideoWidget::updateDrag(QPointF point) {
     } else if (target_drag_) {
         onDrag(DragLeave{target_drag_->drag_id, "left"});
         target_drag_.reset();
+        target_hint_.reset();
     }
+    updateDropHint();
+}
 
+void VideoWidget::updateDropHint() {
     QString label;
+    std::optional<QPointF> point;
+    QColor color("#4BB0FF");
     const auto count = static_cast<qsizetype>(drag_paths_.size());
     if (target_drag_) {
-        label = dropBackend && dropBackend() == DndBackend::WaylandFallback
-            ? tr("松手后粘贴 %1 个文件 · 不支持时保存到默认目录").arg(count)
-            : tr("松手投递 %1 个文件到远程落点").arg(count);
+        point.emplace(target_drag_->position.norm_x, target_drag_->position.norm_y);
+        if (target_hint_ && !target_hint_->accepts_drop) {
+            color = QColor("#F5A623");
+            label = tr("⚠ 当前窗口不支持直接拖放 · 松手将保存至默认下载目录");
+        } else if (target_hint_ && target_hint_->has_bounds) {
+            const auto title = QString::fromStdString(target_hint_->title);
+            label = title.isEmpty() ? tr("✓ 已选中目标界面 · 松手投递 %1 个文件").arg(count)
+                                    : tr("✓ 已选中目标界面：%1 · 松手投递 %2 个文件").arg(title).arg(count);
+        } else if (dropBackend && dropBackend() == DndBackend::WaylandFallback) {
+            label = tr("🎯 已锁定落点 · 请对准目标文件夹窗口空白处，松手自动粘贴 %1 个文件（未接收则存入下载目录）")
+                .arg(count);
+        } else {
+            label = tr("松手投递 %1 个文件到远程落点").arg(count);
+        }
     } else if (count > 0) {
         label = tr("松手发送 %1 个文件到默认下载目录").arg(count);
     }
@@ -443,7 +571,13 @@ void VideoWidget::updateDrag(QPointF point) {
         if (!label.isEmpty()) label += tr(" · ");
         label += tr("暂不支持拖放目录");
     }
-    if (!label.isEmpty()) showDropHint(label, target_drag_.has_value());
+    if (label.isEmpty()) return;
+    if (!drop_hint_) drop_hint_ = new DropHint(this);
+    showing_drop_result_ = false;
+    positionDropHint();
+    static_cast<DropHint*>(drop_hint_)->setScene(std::move(label), point, dragTargetBounds(), color);
+    drop_hint_->show();
+    drop_hint_->raise();
 }
 
 void VideoWidget::dragEnterEvent(QDragEnterEvent* event) {
@@ -471,7 +605,7 @@ void VideoWidget::dragMoveEvent(QDragMoveEvent* event) {
 }
 
 void VideoWidget::dragLeaveEvent(QDragLeaveEvent* event) {
-    clearDrag(true);
+    if (!drag_paths_.empty() || drag_has_directories_) clearDrag(true);
     event->accept();
 }
 
@@ -867,6 +1001,7 @@ void VideoWidget::leaveEvent(QEvent* event) {
 
 void VideoWidget::resizeEvent(QResizeEvent* event) {
     QOpenGLWidget::resizeEvent(event);
+    positionDropHint();
     if (cursor_position_) {
         cursor_position_ = mapFromGlobal(QCursor::pos());
         updateLocalCursor();

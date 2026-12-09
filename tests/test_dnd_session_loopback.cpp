@@ -59,7 +59,16 @@ public:
         mouse_.push_back(event);
         ready_.notify_all();
     }
-    void injectKey(const KeyEvent&) override {}
+    void injectKey(const KeyEvent&) override {
+        std::lock_guard lock(mutex_);
+        ++keys_;
+    }
+    bool onlyPointerMoves() {
+        std::lock_guard lock(mutex_);
+        return keys_ == 0 && std::ranges::all_of(mouse_, [](const MouseEvent& event) {
+            return event.event_kind == MouseEventKind::Move && event.button == MouseButton::None;
+        });
+    }
     void releaseAll() override {
         std::lock_guard lock(mutex_);
         ++releases_;
@@ -82,6 +91,7 @@ private:
     std::condition_variable ready_;
     std::vector<MouseEvent> mouse_;
     unsigned releases_{};
+    unsigned keys_{};
 };
 
 class MockDragDropBackend final : public IDragDropBackend {
@@ -89,6 +99,10 @@ public:
     std::string_view backendName() const noexcept override { return "macos"; }
     bool supportsOutboundDelivery() const noexcept override { return supported; }
     bool supportsReverseCapture() const noexcept override { return reverseSupported; }
+    bool supportsTargetHint() const noexcept override { return true; }
+    std::optional<DragTargetHint> probeDropTarget(std::uint32_t display, double, double) override {
+        return DragTargetHint{{}, display, true, 0.1, 0.1, 0.75, 0.75, true, "Fixture window"};
+    }
 
     void recordDragStart() override {
         std::lock_guard lock(mutex_);
@@ -189,9 +203,15 @@ protected:
             reverseOffer = std::move(offer);
             ready.notify_all();
         };
-        result.onDragFeedback = [this](DragFeedback feedback) {
-            if (feedback.result == DragResult::Pending) return;
+        result.onDragTargetHint = [this](DragTargetHint hint) {
             std::lock_guard lock(mutex);
+            targetHints.push_back(std::move(hint));
+            ready.notify_all();
+        };
+        result.onDragFeedback = [this](DragFeedback feedback) {
+            std::lock_guard lock(mutex);
+            ++feedbackEvents;
+            if (feedback.result == DragResult::Pending) return;
             replies.push_back(std::move(feedback));
             ready.notify_all();
         };
@@ -262,7 +282,9 @@ protected:
     MockDragDropBackend backend;
     std::mutex mutex;
     std::condition_variable ready;
+    unsigned feedbackEvents{};
     std::vector<DragFeedback> replies;
+    std::vector<DragTargetHint> targetHints;
     std::optional<DragReverseOffer> reverseOffer;
     std::optional<ReversePullResult> reverseResult;
     std::vector<bool> pauses;
@@ -272,6 +294,26 @@ protected:
     SessionHost host{capture, input, hostId, hostTrust};
     SessionViewer viewer{viewerId, viewerTrust, callbacks()};
 };
+
+TEST_F(DndSessionLoopback, HoverMovesPointerAndDeliversHintSeparatelyFromFeedback) {
+    ASSERT_TRUE(connect());
+    const auto drag = generateRandomHex(16);
+    const auto item = generateRandomHex(16);
+    const auto display = landing.display_id;
+    ASSERT_TRUE(viewer.sendDragEnter({drag, {display, 0.125, 0.25}, {{item, "fixture.bin", 4}}}));
+    ASSERT_TRUE(input.waitForMouse({display, MouseEventKind::Move, 0.125f, 0.25f, MouseButton::None}));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 2s, [&] { return !targetHints.empty(); }));
+        EXPECT_EQ(targetHints.front(), (DragTargetHint{drag, display, true, 0.1, 0.1, 0.75, 0.75, true, "Fixture window"}));
+        EXPECT_EQ(feedbackEvents, 0u);
+    }
+    ASSERT_TRUE(viewer.sendDragMove({drag, {display, 0.25, 0.5}}));
+    ASSERT_TRUE(input.waitForMouse({display, MouseEventKind::Move, 0.25f, 0.5f, MouseButton::None}));
+    EXPECT_TRUE(input.onlyPointerMoves());
+    EXPECT_EQ(backend.calls(), 0u);
+    EXPECT_TRUE(viewer.sendDragLeave({drag, "left"}));
+}
 
 TEST_F(DndSessionLoopback, DeliversAtExactDropAndSuspendsInputWhileNativeBackendRuns) {
     ASSERT_TRUE(connect());
@@ -289,6 +331,7 @@ TEST_F(DndSessionLoopback, DeliversAtExactDropAndSuspendsInputWhileNativeBackend
 
     for (int i = 0; i < 8; ++i) {
         viewer.sendMouseEvent(blockedMouse);
+        EXPECT_TRUE(viewer.sendDragMove({drag, {landing.display_id, 0.875, 0.75}}));
         std::this_thread::sleep_for(10ms);
     }
     backend.finish(DropDeliveryStatus::Delivered);
@@ -301,6 +344,7 @@ TEST_F(DndSessionLoopback, DeliversAtExactDropAndSuspendsInputWhileNativeBackend
     viewer.sendMouseEvent(after);
     EXPECT_TRUE(input.waitForMouse(after));
     EXPECT_FALSE(input.sawMouse(blockedMouse));
+    EXPECT_FALSE(input.sawMouse({landing.display_id, MouseEventKind::Move, 0.875f, 0.75f, MouseButton::None}));
     EXPECT_EQ(pauseHistory(), (std::vector{true, false}));
     EXPECT_GE(input.releases(), 2u);
     EXPECT_EQ(backend.calls(), 1u);

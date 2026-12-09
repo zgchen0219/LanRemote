@@ -34,6 +34,9 @@ public:
         std::function<void(std::filesystem::path)> open_directory{};
         std::function<Paths(const DragReverseProbe&)> capture_reverse{};
         bool accept_forward{true};
+        std::function<void(const DragPosition&)> on_hover{};
+        std::function<void(const DragTargetHint&)> on_target_hint{};
+        std::function<std::optional<DragTargetHint>(const DragPosition&)> probe_target{};
     };
 
     DragDropController(StagingStore& staging, std::string session, std::filesystem::path downloads,

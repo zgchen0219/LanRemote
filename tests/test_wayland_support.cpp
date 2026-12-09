@@ -132,6 +132,65 @@ TEST_F(WaylandTokens, DoesNotFollowTokenSymlinks) {
     EXPECT_NE(contents.find("unchanged"), std::string::npos);
 }
 
+TEST_F(WaylandTokens, LoadsLegacyTokenAndPersistsClipboardCheck) {
+    store.saveToken("fixture");
+    std::ofstream(file, std::ios::trunc) << R"({"restore_token":"legacy-fixture"})";
+    const auto legacy = store.loadState();
+    ASSERT_TRUE(legacy);
+    EXPECT_EQ(legacy->token, "legacy-fixture");
+    EXPECT_FALSE(legacy->clipboard_checked);
+
+    store.saveState("updated-fixture", true);
+    const auto updated = store.loadState();
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(updated->token, "updated-fixture");
+    EXPECT_TRUE(updated->clipboard_checked);
+    EXPECT_EQ(store.loadToken(), "updated-fixture");
+    store.clearToken();
+    EXPECT_FALSE(store.loadState());
+}
+
+TEST(WaylandClipboard, SelectsPreferredMime) {
+    std::vector<std::string> mimes{"STRING", "text/plain", "UTF8_STRING", "text/plain;charset=utf-8",
+                                   "text/uri-list", "image/tiff", "image/webp", "image/bmp", "image/jpeg", "image/png"};
+    while (!mimes.empty()) {
+        EXPECT_EQ(selectWaylandClipboardMime(mimes), mimes.back());
+        mimes.pop_back();
+    }
+    EXPECT_TRUE(selectWaylandClipboardMime(std::array{std::string("application/unknown")}).empty());
+}
+
+TEST(WaylandClipboard, OffersCompatibleMimeTypes) {
+    EXPECT_EQ(waylandOfferedMimeTypes(clipboardTextMime),
+              (std::vector<std::string_view>{clipboardTextMime, "UTF8_STRING", "text/plain"}));
+    EXPECT_EQ(waylandOfferedMimeTypes(clipboardPngMime), (std::vector<std::string_view>{clipboardPngMime}));
+    EXPECT_EQ(waylandOfferedMimeTypes(clipboardFileListMime),
+              (std::vector<std::string_view>{"x-special/gnome-copied-files", "text/uri-list"}));
+    EXPECT_TRUE(waylandOfferedMimeTypes("application/unknown").empty());
+}
+
+TEST_F(WaylandTokens, FormatsAndParsesLocalFileSelections) {
+    store.saveToken("fixture");
+    const auto special = directory / "a b#%.txt";
+    std::ofstream(special).put('x');
+    std::filesystem::create_symlink(special, directory / "link");
+    const std::vector<std::filesystem::path> paths{special, "relative", std::string("/bad\0path", 9)};
+    const auto uri = formatWaylandFileSelection("text/uri-list", paths);
+    ASSERT_TRUE(uri.ends_with("/a%20b%23%25.txt\r\n"));
+    EXPECT_EQ(uri.find("\r\n"), uri.size() - 2);
+    EXPECT_EQ(formatWaylandFileSelection("x-special/gnome-copied-files", paths),
+              "copy\n" + uri.substr(0, uri.size() - 2));
+    EXPECT_EQ(formatWaylandFileSelection("x-special/gnome-copied-files", {"/a b", "/c#d"}),
+              "copy\nfile:///a%20b\nfile:///c%23d");
+
+    const auto ignored = formatWaylandFileSelection("text/uri-list", {directory, directory / "link", directory / "missing"});
+    EXPECT_EQ(parseWaylandUriList("# comment\r\n\r\nfile://remote/ignore\r\nfile:///bad%00path\n"
+                                  "file:///bad%XXpath\n" + ignored + uri), (std::vector{special}));
+    std::string repeated;
+    for (std::size_t i = 0; i <= dragFileLimit; ++i) repeated += uri;
+    EXPECT_EQ(parseWaylandUriList(repeated).size(), dragFileLimit);
+}
+
 TEST(WaylandInput, AbsolutePositionIsRelativeToEachStreamAndClamped) {
     EXPECT_EQ(waylandPointerPosition(.5f, .25f, 1920, 1080), std::make_pair(960.0, 270.0));
     EXPECT_EQ(waylandPointerPosition(.5f, .25f, 2560, 1440), std::make_pair(1280.0, 360.0));

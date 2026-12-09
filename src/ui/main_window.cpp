@@ -1171,10 +1171,17 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
                     viewer_window_.clear();
                     stopViewer(tr("已断开连接"));
                 };
+                viewer_window_->onActivated = [this] { clipboard_->refresh(); };
+                viewer_window_->onClipboardEnabled = [this] {
+                    clipboard_->refresh();
+                    if (viewer_) viewer_->clipboardChanged();
+                };
                 viewer_window_->show();
             } else {
                 viewer_window_->setReconnecting(false, tr("网络已恢复连接"));
             }
+            clipboard_->refresh();
+            viewer_->clipboardChanged();
             std::optional<CursorShape> cursor;
             bool cursorOffload;
             bool cursorEmbedded;
@@ -1209,6 +1216,8 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
                 viewer_window_->setReconnecting(true, tr("%1（第 %2 次尝试）").arg(status).arg(attempt));
             } else {
                 viewer_window_->setReconnecting(false, status);
+                clipboard_->refresh();
+                if (viewer_) viewer_->clipboardChanged();
             }
         }, Qt::QueuedConnection);
     };
@@ -1248,6 +1257,11 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     callbacks.onReverseOffer = [this, state](DragReverseOffer offer) {
         QMetaObject::invokeMethod(this, [this, state, offer = std::move(offer)] {
             if (viewer_state_ == state && viewer_window_) viewer_window_->handleReverseOffer(offer);
+        }, Qt::QueuedConnection);
+    };
+    callbacks.onDragTargetHint = [this, state](DragTargetHint hint) {
+        QMetaObject::invokeMethod(this, [this, state, hint = std::move(hint)] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setDragTargetHint(hint);
         }, Qt::QueuedConnection);
     };
     callbacks.onDragFeedback = [this, state](DragFeedback feedback) {

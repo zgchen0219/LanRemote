@@ -2,11 +2,25 @@
 
 #include "core/types.hpp"
 
+#include <atomic>
+#include <filesystem>
+#include "platform/interfaces.hpp"
 #include <optional>
+#include <span>
+#include <vector>
 #include <string_view>
 #include <utility>
 
 namespace lanremote {
+
+std::string_view selectWaylandClipboardMime(std::span<const std::string> mimes);
+std::vector<std::string_view> waylandOfferedMimeTypes(std::string_view mime);
+std::string formatWaylandFileSelection(std::string_view mime, const std::vector<std::filesystem::path>& paths);
+std::vector<std::filesystem::path> parseWaylandUriList(std::string_view data);
+
+DropDeliveryResult deliverWaylandFilePaste(IInputInjector& input, IClipboard& clipboard, DragPosition position,
+                                           const std::vector<DraggedFileMeta>& files, const std::atomic<bool>& enabled,
+                                           std::stop_token stop);
 
 enum class LinuxSessionKind { Unknown, X11, Wayland };
 

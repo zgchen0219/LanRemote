@@ -1,6 +1,7 @@
 #pragma once
 
-#include "core/types.hpp"
+#include "core/protocol.hpp"
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -60,6 +61,9 @@ public:
     virtual ClipboardFiles readFiles() const { return {}; }
     virtual std::uint64_t revision() const { return 0; }
     virtual void writeFiles(const ClipboardFiles&) {}
+    virtual bool canConfirmFilePaste() const { return false; }
+    virtual std::uint64_t filePasteConsumptionCounter() const { return 0; }
+    virtual bool waitForFilePasteConsumed(std::uint64_t, std::chrono::milliseconds, std::stop_token) { return false; }
     virtual bool writeFilesForDrop(const ClipboardFiles&, std::stop_token) { return false; }
 };
 
@@ -81,6 +85,8 @@ public:
     virtual ~IDragDropBackend() = default;
     virtual std::string_view backendName() const noexcept = 0;
     virtual bool supportsOutboundDelivery() const noexcept = 0;
+    virtual bool supportsTargetHint() const noexcept { return false; }
+    virtual std::optional<DragTargetHint> probeDropTarget(std::uint32_t, double, double) { return std::nullopt; }
     virtual bool supportsReverseCapture() const noexcept { return false; }
     // Called from a worker. Stop requests must interrupt waits and unwind native input.
     virtual DropDeliveryResult deliverDrop(std::uint32_t display_id, double norm_x, double norm_y,

@@ -1,5 +1,7 @@
 #include "core/office_channels.hpp"
 #include "core/staging_store.hpp"
+#include "core/wayland_support.hpp"
+#include "core/keycode_map.hpp"
 #include "net/channel.hpp"
 #include "platform/interfaces.hpp"
 
@@ -50,6 +52,44 @@ std::string readFile(const fs::path& path) {
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
+class PasteClipboard final : public IClipboard {
+public:
+    std::optional<ClipboardContent> read() const override { return {}; }
+    void write(const ClipboardContent&) override {}
+    bool canConfirmFilePaste() const override { return confirmable; }
+    std::uint64_t filePasteConsumptionCounter() const override { return transfers; }
+    bool writeFilesForDrop(const ClipboardFiles& files, std::stop_token) override {
+        paths = files.paths;
+        return !paths.empty();
+    }
+    bool waitForFilePasteConsumed(std::uint64_t after, std::chrono::milliseconds timeout, std::stop_token stop) override {
+        EXPECT_EQ(after, 7u);
+        EXPECT_EQ(timeout, 800ms);
+        EXPECT_FALSE(stop.stop_requested());
+        ++waits;
+        return transfers > after;
+    }
+    bool confirmable{true};
+    std::uint64_t transfers{7};
+    unsigned waits{};
+    std::vector<fs::path> paths;
+};
+
+class PasteInput final : public IInputInjector {
+public:
+    explicit PasteInput(PasteClipboard& clipboard) : clipboard_(clipboard) {}
+    void injectMouse(const MouseEvent& event) override { mouse.push_back(event); }
+    void injectKey(const KeyEvent& event) override {
+        keys.push_back(event);
+        if (consume && event.hid_usage == hid::V && event.down) ++clipboard_.transfers;
+    }
+    bool consume{};
+    std::vector<MouseEvent> mouse;
+    std::vector<KeyEvent> keys;
+private:
+    PasteClipboard& clipboard_;
+};
+
 class DndControllerTest : public testing::Test {
 protected:
     void SetUp() override {
@@ -66,6 +106,13 @@ protected:
                 .deliver = [this](const DragDrop&, const DragDropController::Paths& paths) {
                     ++deliveries;
                     delivered = paths;
+                    if (simulateWayland) {
+                        std::vector<DraggedFileMeta> files;
+                        for (const auto& path : paths) files.push_back({path, path.filename().string(), fs::file_size(path)});
+                        pasteResult = deliverWaylandFilePaste(pasteInput, pasteClipboard, {7, 0.25, 0.5}, files, pasteEnabled, {});
+                        return pasteResult.status == DropDeliveryStatus::FallbackPasteUsed
+                            ? DeliveryResult::FallbackPaste : DeliveryResult::Unsupported;
+                    }
                     return result;
                 },
                 .cancel_delivery = [this](std::string_view) { ++cancellations; },
@@ -118,6 +165,11 @@ protected:
     DeliveryResult result{DeliveryResult::Delivered};
     unsigned deliveries{};
     unsigned cancellations{};
+    bool simulateWayland{};
+    PasteClipboard pasteClipboard;
+    PasteInput pasteInput{pasteClipboard};
+    std::atomic<bool> pasteEnabled{true};
+    DropDeliveryResult pasteResult;
 };
 
 TEST_F(DndControllerTest, DeliversOneVerifiedBatchWithDistinctNames) {
@@ -132,6 +184,108 @@ TEST_F(DndControllerTest, DeliversOneVerifiedBatchWithDistinctNames) {
     receiver->receive(DragDrop{drag, {}, {firstTransfer, secondTransfer}});
     receiver->tick();
     EXPECT_EQ(deliveries, 1u);
+}
+
+TEST_F(DndControllerTest, ConfirmedWaylandPasteReportsTargetAcceptance) {
+    simulateWayland = true;
+    pasteInput.consume = true;
+    sendBatch();
+    ASSERT_TRUE(waitForFeedback());
+    EXPECT_EQ(pasteResult.status, DropDeliveryStatus::FallbackPasteUsed);
+    EXPECT_EQ(pasteClipboard.waits, 1u);
+    EXPECT_EQ(pasteClipboard.paths, delivered);
+    ASSERT_EQ(pasteInput.mouse.size(), 2u);
+    EXPECT_EQ(pasteInput.mouse[0].event_kind, MouseEventKind::ButtonDown);
+    EXPECT_EQ(pasteInput.mouse[1].event_kind, MouseEventKind::ButtonUp);
+    ASSERT_EQ(pasteInput.keys.size(), 4u);
+    EXPECT_EQ(pasteInput.keys[1].hid_usage, hid::V);
+    EXPECT_EQ(feedback.front().result, DragResult::FallbackPaste);
+}
+
+TEST_F(DndControllerTest, UnconsumedWaylandPastePromotesVerifiedFilesToDownloads) {
+    simulateWayland = true;
+    sendBatch();
+    ASSERT_TRUE(waitForFeedback());
+    EXPECT_EQ(pasteClipboard.waits, 1u);
+    EXPECT_EQ(pasteResult.status, DropDeliveryStatus::Unsupported);
+    EXPECT_EQ(feedback.front().result, DragResult::FallbackDefault);
+    ASSERT_EQ(feedback.front().saved_paths.size(), 2u);
+    for (const auto& path : feedback.front().saved_paths) {
+        EXPECT_EQ(fs::path(path).parent_path(), temp.downloads);
+        EXPECT_TRUE(fs::is_regular_file(path));
+    }
+    for (const auto& path : delivered) EXPECT_FALSE(fs::exists(path));
+}
+
+TEST_F(DndControllerTest, UnconfirmableWaylandPasteNeverInjectsInput) {
+    simulateWayland = true;
+    pasteClipboard.confirmable = false;
+    sendBatch();
+    ASSERT_TRUE(waitForFeedback());
+    EXPECT_EQ(pasteResult.status, DropDeliveryStatus::Unsupported);
+    EXPECT_TRUE(pasteInput.mouse.empty());
+    EXPECT_TRUE(pasteInput.keys.empty());
+    EXPECT_EQ(feedback.front().result, DragResult::FallbackDefault);
+    EXPECT_EQ(feedback.front().saved_paths.size(), 2u);
+}
+
+TEST_F(DndControllerTest, LegacyPeerGetsHoverWithoutTargetHint) {
+    std::vector<DragPosition> hovered;
+    unsigned hints{};
+    auto capable = allCaps;
+    capable.target_hint = true;
+    DragDropController controller(staging, "legacy", temp.downloads, capable, allCaps, {
+        .send_control = [&](const Packet&) { ++hints; return true; },
+        .files = {}, .deliver = {}, .cancel_delivery = {}, .on_message = {}, .write_clipboard = {},
+        .on_hover = [&](const DragPosition& position) { hovered.push_back(position); },
+        .probe_target = [](const DragPosition&) -> std::optional<DragTargetHint> { return DragTargetHint{}; }
+    });
+    const DragPosition enter{7, 0.25, 0.5};
+    const DragPosition move{7, 0.5, 0.5};
+    controller.receive(DragMove{drag, move});
+    controller.receive(DragEnter{drag, enter, {{firstItem, "fixture.bin", 1}}});
+    controller.receive(DragMove{drag, move});
+    controller.receive(DragLeave{drag, "left"});
+    controller.receive(DragMove{drag, move});
+    EXPECT_EQ(hovered, (std::vector{enter, move}));
+    EXPECT_EQ(hints, 0u);
+    EXPECT_FALSE(controller.send(DragTargetHint{drag, 7, false, 0, 0, 0, 0, true, {}}));
+}
+
+TEST_F(DndControllerTest, TargetHintProbesAreThrottledAndUnchangedHintsAreSuppressed) {
+    auto capable = allCaps;
+    capable.target_hint = true;
+    auto now = DragDropController::Clock::time_point{};
+    unsigned probes{};
+    unsigned moves{};
+    std::vector<DragTargetHint> hints;
+    DragDropController controller(staging, "hover", temp.downloads, capable, capable, {
+        .send_control = [&](const Packet& packet) {
+            hints.push_back(std::get<DragTargetHint>(decodeDragMessage(packet)));
+            return true;
+        },
+        .files = {}, .deliver = {}, .cancel_delivery = {}, .on_message = {}, .write_clipboard = {},
+        .on_hover = [&](const DragPosition&) { ++moves; },
+        .probe_target = [&](const DragPosition& position) -> std::optional<DragTargetHint> {
+            ++probes;
+            return DragTargetHint{{}, position.display_id, true, position.norm_x < 0.5 ? 0.0 : 0.5,
+                                  0, 0.5, 1, true, "Fixture"};
+        }
+    }, [&] { return now; });
+    controller.receive(DragEnter{drag, {7, 0.2, 0.5}, {{firstItem, "fixture.bin", 1}}});
+    now += 49ms;
+    controller.receive(DragMove{drag, {7, 0.3, 0.5}});
+    EXPECT_EQ(probes, 1u);
+    now += 1ms;
+    controller.receive(DragMove{drag, {7, 0.4, 0.5}});
+    EXPECT_EQ(probes, 2u);
+    EXPECT_EQ(hints.size(), 1u);
+    now += 50ms;
+    controller.receive(DragMove{drag, {7, 0.7, 0.5}});
+    EXPECT_EQ(probes, 3u);
+    EXPECT_EQ(moves, 4u);
+    ASSERT_EQ(hints.size(), 2u);
+    EXPECT_EQ(hints.back().norm_x, 0.5);
 }
 
 TEST_F(DndControllerTest, UnsupportedDeliveryPromotesCompletedFiles) {

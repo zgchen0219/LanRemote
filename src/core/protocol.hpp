@@ -23,7 +23,8 @@ enum class MsgType : std::uint16_t {
     MouseEvent = 0x0030, KeyEvent = 0x0031, CursorShape = 0x0032, ClipboardSync = 0x0040,
     FileOffer = 0x0050, FileAccept = 0x0051, FileChunk = 0x0052, FileComplete = 0x0053,
     DragEnter = 0x0060, DragMove = 0x0061, DragLeave = 0x0062, DragDrop = 0x0063,
-    DragFeedback = 0x0064, DragReverseProbe = 0x0065, DragReverseOffer = 0x0066, DragPullRequest = 0x0067
+    DragFeedback = 0x0064, DragReverseProbe = 0x0065, DragReverseOffer = 0x0066, DragPullRequest = 0x0067,
+    DragTargetHint = 0x0068
 };
 
 struct PacketHeader {
@@ -55,7 +56,7 @@ inline constexpr std::size_t dragPayloadLimit = 16 * 1024;
 inline constexpr std::size_t dragFileLimit = 64;
 
 constexpr bool isDragMessage(MsgType type) {
-    return type >= MsgType::DragEnter && type <= MsgType::DragPullRequest;
+    return type >= MsgType::DragEnter && type <= MsgType::DragTargetHint;
 }
 bool validTransferId(std::string_view id);
 
@@ -65,6 +66,7 @@ struct OfficeCapabilities {
     bool reverse{};
     bool file_clipboard{};
     DndBackend backend{};
+    bool target_hint{};
 };
 
 void writeOfficeCapabilities(nlohmann::json& handshake, OfficeCapabilities caps);
@@ -138,8 +140,23 @@ struct DragPullRequest {
     std::vector<DragPullItem> items;
     bool operator==(const DragPullRequest&) const = default;
 };
+struct DragTargetHint {
+    std::string drag_id;
+    std::uint32_t display_id{};
+    bool has_bounds{};
+    double norm_x{};
+    double norm_y{};
+    double norm_w{};
+    double norm_h{};
+    bool accepts_drop{true};
+    std::string title;
+    bool operator==(const DragTargetHint&) const = default;
+};
+
 using DragMessage = std::variant<DragEnter, DragMove, DragLeave, DragDrop, DragFeedback,
-                                 DragReverseProbe, DragReverseOffer, DragPullRequest>;
+                                 DragReverseProbe, DragReverseOffer, DragPullRequest, DragTargetHint>;
+
+std::string truncateDragTargetTitle(std::string_view title);
 
 Packet encodeDragMessage(const DragMessage& message);
 DragMessage decodeDragMessage(const Packet& packet);

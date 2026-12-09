@@ -7,6 +7,10 @@ namespace lanremote {
 
 // Call before other desktop libraries initialize the platform connection.
 void initializePlatform();
+#ifdef LANREMOTE_HAS_WAYLAND
+namespace wayland { class WaylandPortal; }
+std::shared_ptr<wayland::WaylandPortal> waylandClipboardPortal();
+#endif
 bool usesWaylandPortal() noexcept;
 std::unique_ptr<IScreenCapturer> createScreenCapturer();
 std::unique_ptr<IInputInjector> createInputInjector();

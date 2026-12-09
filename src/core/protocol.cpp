@@ -309,6 +309,20 @@ DragMessage readDrag(MsgType type, const Json& value) {
         require(!items.empty(), "Empty pull request");
         return DragPullRequest{std::move(id), std::move(items)};
     }
+    case MsgType::DragTargetHint: {
+        requireObject(value, 9);
+        const auto position = readPosition(value);
+        require(value.at("has_bounds").is_boolean() && value.at("accepts_drop").is_boolean() &&
+                value.at("norm_w").is_number() && value.at("norm_h").is_number(), "Invalid target hint");
+        const auto width = value.at("norm_w").get<double>();
+        const auto height = value.at("norm_h").get<double>();
+        const bool hasBounds = value.at("has_bounds").get<bool>();
+        require(std::isfinite(width) && std::isfinite(height) && width >= 0 && width <= 1 &&
+                height >= 0 && height <= 1 && (!hasBounds || (width > 0 && height > 0)),
+                "Invalid target bounds");
+        return DragTargetHint{std::move(id), position.display_id, hasBounds, position.norm_x, position.norm_y,
+                              width, height, value.at("accepts_drop").get<bool>(), readString(value.at("title"), 128)};
+    }
     default:
         throw std::invalid_argument("Not a drag message");
     }
@@ -327,6 +341,7 @@ void writeOfficeCapabilities(Json& handshake, OfficeCapabilities caps) {
     if (caps.file_clipboard) {
         capabilities.push_back("file_clipboard_v1");
     }
+    if (caps.target_hint) capabilities.push_back("dnd_target_hint_v1");
     handshake["dnd_backend"] = backendNames.at(static_cast<std::size_t>(caps.backend));
 }
 
@@ -337,6 +352,7 @@ OfficeCapabilities readOfficeCapabilities(const Json& handshake) {
             result.dnd |= cap == "dnd_v1";
             result.reverse |= cap == "dnd_reverse_v1";
             result.file_clipboard |= cap == "file_clipboard_v1";
+            result.target_hint |= cap == "dnd_target_hint_v1";
         }
     }
     if (const auto it = handshake.find("dnd_backend"); it != handshake.end() && it->is_string()) {
@@ -344,6 +360,34 @@ OfficeCapabilities readOfficeCapabilities(const Json& handshake) {
         if (backend != backendNames.end()) {
             result.backend = static_cast<DndBackend>(backend - backendNames.begin());
         }
+    }
+    return result;
+}
+
+std::string truncateDragTargetTitle(std::string_view title) {
+    std::string result;
+    while (!title.empty() && result.size() < 128) {
+        const auto first = static_cast<unsigned char>(title.front());
+        if (first == 0) break;
+        std::size_t length = 1;
+        if (first >= 0xc2 && first <= 0xdf) length = 2;
+        else if (first >= 0xe0 && first <= 0xef) length = 3;
+        else if (first >= 0xf0 && first <= 0xf4) length = 4;
+        else if (first >= 0x80) {
+            title.remove_prefix(1);
+            continue;
+        }
+        if (length > title.size() || result.size() + length > 128) break;
+        const auto tail = title.substr(1, length - 1);
+        const bool continuations = std::ranges::all_of(tail, [](unsigned char ch) { return (ch & 0xc0) == 0x80; });
+        const auto second = tail.empty() ? 0 : static_cast<unsigned char>(tail.front());
+        if (!continuations || (first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+            (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90)) {
+            title.remove_prefix(1);
+            continue;
+        }
+        result.append(title.substr(0, length));
+        title.remove_prefix(length);
     }
     return result;
 }
@@ -359,6 +403,7 @@ Packet encodeDragMessage(const DragMessage& message) {
             if constexpr (std::is_same_v<T, DragFeedback>) return MsgType::DragFeedback;
             if constexpr (std::is_same_v<T, DragReverseProbe>) return MsgType::DragReverseProbe;
             if constexpr (std::is_same_v<T, DragReverseOffer>) return MsgType::DragReverseOffer;
+            if constexpr (std::is_same_v<T, DragTargetHint>) return MsgType::DragTargetHint;
             return MsgType::DragPullRequest;
         }();
         Json value{{"drag_id", entry.drag_id}};
@@ -380,6 +425,11 @@ Packet encodeDragMessage(const DragMessage& message) {
                           {"saved_paths", entry.saved_paths}});
         } else if constexpr (type == MsgType::DragReverseOffer) {
             value["ok"] = entry.ok;
+        } else if constexpr (type == MsgType::DragTargetHint) {
+            value.update({{"display_id", entry.display_id}, {"has_bounds", entry.has_bounds},
+                          {"norm_x", entry.norm_x}, {"norm_y", entry.norm_y},
+                          {"norm_w", entry.norm_w}, {"norm_h", entry.norm_h},
+                          {"accepts_drop", entry.accepts_drop}, {"title", entry.title}});
         } else if constexpr (type == MsgType::DragPullRequest) {
             require(entry.items.size() <= dragFileLimit, "Too many pull items");
             auto& items = value["items"] = Json::array();

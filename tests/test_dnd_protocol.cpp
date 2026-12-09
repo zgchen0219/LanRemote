@@ -53,6 +53,46 @@ TEST(DndProtocol, InvalidFieldsAndPayloadsAreRejected) {
                  std::invalid_argument);
 }
 
+TEST(DndProtocol, TargetHintRoundTripsBoundsAndPointOnly) {
+    const DragTargetHint window{drag, 42, true, 0.1, 0.2, 0.7, 0.8, true, "Files · Fixture"};
+    const DragTargetHint point{drag, 42, false, 0.25, 0.5, 0, 0, false, {}};
+    for (const auto& hint : {window, point}) {
+        const auto packet = encodeDragMessage(hint);
+        EXPECT_EQ(packet.header.type, MsgType::DragTargetHint);
+        EXPECT_EQ(std::get<DragTargetHint>(decodeDragMessage(decodePacket(encodePacket(packet)))), hint);
+    }
+    EXPECT_EQ(truncateDragTargetTitle(std::string(126, 'x') + "目录"), std::string(126, 'x'));
+    EXPECT_EQ(truncateDragTargetTitle(std::string(125, 'x') + "目录"), std::string(125, 'x') + "目");
+}
+
+TEST(DndProtocol, RejectsInvalidTargetHintFields) {
+    const DragTargetHint valid{drag, 1, true, 0, 0, 0.5, 0.5, true, "Fixture"};
+    auto hint = valid;
+    hint.norm_w = 1.1;
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+    hint = valid;
+    hint.norm_h = -0.1;
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+    hint = valid;
+    hint.norm_h = 0;
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+    hint = valid;
+    hint.norm_x = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+    hint = valid;
+    hint.title = std::string(129, 'a');
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+    hint.title = std::string("a\0b", 3);
+    EXPECT_THROW(encodeDragMessage(hint), std::invalid_argument);
+
+    auto json = decodeJson(encodeDragMessage(valid));
+    json["has_bounds"] = 1;
+    EXPECT_THROW(decodeDragMessage(makeJsonPacket(MsgType::DragTargetHint, 0, json)), std::invalid_argument);
+    json["has_bounds"] = true;
+    json["norm_h"] = 2;
+    EXPECT_THROW(decodeDragMessage(makeJsonPacket(MsgType::DragTargetHint, 0, json)), std::invalid_argument);
+}
+
 TEST(DndProtocol, LegacyFileOfferAndOptionalHandshakeFields) {
     using Json = nlohmann::json;
     const auto legacy = makeJsonPacket(MsgType::FileOffer, 0,
@@ -76,6 +116,11 @@ TEST(DndProtocol, LegacyFileOfferAndOptionalHandshakeFields) {
     EXPECT_FALSE(caps.reverse);
     EXPECT_TRUE(caps.file_clipboard);
     EXPECT_EQ(caps.backend, DndBackend::WaylandFallback);
+    EXPECT_FALSE(old.target_hint);
+    EXPECT_FALSE(caps.target_hint);
+    writeOfficeCapabilities(handshake, {true, false, true, DndBackend::WaylandFallback, true});
+    EXPECT_TRUE(readOfficeCapabilities(handshake).target_hint);
+    EXPECT_EQ(handshake["capabilities"].back(), "dnd_target_hint_v1");
 }
 
 } // namespace

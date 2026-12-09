@@ -23,9 +23,19 @@ FileTransferPanel::FileTransferPanel(QWidget* parent) : QWidget(parent), scroll_
     drop_layout->setContentsMargins(8, 0, 8, 0);
     drop_message_ = new QLabel(drop_feedback_);
     drop_message_->setTextFormat(Qt::PlainText);
+    drop_message_->setWordWrap(true);
+    drop_message_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     open_drop_directory_ = new QPushButton(tr("在被控端打开目录"), drop_feedback_);
     drop_layout->addWidget(drop_message_, 1);
     drop_layout->addWidget(open_drop_directory_);
+    auto* close = new QPushButton(tr("×"), drop_feedback_);
+    close->setAccessibleName(tr("关闭投递反馈"));
+    close->setFixedWidth(28);
+    drop_layout->addWidget(close);
+    connect(close, &QPushButton::clicked, this, [this] {
+        drop_feedback_->hide();
+        resizeRows();
+    });
     connect(open_drop_directory_, &QPushButton::clicked, this, [this] {
         if (onOpenDropDirectory) onOpenDropDirectory(feedback_drag_id_);
     });
@@ -110,7 +120,9 @@ void FileTransferPanel::updateTransfer(const FileTransferProgress& value) {
     switch (value.state) {
     case FileTransferState::Offered: row.status->setText(tr("等待接收")); break;
     case FileTransferState::Transferring: row.status->setText(tr("%1 MB/s").arg(value.speed_mbps, 0, 'f', 1)); break;
-    case FileTransferState::Completed: row.status->setText(tr("传输完成")); break;
+    case FileTransferState::Completed:
+        row.status->setText(value.purpose == TransferPurpose::DndStaging ? tr("已传输，正在投递…") : tr("传输完成"));
+        break;
     case FileTransferState::Cancelled: row.status->setText(tr("传输已取消")); break;
     case FileTransferState::Failed: row.status->setText(tr("传输失败")); break;
     }

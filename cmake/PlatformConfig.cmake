@@ -42,6 +42,7 @@ function(lanremote_add_platform target)
             OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
         target_sources(${target} PRIVATE
             src/platform/macos/capture_sck.mm
+            src/platform/macos/clipboard_macos.mm
             src/platform/macos/input_macos.mm
             src/platform/macos/dnd_macos.mm
             src/platform/macos/permission_macos.mm

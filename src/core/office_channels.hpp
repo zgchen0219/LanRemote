@@ -26,6 +26,7 @@ struct OfficeOptions {
     std::filesystem::path staging_root{};
     DragDropController::Callbacks drag_callbacks{};
     std::chrono::milliseconds delivery_timeout{10000};
+    bool expect_bulk{false};
 };
 
 OfficeCapabilities localOfficeCapabilities(const IClipboard* clipboard, bool bulk,
@@ -37,6 +38,7 @@ public:
     OfficeChannels(std::shared_ptr<IChannel> control, OfficeOptions options);
     ~OfficeChannels();
 
+    void markBulkUnavailable();
     bool attachBulk(const std::shared_ptr<IChannel>& bulk);
     void receiveDragMessage(const Packet& packet);
     DragDropController* dragController() const { return drag_.get(); }
@@ -68,6 +70,9 @@ private:
     std::unique_ptr<StagingStore> staging_;
     std::unique_ptr<DragDropController> drag_;
     std::unique_ptr<ClipboardSync> clipboard_;
+    const std::chrono::steady_clock::time_point createdAt_{std::chrono::steady_clock::now()};
+    bool bulkDetached_{};
+    bool waitingForBulk_{};
     bool closed_{};
     bool clipboardChanged_{};
     std::deque<DragMessage> pendingDrag_;

@@ -3,7 +3,9 @@
 #include "core/wayland_support.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +49,15 @@ public:
     // Supplies a fresh PipeWire connection for each stream start. The caller owns the FD.
     int openPipeWireRemote();
     void close() noexcept;
+
+    using ClipboardObserver = std::function<void(std::string, std::vector<std::uint8_t>)>;
+    bool clipboardAvailable() const;
+    std::uint64_t fileSelectionTransferCount() const;
+    bool waitForFileSelectionConsumed(std::uint64_t after, std::chrono::milliseconds timeout, std::stop_token stop);
+    void setClipboardObserver(ClipboardObserver callback);
+    void setClipboardContent(std::string mime, std::vector<std::uint8_t> data);
+    void setClipboardFiles(const std::vector<std::filesystem::path>& paths);
+    bool setClipboardFilesSync(const std::vector<std::filesystem::path>& paths, std::stop_token stop);
 
     bool notifyPointerMotionAbsolute(std::uint32_t node, float normX, float normY);
     void notifyPointerButton(int code, bool down);

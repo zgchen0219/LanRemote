@@ -4,6 +4,7 @@
 #include <filesystem>
 
 #include <QMainWindow>
+#include <QRectF>
 #include <QStringList>
 
 #include <functional>
@@ -34,11 +35,15 @@ public:
     void setStats(const ViewerStats& stats);
     void setReconnecting(bool active, const QString& message = {});
     void setTransferProgress(const FileTransferProgress& progress);
+    void setDragTargetHint(const DragTargetHint& hint);
     void setDragFeedback(const DragFeedback& feedback);
     void handleReverseOffer(const DragReverseOffer& offer);
     std::function<void()> onClose;
+    std::function<void()> onActivated;
+    std::function<void()> onClipboardEnabled;
 
 protected:
+    bool event(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
@@ -61,6 +66,8 @@ private:
     QLabel* reconnecting_label_{};
     FileTransferPanel* transfers_{};
     std::string pending_target_drop_;
+    DragPosition pending_drop_position_;
+    std::optional<QRectF> pending_drop_bounds_;
     std::string reverse_drag_;
 };
 

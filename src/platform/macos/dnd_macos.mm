@@ -297,6 +297,42 @@ public:
     std::string_view backendName() const noexcept override { return "macos"; }
     bool supportsOutboundDelivery() const noexcept override { return true; }
     bool supportsReverseCapture() const noexcept override { return true; }
+    bool supportsTargetHint() const noexcept override { return true; }
+
+    std::optional<DragTargetHint> probeDropTarget(std::uint32_t display, double x, double y) override {
+        const auto point = displayPoint(display, x, y);
+        if (!point) return {};
+        const auto screen = CGDisplayBounds(display);
+        @autoreleasepool {
+            NSArray<NSDictionary*>* windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            for (NSDictionary* window in windows) {
+                const auto alpha = [window[(__bridge NSString*)kCGWindowAlpha] doubleValue];
+                const bool ownWindow = [window[(__bridge NSString*)kCGWindowOwnerPID] intValue] ==
+                                       NSProcessInfo.processInfo.processIdentifier;
+                if ([window[(__bridge NSString*)kCGWindowLayer] intValue] != 0 || alpha <= 0 ||
+                    (ownWindow && alpha <= 0.05)) {
+                    continue;
+                }
+                CGRect frame{};
+                auto* dictionary = (__bridge CFDictionaryRef)window[(__bridge NSString*)kCGWindowBounds];
+                if (!dictionary || !CGRectMakeWithDictionaryRepresentation(dictionary, &frame) ||
+                    !CGRectContainsPoint(frame, *point)) continue;
+                const auto clipped = CGRectIntersection(frame, screen);
+                if (CGRectIsEmpty(clipped)) continue;
+                NSString* owner = window[(__bridge NSString*)kCGWindowOwnerName];
+                NSString* name = window[(__bridge NSString*)kCGWindowName];
+                NSString* title = owner.length && name.length
+                    ? [NSString stringWithFormat:@"%@ · %@", owner, name] : (owner.length ? owner : name);
+                const auto* utf8 = title.UTF8String;
+                return DragTargetHint{{}, display, true, (clipped.origin.x - screen.origin.x) / screen.size.width,
+                                      (clipped.origin.y - screen.origin.y) / screen.size.height,
+                                      clipped.size.width / screen.size.width, clipped.size.height / screen.size.height,
+                                      true, utf8 ? truncateDragTargetTitle(utf8) : std::string{}};
+            }
+        }
+        return DragTargetHint{{}, display, false, x, y, 0, 0, false, {}};
+    }
 
     void recordDragStart() override {
         pressChange_ = readOnMain([] { return readDragPasteboard(-1); }, 35ms).change;

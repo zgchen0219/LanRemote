@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +26,7 @@
 #include <thread>
 #include <utility>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -40,6 +42,7 @@ using Clock = std::chrono::steady_clock;
 constexpr char portalName[] = "org.freedesktop.portal.Desktop";
 constexpr char portalPath[] = "/org/freedesktop/portal/desktop";
 constexpr char remoteDesktop[] = "org.freedesktop.portal.RemoteDesktop";
+constexpr char clipboardInterface[] = "org.freedesktop.portal.Clipboard";
 constexpr char screenCast[] = "org.freedesktop.portal.ScreenCast";
 constexpr char requestInterface[] = "org.freedesktop.portal.Request";
 constexpr char sessionInterface[] = "org.freedesktop.portal.Session";
@@ -48,7 +51,7 @@ constexpr std::uint32_t pointer = 2;
 constexpr std::uint32_t inputTypes = keyboard | pointer;
 
 constexpr int methodTimeoutMs = 3000;
-constexpr int pollIntervalMs = 20;
+constexpr int pollIntervalMs = 10;
 constexpr long maxOutgoingBytes = 512 * 1024;
 
 class Error {
@@ -63,6 +66,7 @@ public:
     ~Descriptor() { if (fd_ >= 0) ::close(fd_); }
     Descriptor(Descriptor&& other) noexcept : fd_(other.release()) {}
     Descriptor& operator=(Descriptor&&) = delete;
+    int get() const noexcept { return fd_; }
     int release() noexcept { return std::exchange(fd_, -1); }
 
 private:
@@ -520,6 +524,150 @@ private:
 };
 #endif
 
+struct ClipboardSelection {
+    std::string mime;
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::filesystem::path> paths;
+};
+
+struct SelectionRequest {
+    ClipboardSelection selection;
+    std::shared_ptr<std::promise<bool>> done;
+    Clock::time_point deadline{};
+    std::stop_token stop;
+};
+
+constexpr std::size_t clipboardLimit = 16 * 1024 * 1024;
+
+bool nonblocking(const Descriptor& fd) {
+    const auto flags = fcntl(fd.get(), F_GETFL);
+    return flags >= 0 && fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+bool pipeReady(const Descriptor& fd, short events, Clock::time_point deadline, const auto& cancelled) {
+    while (!cancelled() && Clock::now() < deadline) {
+        pollfd watch{fd.get(), events, 0};
+        const auto result = poll(&watch, 1, 25);
+        if (result > 0) {
+            return (watch.revents & events) || (events == POLLIN && (watch.revents & POLLHUP));
+        }
+        if (result < 0 && errno != EINTR) return false;
+    }
+    return false;
+}
+
+class ClipboardPipes {
+public:
+    struct Completion {
+        std::uint32_t serial;
+        bool success;
+        bool fileSelection;
+    };
+
+    using ReadObserver = std::function<void(std::string, std::vector<std::uint8_t>)>;
+
+    explicit ClipboardPipes(ReadObserver observer)
+        : reader_([this, observer = std::move(observer)](std::stop_token stop) { readLoop(stop, observer); }),
+          writer_([this](std::stop_token stop) { writeLoop(stop); }) {}
+
+    void invalidate() {
+        std::lock_guard lock(mutex_);
+        ++generation_;
+        read_.reset();
+    }
+
+    void read(Descriptor fd, std::string mime) {
+        std::lock_guard lock(mutex_);
+        read_.emplace(ReadJob{std::move(fd), std::move(mime), generation_, Clock::now() + 3s});
+        ready_.notify_all();
+    }
+
+    bool write(Descriptor fd, std::uint32_t serial, std::vector<std::uint8_t> data, bool fileSelection) {
+        std::lock_guard lock(mutex_);
+        if (writes_.size() + completed_.size() >= 16) return false;
+        writes_.push_back({std::move(fd), serial, std::move(data), Clock::now() + 3s, fileSelection});
+        ready_.notify_all();
+        return true;
+    }
+
+    std::deque<Completion> takeCompleted() {
+        std::lock_guard lock(mutex_);
+        return std::exchange(completed_, {});
+    }
+
+private:
+    struct ReadJob {
+        Descriptor fd;
+        std::string mime;
+        std::uint64_t generation;
+        Clock::time_point deadline;
+    };
+    struct WriteJob {
+        Descriptor fd;
+        std::uint32_t serial;
+        std::vector<std::uint8_t> data;
+        Clock::time_point deadline;
+        bool fileSelection;
+    };
+
+    void readLoop(std::stop_token stop, const ReadObserver& observer) {
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(mutex_);
+            if (!ready_.wait(lock, stop, [this] { return read_.has_value(); })) return;
+            auto job = std::move(*read_);
+            read_.reset();
+            lock.unlock();
+            if (!nonblocking(job.fd)) continue;
+            const auto cancelled = [&] { return stop.stop_requested() || generation_ != job.generation; };
+            std::vector<std::uint8_t> bytes;
+            std::array<std::uint8_t, 16384> buffer{};
+            while (pipeReady(job.fd, POLLIN, job.deadline, cancelled)) {
+                const auto count = ::read(job.fd.get(), buffer.data(), buffer.size());
+                if (count == 0) {
+                    lock.lock();
+                    if (!cancelled() && !bytes.empty()) observer(std::move(job.mime), std::move(bytes));
+                    break;
+                }
+                if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                if (count < 0 || static_cast<std::size_t>(count) > clipboardLimit - bytes.size()) break;
+                bytes.insert(bytes.end(), buffer.begin(), buffer.begin() + count);
+            }
+        }
+    }
+
+    void writeLoop(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(mutex_);
+            if (!ready_.wait(lock, stop, [this] { return !writes_.empty(); })) return;
+            auto job = std::move(writes_.front());
+            writes_.pop_front();
+            lock.unlock();
+            std::size_t offset{};
+            if (nonblocking(job.fd)) {
+                while (offset < job.data.size() &&
+                       pipeReady(job.fd, POLLOUT, job.deadline, [&] { return stop.stop_requested(); })) {
+                    const auto count = ::write(job.fd.get(), job.data.data() + offset, job.data.size() - offset);
+                    if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                    if (count <= 0) break;
+                    offset += static_cast<std::size_t>(count);
+                }
+            }
+            ::close(job.fd.release());
+            lock.lock();
+            completed_.push_back({job.serial, offset == job.data.size(), job.fileSelection});
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable_any ready_;
+    std::atomic<std::uint64_t> generation_{};
+    std::optional<ReadJob> read_;
+    std::deque<WriteJob> writes_;
+    std::deque<Completion> completed_;
+    std::jthread reader_;
+    std::jthread writer_;
+};
+
 void logError(const std::exception& error) {
     std::fprintf(stderr, "LanRemote: %s\n", error.what());
 }
@@ -534,6 +682,7 @@ struct WaylandPortal::Impl {
         std::vector<PortalStream> streams;
         std::uint32_t devices;
         PortalCursorMode cursorMode;
+        bool clipboardEnabled;
         Descriptor firstRemote;
         std::unique_ptr<PortalInput> eis;
     };
@@ -543,6 +692,11 @@ struct WaylandPortal::Impl {
     std::mutex lifecycleMutex;
     std::optional<Active> active;
     std::deque<std::promise<Descriptor>> openRequests;
+    std::deque<SelectionRequest> selections;
+    std::condition_variable_any fileSelectionChanged;
+    std::uint64_t fileSelectionTransfers{};
+    std::mutex observerMutex;
+    ClipboardObserver clipboardObserver;
     bool authorizing{};
     std::atomic<bool> inputOverloaded{};
     std::jthread worker;
@@ -587,7 +741,12 @@ struct WaylandPortal::Impl {
             active.reset();
             authorizing = false;
             pending.swap(openRequests);
+            for (auto& request : selections) {
+                if (request.done) request.done->set_value(false);
+            }
+            selections.clear();
         }
+        fileSelectionChanged.notify_all();
         readyChanged.notify_all();
         if (!pending.empty()) {
             const auto failure = std::make_exception_ptr(std::runtime_error("Wayland portal session ended"));
@@ -631,12 +790,145 @@ struct WaylandPortal::Impl {
         }
     }
 
+    bool enqueueSelection(SelectionRequest request) {
+        std::lock_guard lock(stateMutex);
+        if (!active || !active->clipboardEnabled) return false;
+        if (!selections.empty() && !selections.back().done) selections.pop_back();
+        if (selections.size() >= 8) return false;
+        selections.push_back(std::move(request));
+        return true;
+    }
+
+    Message clipboardMethod(const std::string& owner, const std::string& path, const char* member) {
+        auto message = method(owner.c_str(), portalPath, clipboardInterface, member);
+        const char* session = path.c_str();
+        checkMemory(dbus_message_append_args(message.get(), DBUS_TYPE_OBJECT_PATH, &session, DBUS_TYPE_INVALID));
+        return message;
+    }
+
+    void serviceSelection(const Connection& connection, const std::string& owner, const std::string& path,
+                          ClipboardSelection& selection, ClipboardPipes& pipes) {
+        std::optional<SelectionRequest> pending;
+        {
+            std::lock_guard lock(stateMutex);
+            if (selections.empty()) return;
+            pending.emplace(std::move(selections.front()));
+            selections.pop_front();
+        }
+        bool success = false;
+        try {
+            const auto mimes = waylandOfferedMimeTypes(pending->selection.mime);
+            if (!mimes.empty() && (!pending->done ||
+                (!pending->stop.stop_requested() && Clock::now() < pending->deadline))) {
+                auto message = method(owner.c_str(), portalPath, clipboardInterface, "SetSelection");
+                auto output = appendTo(message);
+                append(output, DBUS_TYPE_OBJECT_PATH, path.c_str());
+                options(output, [&](Iter& dictionary) {
+                    Iter entry{}, variant{}, array{};
+                    checkMemory(dbus_message_iter_open_container(&dictionary, DBUS_TYPE_DICT_ENTRY, nullptr, &entry));
+                    append(entry, DBUS_TYPE_STRING, "mime_types");
+                    checkMemory(dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "as", &variant));
+                    checkMemory(dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "s", &array));
+                    for (auto mime : mimes) append(array, DBUS_TYPE_STRING, mime.data());
+                    checkMemory(dbus_message_iter_close_container(&variant, &array));
+                    checkMemory(dbus_message_iter_close_container(&entry, &variant));
+                    checkMemory(dbus_message_iter_close_container(&dictionary, &entry));
+                });
+                call(connection, message);
+                pipes.invalidate();
+                selection = std::move(pending->selection);
+                success = true;
+            }
+        } catch (const std::exception&) {
+            // The selection may have disappeared or the session may have closed.
+        }
+        if (pending->done) pending->done->set_value(success);
+    }
+
+    void writeDone(const Connection& connection, const std::string& owner, const std::string& path,
+                   std::uint32_t serial, bool success) {
+        auto message = clipboardMethod(owner, path, "SelectionWriteDone");
+        dbus_bool_t written = success;
+        checkMemory(dbus_message_append_args(message.get(), DBUS_TYPE_UINT32, &serial, DBUS_TYPE_BOOLEAN,
+                                              &written, DBUS_TYPE_INVALID));
+        dbus_message_set_no_reply(message.get(), true);
+        checkMemory(dbus_connection_send(connection.get(), message.get(), nullptr));
+    }
+
+    void clipboardSignal(const Message& signal, const Connection& connection, const std::string& owner,
+                         const std::string& path, const ClipboardSelection& selection, ClipboardPipes& pipes) {
+        if (!dbus_message_has_sender(signal.get(), owner.c_str()) ||
+            !dbus_message_has_path(signal.get(), portalPath)) return;
+        if (dbus_message_is_signal(signal.get(), clipboardInterface, "SelectionOwnerChanged")) {
+            auto args = readFrom(signal);
+            if (objectPath(args) != path || !dbus_message_iter_next(&args)) return;
+            const auto isOwner = setting(args, "session_is_owner");
+            if (isOwner && basic<dbus_bool_t>(*isOwner, DBUS_TYPE_BOOLEAN)) return;
+            pipes.invalidate();
+            auto types = setting(args, "mime_types");
+            if (!types) return;
+            if (dbus_message_iter_get_arg_type(&*types) == DBUS_TYPE_STRUCT) {
+                *types = nested(*types, DBUS_TYPE_STRUCT);
+            }
+            auto item = nested(*types, DBUS_TYPE_ARRAY);
+            std::vector<std::string> mimes;
+            while (dbus_message_iter_get_arg_type(&item) != DBUS_TYPE_INVALID) {
+                mimes.emplace_back(basic<const char*>(item, DBUS_TYPE_STRING));
+                dbus_message_iter_next(&item);
+            }
+            const auto preferred = selectWaylandClipboardMime(mimes);
+            if (preferred.empty()) return;
+            auto message = clipboardMethod(owner, path, "SelectionRead");
+            const char* mime = preferred.data();
+            checkMemory(dbus_message_append_args(message.get(), DBUS_TYPE_STRING, &mime, DBUS_TYPE_INVALID));
+            const auto reply = call(connection, message);
+            Descriptor fd(basic<int>(readFrom(reply), DBUS_TYPE_UNIX_FD));
+            pipes.read(std::move(fd), std::string(preferred));
+        } else if (dbus_message_is_signal(signal.get(), clipboardInterface, "SelectionTransfer")) {
+            const char* session{};
+            const char* mime{};
+            dbus_uint32_t serial{};
+            if (!dbus_message_get_args(signal.get(), nullptr, DBUS_TYPE_OBJECT_PATH, &session,
+                    DBUS_TYPE_STRING, &mime, DBUS_TYPE_UINT32, &serial, DBUS_TYPE_INVALID) || session != path) return;
+            try {
+                const auto offered = waylandOfferedMimeTypes(selection.mime);
+                if (std::ranges::find(offered, std::string_view(mime)) != offered.end()) {
+                    auto data = selection.bytes;
+                    if (selection.mime == clipboardFileListMime) {
+                        const auto formatted = formatWaylandFileSelection(mime, selection.paths);
+                        data.assign(formatted.begin(), formatted.end());
+                    }
+                    if (!data.empty() && data.size() <= clipboardLimit) {
+                        auto message = clipboardMethod(owner, path, "SelectionWrite");
+                        checkMemory(dbus_message_append_args(message.get(), DBUS_TYPE_UINT32, &serial, DBUS_TYPE_INVALID));
+                        const auto reply = call(connection, message);
+                        Descriptor fd(basic<int>(readFrom(reply), DBUS_TYPE_UNIX_FD));
+                        const bool fileSelection = selection.mime == clipboardFileListMime;
+                        if (pipes.write(std::move(fd), serial, std::move(data), fileSelection)) return;
+                    }
+                }
+            } catch (const std::exception&) {
+                // A transfer can disappear while obtaining its pipe.
+            }
+            writeDone(connection, owner, path, serial, false);
+        }
+    }
+
     void run(std::stop_token stop) noexcept {
         try {
             auto connection = sessionBus();
             addMatch(connection, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response'");
             addMatch(connection, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Session',member='Closed'");
             addMatch(connection, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'");
+
+            bool clipboardSignals{};
+            try {
+                addMatch(connection, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Clipboard',member='SelectionOwnerChanged'");
+                addMatch(connection, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Clipboard',member='SelectionTransfer'");
+                clipboardSignals = true;
+            } catch (const std::exception&) {
+                // Clipboard signal subscriptions are optional for capture and input.
+            }
 
             const auto versionReply = getProperty(connection, portalName, remoteDesktop, "version");
             const auto version = unsignedProperty(versionReply);
@@ -659,9 +951,9 @@ struct WaylandPortal::Impl {
                 // ScreenCast v1 has no cursor-mode property or selection option.
             }
             WaylandPortalStore store;
-            auto readToken = [&]() -> std::optional<std::string> {
+            auto readToken = [&]() -> std::optional<PortalTokenState> {
                 try {
-                    return store.loadToken();
+                    return store.loadState();
                 } catch (const std::exception& error) {
                     logError(error);
                     return {};
@@ -669,7 +961,7 @@ struct WaylandPortal::Impl {
             };
             auto token = version >= 2 ? readToken() : std::nullopt;
             try {
-                establish(connection, owner, version, cursorMode, token, store, stop);
+                if (establish(connection, owner, version, cursorMode, clipboardSignals, token, store, stop)) return;
             } catch (const Cancelled&) {
                 // Dismissing or stopping a dialog does not prove that the saved token is stale.
                 throw;
@@ -677,10 +969,10 @@ struct WaylandPortal::Impl {
                 if (!token || stop.stop_requested()) {
                     throw;
                 }
-                updateToken(store, std::nullopt);
-                std::fputs("LanRemote: retrying Wayland authorization without the saved token.\n", stderr);
-                establish(connection, owner, version, cursorMode, std::nullopt, store, stop);
             }
+            updateToken(store, std::nullopt, false);
+            std::fputs("LanRemote: retrying Wayland authorization without the saved token.\n", stderr);
+            establish(connection, owner, version, cursorMode, clipboardSignals, std::nullopt, store, stop);
         } catch (const std::exception& error) {
             if (!stop.stop_requested()) {
                 logError(error);
@@ -689,10 +981,10 @@ struct WaylandPortal::Impl {
         setUnavailable();
     }
 
-    static void updateToken(WaylandPortalStore& store, std::optional<std::string> replacement) {
+    static void updateToken(WaylandPortalStore& store, std::optional<std::string> replacement, bool checked) {
         try {
             if (replacement && !replacement->empty()) {
-                store.saveToken(*replacement);
+                store.saveState(*replacement, checked);
             } else {
                 store.clearToken();
             }
@@ -701,8 +993,8 @@ struct WaylandPortal::Impl {
         }
     }
 
-    void establish(const Connection& connection, const std::string& owner, std::uint32_t version,
-                   std::uint32_t cursorMode, const std::optional<std::string>& token,
+    bool establish(const Connection& connection, const std::string& owner, std::uint32_t version,
+                   std::uint32_t cursorMode, bool clipboardSignals, const std::optional<PortalTokenState>& token,
                    WaylandPortalStore& store, std::stop_token stop) {
         CloseOnExit session(connection, owner, sessionInterface);
         const auto sessionToken = "lanremote_" + generateRandomHex(12);
@@ -719,8 +1011,8 @@ struct WaylandPortal::Impl {
                 option(dictionary, "types", DBUS_TYPE_UINT32, inputTypes);
                 if (version >= 2) {
                     option(dictionary, "persist_mode", DBUS_TYPE_UINT32, 2u);
-                    if (token && !token->empty()) {
-                        option(dictionary, "restore_token", DBUS_TYPE_STRING, token->c_str());
+                    if (token && !token->token.empty()) {
+                        option(dictionary, "restore_token", DBUS_TYPE_STRING, token->token.c_str());
                     }
                 }
             });
@@ -734,15 +1026,34 @@ struct WaylandPortal::Impl {
                 // Combined sessions take persistence options only in SelectDevices.
                 // ScreenCast persistence keys are reserved for screen-cast-only sessions.
             });
+        bool clipboardRequested{};
+        try {
+            if (clipboardSignals && unsignedProperty(getProperty(connection, owner.c_str(), clipboardInterface, "version")) >= 1) {
+                auto message = method(owner.c_str(), portalPath, clipboardInterface, "RequestClipboard");
+                auto output = appendTo(message);
+                append(output, DBUS_TYPE_OBJECT_PATH, session.path.c_str());
+                options(output, [](Iter&) {});
+                call(connection, message);
+                clipboardRequested = true;
+            }
+        } catch (const std::exception&) {
+            // Older portals and backends without clipboard support keep using Qt.
+        }
         const auto started = request(connection, owner, session.path, remoteDesktop, "Start", true, 120s, stop,
             [](Iter&) {});
         const auto granted = results(started);
+        auto clipboardGranted = setting(granted, "clipboard_enabled");
+        const bool clipboardEnabled = clipboardRequested && clipboardGranted &&
+            dbus_message_iter_get_arg_type(&*clipboardGranted) == DBUS_TYPE_BOOLEAN &&
+            basic<dbus_bool_t>(*clipboardGranted, DBUS_TYPE_BOOLEAN);
+        if (clipboardRequested && token && !clipboardEnabled && !token->clipboard_checked) return false;
+        const bool clipboardChecked = clipboardRequested || (token && token->clipboard_checked);
         if (version >= 2) {
             const auto nextToken = setting(granted, "restore_token");
             if (nextToken) {
-                updateToken(store, std::string(basic<const char*>(*nextToken, DBUS_TYPE_STRING)));
+                updateToken(store, std::string(basic<const char*>(*nextToken, DBUS_TYPE_STRING)), clipboardChecked);
             } else if (token) {
-                updateToken(store, std::nullopt);
+                updateToken(store, std::nullopt, false);
             }
         }
         const auto types = setting(granted, "devices");
@@ -767,23 +1078,38 @@ struct WaylandPortal::Impl {
             eis = std::move(input);
         }
 #endif
+        std::optional<ClipboardPipes> pipes;
+        ClipboardSelection selection;
+        if (clipboardEnabled) {
+            pipes.emplace([this](std::string mime, std::vector<std::uint8_t> bytes) {
+                std::lock_guard lock(observerMutex);
+                if (clipboardObserver) clipboardObserver(std::move(mime), std::move(bytes));
+            });
+        }
         checkStop(stop);
         {
             std::lock_guard lock(stateMutex);
             const auto mode = cursorMode ? static_cast<PortalCursorMode>(cursorMode) : PortalCursorMode::Hidden;
-            active.emplace(Active{connection, owner, session.path, std::move(streams), allowed, mode,
+            active.emplace(Active{connection, owner, session.path, std::move(streams), allowed, mode, clipboardEnabled,
                                   std::move(remote), std::move(eis)});
             authorizing = false;
         }
         readyChanged.notify_all();
-        std::fprintf(stderr, "LanRemote Wayland cursor_mode=%u\n", cursorMode);
+        std::fprintf(stderr, "LanRemote Wayland cursor_mode=%u clipboard=%d\n", cursorMode, static_cast<int>(clipboardEnabled));
 
         while (!stop.stop_requested() && !inputOverloaded &&
                dbus_connection_read_write(connection.get(), pollIntervalMs)) {
             while (Message signal{dbus_connection_pop_message(connection.get()), dbus_message_unref}) {
                 if (sessionClosed(signal, owner, session.path)) {
                     setUnavailable();
-                    return;
+                    return true;
+                }
+                if (pipes) {
+                    try {
+                        clipboardSignal(signal, connection, owner, session.path, selection, *pipes);
+                    } catch (const std::exception&) {
+                        // Malformed clipboard signals or lost selections leave capture and input active.
+                    }
                 }
             }
             {
@@ -794,12 +1120,28 @@ struct WaylandPortal::Impl {
             }
             if (!stop.stop_requested()) {
                 serviceOpenRequest(connection, owner, session.path);
+                if (pipes) {
+                    serviceSelection(connection, owner, session.path, selection, *pipes);
+                    for (const auto& [serial, success, fileSelection] : pipes->takeCompleted()) {
+                        try {
+                            writeDone(connection, owner, session.path, serial, success);
+                            if (success && fileSelection) {
+                                std::lock_guard lock(stateMutex);
+                                ++fileSelectionTransfers;
+                                fileSelectionChanged.notify_all();
+                            }
+                        } catch (const std::exception&) {
+                            // A clipboard completion must not interrupt capture or input.
+                        }
+                    }
+                }
             }
         }
         setUnavailable();
         if (inputOverloaded.exchange(false)) {
             std::fputs("LanRemote: closing the Wayland session because the input bus stopped draining.\n", stderr);
         }
+        return true;
     }
 
     void notify(const char* member, std::uint32_t device, bool stateful,
@@ -893,6 +1235,52 @@ void WaylandPortal::updateStreamGeometry(std::uint32_t node, int width, int heig
 }
 
 int WaylandPortal::openPipeWireRemote() { return impl_->openPipeWireRemote(); }
+
+bool WaylandPortal::clipboardAvailable() const {
+    std::lock_guard lock(impl_->stateMutex);
+    return impl_->active && impl_->active->clipboardEnabled;
+}
+
+std::uint64_t WaylandPortal::fileSelectionTransferCount() const {
+    std::lock_guard lock(impl_->stateMutex);
+    return impl_->fileSelectionTransfers;
+}
+
+bool WaylandPortal::waitForFileSelectionConsumed(std::uint64_t after, std::chrono::milliseconds timeout,
+                                                  std::stop_token stop) {
+    std::unique_lock lock(impl_->stateMutex);
+    impl_->fileSelectionChanged.wait_for(lock, stop, timeout, [this, after] {
+        return impl_->fileSelectionTransfers > after || !impl_->active || !impl_->active->clipboardEnabled;
+    });
+    return !stop.stop_requested() && impl_->fileSelectionTransfers > after;
+}
+
+void WaylandPortal::setClipboardObserver(ClipboardObserver callback) {
+    std::lock_guard lock(impl_->observerMutex);
+    impl_->clipboardObserver = std::move(callback);
+}
+
+void WaylandPortal::setClipboardContent(std::string mime, std::vector<std::uint8_t> data) {
+    if (data.empty() || data.size() > clipboardLimit || (mime != clipboardTextMime && mime != clipboardPngMime)) return;
+    impl_->enqueueSelection({{std::move(mime), std::move(data), {}}, {}, {}, {}});
+}
+
+void WaylandPortal::setClipboardFiles(const std::vector<std::filesystem::path>& paths) {
+    if (formatWaylandFileSelection("text/uri-list", paths).empty()) return;
+    impl_->enqueueSelection({{std::string(clipboardFileListMime), {}, paths}, {}, {}, {}});
+}
+
+bool WaylandPortal::setClipboardFilesSync(const std::vector<std::filesystem::path>& paths, std::stop_token stop) {
+    if (stop.stop_requested() || formatWaylandFileSelection("text/uri-list", paths).empty()) return false;
+    const auto deadline = Clock::now() + 4s;
+    auto done = std::make_shared<std::promise<bool>>();
+    auto result = done->get_future();
+    if (!impl_->enqueueSelection({{std::string(clipboardFileListMime), {}, paths}, done, deadline, stop})) return false;
+    while (!stop.stop_requested() && Clock::now() < deadline) {
+        if (result.wait_for(10ms) == std::future_status::ready) return result.get();
+    }
+    return false;
+}
 
 void WaylandPortal::close() noexcept {
     std::lock_guard lifecycle(impl_->lifecycleMutex);

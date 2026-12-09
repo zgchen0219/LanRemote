@@ -55,7 +55,7 @@ unsigned long property(Display* display, Window window, Atom key, Atom type) {
     return trap.succeeded() ? result : 0;
 }
 
-std::optional<Target> findTarget(Display* display, Window root, int x, int y, const XdndAtoms& atoms) {
+std::vector<Window> windowPath(Display* display, Window root, int x, int y) {
     std::vector<Window> parents{root};
     {
         RequestErrorTrap trap(display);
@@ -67,6 +67,10 @@ std::optional<Target> findTarget(Display* display, Window root, int x, int y, co
             parents.push_back(child);
         }
     }
+    return parents;
+}
+
+std::optional<Target> findTarget(Display* display, const std::vector<Window>& parents, const XdndAtoms& atoms) {
     for (auto current = parents.rbegin(); current != parents.rend(); ++current) {
         auto recipient = property(display, *current, atoms.proxy, XA_WINDOW);
         if (recipient == None || property(display, recipient, atoms.proxy, XA_WINDOW) != recipient) {
@@ -385,12 +389,97 @@ std::vector<DraggedFileMeta> captureDrag(Display* display, int x, int y, int wid
     return released ? std::move(files) : std::vector<DraggedFileMeta>{};
 }
 
+std::string windowTitle(Display* display, Window window) {
+    for (const auto* key : {"_NET_WM_NAME", "WM_NAME", "WM_CLASS"}) {
+        const auto property = XInternAtom(display, key, True);
+        if (property == None) continue;
+        RequestErrorTrap trap(display);
+        Atom type{};
+        int format{};
+        unsigned long size{}, remaining{};
+        unsigned char* bytes{};
+        const auto status = XGetWindowProperty(display, window, property, 0, 128,
+                                               False, AnyPropertyType, &type, &format, &size, &remaining, &bytes);
+        std::string title;
+        if (trap.succeeded() && status == Success && format == 8 && bytes && size) {
+            if (type == XA_STRING) {
+                for (unsigned long i = 0; i < size && bytes[i]; ++i) {
+                    const auto ch = bytes[i];
+                    if (ch >= 0x80) title.push_back(static_cast<char>(0xc0 | (ch >> 6)));
+                    title.push_back(static_cast<char>(ch >= 0x80 ? 0x80 | (ch & 0x3f) : ch));
+                }
+            } else {
+                title.assign(reinterpret_cast<const char*>(bytes), size);
+            }
+        }
+        if (bytes) XFree(bytes);
+        if (!title.empty()) return truncateDragTargetTitle(title);
+    }
+    return {};
+}
+
 class XdndBackend final : public IDragDropBackend {
 public:
     std::string_view backendName() const noexcept override { return "x11"; }
     bool supportsOutboundDelivery() const noexcept override { return true; }
 
     bool supportsReverseCapture() const noexcept override { return true; }
+    bool supportsTargetHint() const noexcept override { return true; }
+
+    std::optional<DragTargetHint> probeDropTarget(std::uint32_t id, double normX, double normY) override {
+        auto display = openDisplay();
+        if (!display || !std::isfinite(normX) || !std::isfinite(normY)) return {};
+        auto* xdisplay = display.get();
+        const auto monitors = displayTargets(xdisplay);
+        const auto monitor = std::ranges::find_if(monitors, [id](const auto& target) { return target.info.id == id; });
+        if (monitor == monitors.end() || monitor->info.width <= 0 || monitor->info.height <= 0) return {};
+        const int x = monitor->x + static_cast<int>(std::lround(std::clamp(normX, 0.0, 1.0) * (monitor->info.width - 1)));
+        const int y = monitor->y + static_cast<int>(std::lround(std::clamp(normY, 0.0, 1.0) * (monitor->info.height - 1)));
+        const auto root = DefaultRootWindow(xdisplay);
+        const auto parents = windowPath(xdisplay, root, x, y);
+        DragTargetHint hint{{}, id, false, normX, normY, 0, 0, false, {}};
+        if (parents.size() < 2) return hint;
+        hint.accepts_drop = findTarget(xdisplay, parents, XdndAtoms(xdisplay)).has_value();
+
+        auto window = parents[1];
+        const auto wmState = XInternAtom(xdisplay, "WM_STATE", True);
+        if (wmState != None) {
+            for (auto child = parents.begin() + 1; child != parents.end(); ++child) {
+                Atom type{};
+                int format{};
+                unsigned long size{}, remaining{};
+                unsigned char* bytes{};
+                RequestErrorTrap trap(xdisplay);
+                XGetWindowProperty(xdisplay, *child, wmState, 0, 0, False, wmState,
+                                   &type, &format, &size, &remaining, &bytes);
+                if (bytes) XFree(bytes);
+                if (trap.succeeded() && type == wmState) {
+                    window = *child;
+                    break;
+                }
+            }
+        }
+        unsigned width{}, height{}, border{}, depth{};
+        int localX{}, localY{}, left{}, top{};
+        Window geometryRoot{}, child{};
+        {
+            RequestErrorTrap trap(xdisplay);
+            if (!XGetGeometry(xdisplay, window, &geometryRoot, &localX, &localY, &width, &height, &border, &depth) ||
+                !XTranslateCoordinates(xdisplay, window, root, 0, 0, &left, &top, &child) || !trap.succeeded()) return hint;
+        }
+        const double right = std::min(static_cast<double>(left) + width, static_cast<double>(monitor->x) + monitor->info.width);
+        const double bottom = std::min(static_cast<double>(top) + height, static_cast<double>(monitor->y) + monitor->info.height);
+        left = std::max(left, monitor->x);
+        top = std::max(top, monitor->y);
+        if (right <= left || bottom <= top) return hint;
+        hint.has_bounds = true;
+        hint.norm_x = static_cast<double>(left - monitor->x) / monitor->info.width;
+        hint.norm_y = static_cast<double>(top - monitor->y) / monitor->info.height;
+        hint.norm_w = (right - left) / monitor->info.width;
+        hint.norm_h = (bottom - top) / monitor->info.height;
+        hint.title = windowTitle(xdisplay, window);
+        return hint;
+    }
 
     std::vector<DraggedFileMeta> captureActiveDrag(std::uint32_t id, double normX, double normY) override {
         auto display = openDisplay();
@@ -421,7 +510,7 @@ public:
             std::clamp(normY, 0.0, 1.0) * std::max(0, monitor->info.height - 1)));
         const auto root = DefaultRootWindow(xdisplay);
         const XdndAtoms atoms(xdisplay);
-        const auto target = findTarget(xdisplay, root, x, y, atoms);
+        const auto target = findTarget(xdisplay, windowPath(xdisplay, root, x, y), atoms);
         if (!target) return {DropDeliveryStatus::Unsupported, "Window has no XDND-aware ancestor"};
         if (stop.stop_requested()) return {DropDeliveryStatus::Failed, "XDND cancelled"};
 

@@ -70,7 +70,32 @@ struct DragDropController::Impl {
          Callbacks handlers, std::function<Clock::time_point()> clock, std::chrono::milliseconds timeout)
         : staging(store), session(std::move(id)), downloads(std::move(directory)), callbacks(std::move(handlers)),
           now(std::move(clock)), dnd(local.dnd && peer.dnd), reverse(local.reverse && peer.reverse),
-          clipboard(local.file_clipboard && peer.file_clipboard), deliveryTimeout(timeout) {}
+          clipboard(local.file_clipboard && peer.file_clipboard), targetHint(local.target_hint && peer.target_hint),
+          deliveryTimeout(timeout) {}
+
+    void hover(const std::string& id, const DragPosition& position, std::unique_lock<std::mutex>& lock) {
+        const auto at = now();
+        const bool probe = targetHint && callbacks.probe_target &&
+                           (hoverDrag != id || at - lastProbe >= 50ms);
+        if (probe) {
+            hoverDrag = id;
+            lastProbe = at;
+        }
+        lock.unlock();
+        if (callbacks.on_hover) callbacks.on_hover(position);
+        if (!probe) return;
+        auto hint = callbacks.probe_target(position);
+        if (!hint) return;
+        hint->drag_id = id;
+        hint->display_id = position.display_id;
+        lock.lock();
+        if (!forward || forward->id != id || forward->drop || lastHint == hint) return;
+        lock.unlock();
+        if (callbacks.send_control && callbacks.send_control(encodeDragMessage(*hint))) {
+            lock.lock();
+            lastHint = std::move(hint);
+        }
+    }
 
     IncomingBatch* batch(TransferPurpose purpose, std::string_view id) {
         if (purpose == TransferPurpose::ClipboardStaging) {
@@ -371,6 +396,10 @@ struct DragDropController::Impl {
     const bool dnd;
     const bool reverse;
     const bool clipboard;
+    const bool targetHint;
+    std::optional<DragTargetHint> lastHint;
+    Clock::time_point lastProbe{};
+    std::string hoverDrag;
     const std::chrono::milliseconds deliveryTimeout;
     std::mutex mutex;
     Registered reverseSources;
@@ -404,6 +433,11 @@ DragDropController::~DragDropController() = default;
 void DragDropController::receive(const DragMessage& message) {
     auto& self = *impl_;
     std::unique_lock lock(self.mutex);
+    if (const auto* hint = std::get_if<DragTargetHint>(&message)) {
+        lock.unlock();
+        if (self.targetHint && self.callbacks.on_target_hint) self.callbacks.on_target_hint(*hint);
+        return;
+    }
     if (const auto* request = std::get_if<DragPullRequest>(&message)) {
         self.pull(*request);
         return;
@@ -468,6 +502,12 @@ void DragDropController::receive(const DragMessage& message) {
                 }
             }
         }
+        if (!current.drop && current.failure.empty()) self.hover(enter->drag_id, enter->position, lock);
+    } else if (const auto* move = std::get_if<DragMove>(&message)) {
+        if (self.callbacks.accept_forward && self.forward && self.forward->id == move->drag_id &&
+            !self.forward->manifest.empty() && !self.forward->drop && self.forward->failure.empty()) {
+            self.hover(move->drag_id, move->position, lock);
+        }
     } else if (const auto* drop = std::get_if<DragDrop>(&message)) {
         if (!self.callbacks.accept_forward || self.isRetired(drop->drag_id) || (self.forward && self.forward->id != drop->drag_id)) return;
         auto& current = self.startForward(drop->drag_id);
@@ -492,7 +532,7 @@ void DragDropController::receive(const DragMessage& message) {
             }
         }
     }
-    lock.unlock();
+    if (lock.owns_lock()) lock.unlock();
     if (self.callbacks.on_message) self.callbacks.on_message(message);
 }
 
@@ -502,6 +542,7 @@ bool DragDropController::send(const DragMessage& message) {
     const auto type = packet.header.type;
     const bool enabled = type == MsgType::DragReverseProbe || type == MsgType::DragReverseOffer ||
                          type == MsgType::DragPullRequest ? self.reverse : self.dnd;
+    if (type == MsgType::DragTargetHint && !self.targetHint) return false;
     return enabled && self.callbacks.send_control && self.callbacks.send_control(packet);
 }
 
@@ -628,6 +669,8 @@ void DragDropController::reset() {
     self.deferredPulls.clear();
     self.usedPullIds.clear();
     self.savedBatches.clear();
+    self.lastHint.reset();
+    self.hoverDrag.clear();
     lock.unlock();
     if (reverse) {
         reverse->failure = "Session disconnected";

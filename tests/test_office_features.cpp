@@ -1,5 +1,7 @@
+#include "clipboard_fixtures.hpp"
 #include "core/clipboard_sync.hpp"
 #include "core/file_transfer.hpp"
+#include "core/office_channels.hpp"
 #include "core/session_host.hpp"
 #include "core/session_viewer.hpp"
 #include "net/tls_context.hpp"
@@ -22,6 +24,8 @@ namespace lanremote {
 namespace {
 
 using namespace std::chrono_literals;
+using test::largePng;
+using test::pngImage;
 
 class Clipboard final : public IClipboard {
 public:
@@ -76,38 +80,53 @@ ClipboardContent utf8Text() {
     return {std::string(clipboardTextMime), {text.begin(), text.end()}};
 }
 
-ClipboardContent pngImage() {
-    // 1 x 1 RGBA PNG.
-    return {std::string(clipboardPngMime),
-        {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
-         0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130}};
+TEST(OfficeClipboard, AllowsRecopyingPreviouslyReceivedContentAfterLocalChange) {
+    Clipboard left, right;
+    const ClipboardContent a{std::string(clipboardTextMime), {'A'}};
+    const ClipboardContent b{std::string(clipboardTextMime), {'B'}};
+    unsigned outbound{};
+    ClipboardSync* rightSync{};
+    ClipboardSync leftSync(left, [&](ChannelType, Packet packet) {
+        ++outbound;
+        EXPECT_TRUE(rightSync->receive(packet.payload));
+        return true;
+    });
+    ClipboardSync peer(right, [&](ChannelType, Packet packet) {
+        EXPECT_TRUE(leftSync.receive(packet.payload));
+        return true;
+    });
+    rightSync = &peer;
+    right.copy(a);
+    ASSERT_TRUE(peer.publish());
+    ASSERT_TRUE(leftSync.publish());
+    EXPECT_EQ(outbound, 0u);
+    left.copy(b);
+    ASSERT_TRUE(leftSync.publish());
+    EXPECT_EQ(right.read()->data, b.data);
+    left.copy(a);
+    ASSERT_TRUE(leftSync.publish());
+    EXPECT_EQ(right.read()->data, a.data);
+    ASSERT_TRUE(leftSync.publish());
+    EXPECT_EQ(outbound, 2u);
+    ASSERT_TRUE(peer.publish());
+    EXPECT_EQ(left.writes(), 1u);
+    EXPECT_EQ(right.writes(), 2u);
 }
 
-ClipboardContent largePng() {
-    // Add a valid ancillary tEXt chunk before IEND, keeping this fixture dependency-free.
-    auto png = pngImage();
-    std::vector<std::uint8_t> text(400 * 1024 - png.data.size() - 12, 'x');
-    const std::array<std::uint8_t, 5> keyword{'N', 'o', 't', 'e', 0};
-    std::ranges::copy(keyword, text.begin());
-    std::vector<std::uint8_t> chunk;
-    const auto appendWord = [&](std::uint32_t value) {
-        for (const unsigned shift : {24u, 16u, 8u, 0u}) {
-            chunk.push_back(static_cast<std::uint8_t>(value >> shift));
-        }
-    };
-    appendWord(static_cast<std::uint32_t>(text.size()));
-    chunk.insert(chunk.end(), {'t', 'E', 'X', 't'});
-    chunk.insert(chunk.end(), text.begin(), text.end());
-    std::uint32_t crc = 0xffffffffu;
-    for (std::size_t i = 4; i < chunk.size(); ++i) {
-        crc ^= chunk[i];
-        for (unsigned bit = 0; bit < 8; ++bit) {
-            crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320u : 0u);
-        }
-    }
-    appendWord(~crc);
-    png.data.insert(png.data.end() - 12, chunk.begin(), chunk.end());
-    return png;
+TEST(OfficeClipboard, ReenablingAllowsRepublishingCopiedContent) {
+    Clipboard clipboard;
+    unsigned sent{};
+    ClipboardSync sync(clipboard, [&](ChannelType, Packet) { ++sent; return true; });
+    clipboard.copy(utf8Text());
+    ASSERT_TRUE(sync.publish());
+    sync.setEnabled(false);
+    clipboard.copy(pngImage());
+    clipboard.copy(utf8Text());
+    ASSERT_TRUE(sync.publish());
+    EXPECT_EQ(sent, 1u);
+    sync.setEnabled(true);
+    ASSERT_TRUE(sync.publish());
+    EXPECT_EQ(sent, 2u);
 }
 
 TEST(OfficeClipboard, RoundTripsTextAndImageWithoutEchoAndValidatesPayload) {
@@ -340,6 +359,72 @@ protected:
     SessionHost host{capture, input, hostIdentity, hostTrust};
     SessionViewer viewer;
 };
+
+class ClipboardTestChannel final : public IChannel {
+public:
+    void sendPacket(const Packet& packet) override { trySendPacket(packet); }
+    std::optional<Packet> recvPacket() override { return recvPacket(0ms); }
+    std::optional<Packet> recvPacket(std::chrono::milliseconds timeout) override {
+        std::unique_lock lock(mutex_);
+        if (!received_.wait_for(lock, timeout, [this] { return packet_.has_value(); })) return {};
+        return std::exchange(packet_, {});
+    }
+    bool trySendPacket(Packet packet, std::size_t = 32) override {
+        std::lock_guard lock(mutex_);
+        packet_ = std::move(packet);
+        received_.notify_one();
+        return true;
+    }
+    void startAsync(PacketHandler, CloseHandler) override {}
+    const std::string& getPeerFingerprintSha256() const noexcept override { return fingerprint_; }
+    std::string protocolVersion() override { return "test"; }
+    TransportKind transportKind() const noexcept override { return TransportKind::LanTls; }
+    TransportMetrics metrics() const override { return {}; }
+    std::string remoteEndpoint() const noexcept override { return {}; }
+    void close() override {}
+    void cancel() noexcept override {}
+
+private:
+    std::mutex mutex_;
+    std::condition_variable received_;
+    std::optional<Packet> packet_;
+    std::string fingerprint_;
+};
+
+TEST_F(OfficeSession, LargeClipboardWaitsForBulkAttachInsteadOfDropping) {
+    auto control = std::make_shared<ClipboardTestChannel>();
+    auto bulk = std::make_shared<ClipboardTestChannel>();
+    auto office = std::make_shared<OfficeChannels>(control,
+        OfficeOptions{.clipboard = &hostClipboard, .download_directory = tree.path, .on_transfer = {}, .expect_bulk = true});
+    const auto image = largePng();
+    hostClipboard.copy(image);
+    office->publishClipboard();
+    EXPECT_FALSE(control->recvPacket(100ms));
+    ASSERT_TRUE(office->attachBulk(bulk));
+    const auto packet = bulk->recvPacket(2s);
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet->header.type, MsgType::ClipboardSync);
+    EXPECT_TRUE(decodeClipboardSync(packet->payload).data == image.data);
+}
+
+TEST_F(OfficeSession, BulkUnavailableStopsClipboardRetryCleanly) {
+    auto control = std::make_shared<ClipboardTestChannel>();
+    auto office = std::make_shared<OfficeChannels>(control,
+        OfficeOptions{.clipboard = &hostClipboard, .download_directory = tree.path, .on_transfer = {}, .expect_bulk = true});
+    const auto image = largePng();
+    hostClipboard.copy(image);
+    office->publishClipboard();
+    EXPECT_FALSE(control->recvPacket(100ms));
+    office->markBulkUnavailable();
+    // Attaching later must not resurrect the abandoned selection.
+    EXPECT_FALSE(control->recvPacket(100ms));
+    auto bulk = std::make_shared<ClipboardTestChannel>();
+    ASSERT_TRUE(office->attachBulk(bulk));
+    EXPECT_FALSE(bulk->recvPacket(100ms));
+    const auto start = std::chrono::steady_clock::now();
+    office->close();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+}
 
 TEST_F(OfficeSession, ClipboardUsesControlAndBulkAndCanBeDisabled) {
     ASSERT_TRUE(connect());
