@@ -12,13 +12,27 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
-#include <deque>
-#include <variant>
+#include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <ratio>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -37,6 +51,7 @@ struct StreamSettings {
     int fps{60};
     int maxWidth{};
     int maxHeight{};
+    VideoQualityMode quality{VideoQualityMode::Clarity};
     bool operator==(const StreamSettings&) const = default;
 };
 
@@ -54,12 +69,7 @@ public:
           attachedDeadline_(std::chrono::steady_clock::now() + 10s) {
         const auto primary = std::ranges::find(displays_, true, &DisplayInfo::is_primary);
         settings_.display = primary == displays_.end() ? displays_.front().id : primary->id;
-        if (kind == TransportKind::WanQuicRelay) {
-            settings_.bitrate = 3000;
-            settings_.maxWidth = 1920;
-            settings_.maxHeight = 1080;
-        } else if (kind != TransportKind::LanTls) {
-            settings_.bitrate = 8000;
+        if (kind != TransportKind::LanTls) {
             settings_.maxWidth = 2560;
             settings_.maxHeight = 1440;
         }
@@ -69,6 +79,7 @@ public:
         if (transport != TransportKind::LanTls && idle.static_threshold_ms == HostIdleConfig{}.static_threshold_ms) {
             idle.static_threshold_ms = 900ms;
         }
+        if (idle.static_refine_frames == 0) idle.static_refine_frames = 2;
         return idle;
     }
 
@@ -195,7 +206,9 @@ private:
         if (options.local_capabilities.reverse) {
             options.drag_callbacks.capture_reverse = [this](const DragReverseProbe& probe) {
                 const auto& pos = probe.position;
+                if (!dragBackend_->supportsReverseCapture()) return DragDropController::Paths{};
                 auto files = dragBackend_->captureActiveDrag(pos.display_id, pos.norm_x, pos.norm_y);
+                if (dragBackend_->reverseCaptureReleasesPointer()) buttons_.erase(MouseButton::Left);
                 if (!files.empty()) {
                     buttons_.erase(MouseButton::Left);
                     releaseTrackedInput();
@@ -322,6 +335,10 @@ private:
                 if (office_->reverseNegotiated()) queueInput(std::get<DragReverseProbe>(decodeDragMessage(packet)));
                 return;
             }
+            if (isRemoteFileMessage(packet.header.type)) {
+                office_->receiveRemoteFileRequest(packet);
+                return;
+            }
             if (isDragMessage(packet.header.type)) {
                 office_->receiveDragMessage(packet);
                 return;
@@ -356,7 +373,9 @@ private:
                 const auto selection = decodeJson(packet);
                 const StreamSettings requested{selection.at("display_id").get<std::uint32_t>(),
                     selection.at("bitrate_kbps").get<int>(), selection.at("max_fps").get<int>(),
-                    selection.value("max_width", 0), selection.value("max_height", 0)};
+                    selection.value("max_width", 0), selection.value("max_height", 0),
+                    selection.value("quality_mode", "clarity") == "smooth"
+                        ? VideoQualityMode::Smooth : VideoQualityMode::Clarity};
                 if (requested.bitrate < 500 || requested.bitrate > 100000 || requested.fps < 1 || requested.fps > 120 ||
                     requested.maxWidth < 0 || requested.maxHeight < 0 ||
                     std::ranges::find(displays_, requested.display, &DisplayInfo::id) == displays_.end()) {
@@ -506,14 +525,13 @@ private:
         const bool wanMode = kind != TransportKind::LanTls;
         unsigned forcedIdrs{};
         HostIdleScheduler idle(idleConfig_);
+        const bool relay = kind == TransportKind::WanQuicRelay;
         WanAbrConfig abrConfig;
-        if (kind == TransportKind::WanQuicRelay) {
-            abrConfig.initial_bitrate_kbps = 3000;
-            abrConfig.min_bitrate_kbps = 800;
-            abrConfig.max_bitrate_kbps = 6000;
-            abrConfig.downscale_threshold_kbps = 2000;
-            abrConfig.upscale_threshold_kbps = 4000;
-        }
+        abrConfig.initial_bitrate_kbps = relay ? 6000 : 10000;
+        abrConfig.min_bitrate_kbps = relay ? 1200 : 1500;
+        abrConfig.max_bitrate_kbps = 15000;
+        abrConfig.downscale_threshold_kbps = 2000;
+        if (relay) abrConfig.upscale_threshold_kbps = 4000;
         WanAbrController abr(abrConfig);
         std::shared_ptr<IChannel> mediaChannel;
         {
@@ -521,6 +539,11 @@ private:
             mediaChannel = media_;
         }
         auto nextAbrCheck = HostIdleScheduler::Clock::now() + abr.sampleInterval();
+        auto throughputStart = HostIdleScheduler::Clock::now();
+        std::uint64_t encodedBits{};
+        std::optional<double> actualBps;
+        auto nextDynamicFrame = HostIdleScheduler::Clock::time_point{};
+        bool pendingFrame{};
         std::optional<RawVideoFrame> retained;
         std::optional<std::int64_t> lastPts;
         std::unique_ptr<Encoder> encoder;
@@ -528,6 +551,7 @@ private:
         bool hardware{};
         int width{};
         int height{};
+        int encoderFps{};
         auto format = PixelFormat::BGRA;
         auto matrix = ColorMatrix::Unknown;
         auto metricsStart = HostIdleScheduler::Clock::now();
@@ -554,6 +578,7 @@ private:
                                !current || settingsDirty_;
                     };
                     auto deadline = retained ? idle.nextDeadline() : std::nullopt;
+                    if (pendingFrame && (!deadline || nextDynamicFrame < *deadline)) deadline = nextDynamicFrame;
                     if (wanMode && (!deadline || nextAbrCheck < *deadline)) {
                         deadline = nextAbrCheck;
                     }
@@ -570,10 +595,23 @@ private:
                     activity = std::exchange(activity_, false);
                     raw = std::exchange(latest_, std::nullopt);
                 }
+                int effectiveFps = requested.fps;
                 if (wanMode) {
+                    abr.setQualityMode(requested.quality, requested.fps);
+                    abr.setMaxBitrateKbps(std::clamp(requested.bitrate, relay ? 3000 : 4000, relay ? 25000 : 30000));
                     const auto abrNow = HostIdleScheduler::Clock::now();
+                    if (abrNow - throughputStart >= 1s) {
+                        actualBps = static_cast<double>(encodedBits) /
+                                    std::chrono::duration<double>(abrNow - throughputStart).count();
+                        throughputStart = abrNow;
+                        encodedBits = 0;
+                    }
                     if (mediaChannel && abrNow >= nextAbrCheck) {
-                        const auto decision = abr.sample(mediaChannel->metrics());
+                        const auto transport = mediaChannel->metrics();
+                        const bool queueDrained = transport.queued_bytes <= transport.max_queued_bytes / 8;
+                        const bool appLimited = queueDrained && (idle.isIdle() ||
+                            (actualBps && *actualBps < abr.targetBitrateKbps() * 450.0));
+                        const auto decision = abr.sample(transport, appLimited);
                         nextAbrCheck = abrNow + abr.sampleInterval();
                         if (diagnostics_ && (decision.bitrate_changed || decision.resolution_changed)) {
                             spdlog::info("WAN ABR update bitrate={} kbps (target={} kbps, coarse={}) max={}x{} base_rtt={:.1f} ms",
@@ -582,6 +620,7 @@ private:
                         }
                     }
                     requested.bitrate = abr.bitrateKbps();
+                    effectiveFps = std::min(requested.fps, abr.recommendedMaxFps());
                     if (abr.isDownscaled()) {
                         if (requested.maxWidth == 0 || requested.maxWidth > 1920) {
                             requested.maxWidth = 1920;
@@ -614,6 +653,12 @@ private:
                         });
                         raw.reset();
                         retained.reset();
+                        pendingFrame = false;
+                        nextDynamicFrame = {};
+                        current = requested;
+                        encoder.reset();
+                        idle.reset();
+                    } else if (encoder && encoderFps != effectiveFps) {
                         current = requested;
                         encoder.reset();
                         idle.reset();
@@ -634,31 +679,30 @@ private:
                         }
                     } else {
                         current = requested;
-                        encoder.reset();
-                        idle.reset();
                     }
                 }
-                const bool captured = raw.has_value();
                 if (raw) {
                     retained = std::move(raw);
+                    pendingFrame = true;
                 }
                 if (!retained) {
                     continue;
                 }
                 auto& frame = *retained;
                 const bool native = static_cast<bool>(frame.vaapi_nv12);
-                if (!encoder || hardware != native || width != frame.width || height != frame.height || format != frame.format || matrix != frame.color_matrix) {
+                if (!encoder || hardware != native || width != frame.width || height != frame.height || format != frame.format || matrix != frame.color_matrix || encoderFps != effectiveFps) {
                     hardware = native;
                     width = frame.width;
                     height = frame.height;
                     format = frame.format;
                     matrix = frame.color_matrix;
+                    encoderFps = effectiveFps;
                     idle.reset();
                     const auto [streamWidth, streamHeight] =
                         computeStreamResolution(width, height, current->maxWidth, current->maxHeight);
                     try {
                         encoder = std::make_unique<Encoder>(EncoderConfig{
-                            streamWidth, streamHeight, current->fps, current->bitrate, format, matrix, width, height, wanMode},
+                            streamWidth, streamHeight, effectiveFps, current->bitrate, format, matrix, width, height, wanMode},
                             native ? &frame : nullptr);
                         if (wanMode) {
                             abr.setCoarseMode(!encoder->supportsLiveBitrateUpdate());
@@ -680,17 +724,18 @@ private:
                 }
                 const bool force = needIdr_.exchange(false);
                 const auto now = HostIdleScheduler::Clock::now();
-                if (activity) {
-                    idle.noteActivity(now);
-                }
+                const bool waking = activity && idle.isIdle();
+                if (activity) idle.noteActivity(now);
                 const auto deadline = idle.nextDeadline();
-                if (!captured && !force && (!deadline || now < *deadline)) {
-                    continue;
-                }
-                const auto action = idle.consider(frame, force, now, captured);
-                if (action == IdleFrameAction::Skip) {
-                    continue;
-                }
+                const bool idleDeadlineDue = deadline && now >= *deadline;
+                if (!pendingFrame && !force && !idleDeadlineDue) continue;
+                if (effectiveFps < requested.fps && pendingFrame && !force && !waking &&
+                    !idleDeadlineDue && !idle.isIdle() && now < nextDynamicFrame) continue;
+
+                const auto action = idle.consider(frame, force, now, pendingFrame);
+                pendingFrame = false;
+                if (action == IdleFrameAction::Skip) continue;
+                nextDynamicFrame = now + std::chrono::microseconds{1'000'000 / effectiveFps};
                 const auto capturePts = frame.pts_us;
                 if (lastPts && frame.pts_us <= *lastPts) {
                     frame.pts_us = *lastPts + 1;
@@ -731,6 +776,7 @@ private:
                     }
                 }
                 for (auto& output : packets) {
+                    if (wanMode) encodedBits += static_cast<std::uint64_t>(output.data.size()) * 8;
                     std::unique_lock lock(stateMutex_);
                     ready_.wait(lock, [this] { return stopped_ || mediaOutstanding_ < 2; });
                     if (stopped_) {
@@ -1158,6 +1204,7 @@ struct SessionHost::Impl {
     IDragDropBackend* dragBackend{};
     std::function<void(bool)> onInputPaused;
     bool waylandPasteFallback{true};
+    bool waylandReverseCapture{true};
     std::weak_ptr<OfficeChannels> activeOffice;
     mutable std::mutex lifecycle;
     std::mutex stateMutex;
@@ -1252,13 +1299,27 @@ void SessionHost::setDragDropBackend(IDragDropBackend* backend, std::function<vo
     std::lock_guard lock(impl_->stateMutex);
     impl_->dragBackend = backend;
     impl_->onInputPaused = std::move(onInputPaused);
-    if (backend) backend->setWaylandPasteFallback(impl_->officeOptions.clipboard, impl_->waylandPasteFallback);
+    if (backend) {
+        backend->setWaylandPasteFallback(impl_->officeOptions.clipboard, impl_->waylandPasteFallback);
+        backend->setWaylandReverseCapture(impl_->waylandReverseCapture);
+    }
 }
 
 void SessionHost::setWaylandPasteFallback(bool enabled) {
     std::lock_guard lock(impl_->stateMutex);
     impl_->waylandPasteFallback = enabled;
     if (impl_->dragBackend) impl_->dragBackend->setWaylandPasteFallback(impl_->officeOptions.clipboard, enabled);
+}
+
+void SessionHost::setWaylandReverseCapture(bool enabled) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->waylandReverseCapture = enabled;
+    if (impl_->dragBackend) impl_->dragBackend->setWaylandReverseCapture(enabled);
+}
+
+bool SessionHost::hasActiveSession() const {
+    const auto office = impl_->office();
+    return office && office->hasBulk();
 }
 
 void SessionHost::setOpenDropDirectory(std::function<void(std::filesystem::path)> open) {

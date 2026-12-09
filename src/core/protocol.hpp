@@ -3,9 +3,14 @@
 #include "core/types.hpp"
 
 #include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -22,6 +27,7 @@ enum class MsgType : std::uint16_t {
     VideoFrame = 0x0020, RequestIdr = 0x0021, SelectDisplay = 0x0022,
     MouseEvent = 0x0030, KeyEvent = 0x0031, CursorShape = 0x0032, ClipboardSync = 0x0040,
     FileOffer = 0x0050, FileAccept = 0x0051, FileChunk = 0x0052, FileComplete = 0x0053,
+    FileListRequest = 0x0054, FileListResponse = 0x0055, FileDownloadRequest = 0x0056,
     DragEnter = 0x0060, DragMove = 0x0061, DragLeave = 0x0062, DragDrop = 0x0063,
     DragFeedback = 0x0064, DragReverseProbe = 0x0065, DragReverseOffer = 0x0066, DragPullRequest = 0x0067,
     DragTargetHint = 0x0068
@@ -55,6 +61,12 @@ nlohmann::json decodeJson(const Packet& packet);
 inline constexpr std::size_t dragPayloadLimit = 16 * 1024;
 inline constexpr std::size_t dragFileLimit = 64;
 
+inline constexpr std::size_t remoteFilePayloadLimit = 256 * 1024;
+inline constexpr std::size_t remoteFileListLimit = 500;
+constexpr bool isRemoteFileMessage(MsgType type) {
+    return type >= MsgType::FileListRequest && type <= MsgType::FileDownloadRequest;
+}
+
 constexpr bool isDragMessage(MsgType type) {
     return type >= MsgType::DragEnter && type <= MsgType::DragTargetHint;
 }
@@ -67,10 +79,47 @@ struct OfficeCapabilities {
     bool file_clipboard{};
     DndBackend backend{};
     bool target_hint{};
+    bool remote_file_pull{};
 };
 
 void writeOfficeCapabilities(nlohmann::json& handshake, OfficeCapabilities caps);
 OfficeCapabilities readOfficeCapabilities(const nlohmann::json& handshake);
+
+struct RemoteFileEntry {
+    std::string name;
+    std::string path;
+    bool is_dir{};
+    std::uint64_t size{};
+    std::int64_t mtime_sec{};
+    bool operator==(const RemoteFileEntry&) const = default;
+};
+
+struct FileListRequest {
+    std::string req_id;
+    std::string path;
+    bool operator==(const FileListRequest&) const = default;
+};
+
+struct FileListResponse {
+    std::string req_id;
+    bool ok{};
+    std::string current_path;
+    std::string parent_path;
+    std::vector<RemoteFileEntry> entries;
+    bool truncated{};
+    std::string error;
+    bool operator==(const FileListResponse&) const = default;
+};
+
+struct FileDownloadRequest {
+    std::string req_id;
+    std::vector<std::string> paths;
+    bool operator==(const FileDownloadRequest&) const = default;
+};
+
+using RemoteFileMessage = std::variant<FileListRequest, FileListResponse, FileDownloadRequest>;
+Packet encodeRemoteFileMessage(const RemoteFileMessage& message);
+RemoteFileMessage decodeRemoteFileMessage(const Packet& packet);
 
 struct DragPosition {
     std::uint32_t display_id{};
@@ -118,6 +167,8 @@ struct DragFeedback {
     std::string reason;
     bool operator==(const DragFeedback&) const = default;
 };
+inline constexpr auto reverseDragProbeTimeout = std::chrono::milliseconds{1200};
+
 struct DragReverseProbe {
     std::string drag_id;
     DragPosition position;

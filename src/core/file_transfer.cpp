@@ -6,18 +6,26 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <exception>
+#include <filesystem>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -283,6 +291,7 @@ struct Transfer {
     Digest digest;
     TransferPurpose purpose{};
     std::string drag_id;
+    bool incoming{};
 };
 
 struct Incoming {
@@ -408,9 +417,9 @@ std::string sanitizeFilename(std::string_view filename) {
 
 struct FileTransferManager::Impl {
     Impl(std::filesystem::path path, SendPacket transport, ProgressCallback progress,
-         DestinationResolver resolver, OfferValidator validator)
+         DestinationResolver resolver, OfferValidator validator, DefaultDestinationResolver defaultResolver)
         : directory(std::move(path)), send(std::move(transport)), callback(std::move(progress)),
-          destination(std::move(resolver)), validate(std::move(validator)) {
+          destination(std::move(resolver)), validate(std::move(validator)), defaultDestination(std::move(defaultResolver)) {
         if (directory.empty() || !send) {
             throw std::invalid_argument("File transfer requires a download directory and Bulk transport");
         }
@@ -428,7 +437,7 @@ struct FileTransferManager::Impl {
         transfer.last_reported_state = state;
         const auto seconds = std::chrono::duration<double>(now - transfer.started).count();
         const auto speed = seconds > 0 ? static_cast<double>(transfer.progressed) / seconds / 1'000'000.0 : 0;
-        report({std::move(id), transfer.filename, transfer.progressed, transfer.total, speed, state, std::move(detail), transfer.purpose, transfer.drag_id});
+        report({std::move(id), transfer.filename, transfer.progressed, transfer.total, speed, state, std::move(detail), transfer.purpose, transfer.drag_id, transfer.incoming});
     }
 
     void report(FileTransferProgress progress) const noexcept {
@@ -575,7 +584,7 @@ struct FileTransferManager::Impl {
         } catch (const std::exception& failure) {
             outgoing.erase(id);
             report({id, std::move(friendlyName), 0, 0, 0, FileTransferState::Failed, failure.what(),
-                    request.purpose, request.drag_id});
+                    request.purpose, request.drag_id, false, false});
         }
     }
 
@@ -584,24 +593,22 @@ struct FileTransferManager::Impl {
         if (incoming.contains(id) || outgoing.contains(id)) {
             return;
         }
-        if (offer.purpose == TransferPurpose::Default && atCapacity(incoming, offer.purpose)) {
-            queueSignal(acceptPacket(id, false, 0, "Too many incoming file transfers"));
-            return;
-        }
         auto filename = sanitizeFilename(offer.filename);
         try {
             if (offer.purpose != TransferPurpose::Default && (!destination || (validate && !validate(offer)))) {
                 throw std::runtime_error("Unsolicited staged transfer");
             }
-            if (offer.purpose != TransferPurpose::Default && atCapacity(incoming, offer.purpose)) {
+            const auto target = offer.purpose == TransferPurpose::Default
+                ? (defaultDestination ? defaultDestination(offer) : directory)
+                : destination(offer.purpose, offer.drag_id);
+            if (atCapacity(incoming, offer.purpose)) {
                 throw std::runtime_error("Too many incoming file transfers");
             }
-            const auto target = offer.purpose == TransferPurpose::Default ? directory
-                : destination(offer.purpose, offer.drag_id);
             if (target.empty()) {
                 throw std::runtime_error("No staging destination");
             }
             auto position = incoming.try_emplace(id, target, filename, offer.size).first;
+            position->second.transfer.incoming = true;
             position->second.transfer.purpose = offer.purpose;
             position->second.transfer.drag_id = offer.drag_id;
             queueSignal(acceptPacket(id, true, 0));
@@ -610,7 +617,7 @@ struct FileTransferManager::Impl {
             incoming.erase(id);
             queueSignal(acceptPacket(id, false, 0, "Could not open destination file"));
             report({id, std::move(filename), 0, offer.size, 0, FileTransferState::Failed, failure.what(),
-                    offer.purpose, offer.drag_id});
+                    offer.purpose, offer.drag_id, true});
         }
     }
 
@@ -707,10 +714,14 @@ struct FileTransferManager::Impl {
             auto finished = incoming.extract(it);
             auto& item = finished.mapped().transfer;
             // Partial file is destroyed before notifying the caller.
-            FileTransferProgress progress{id, item.filename, item.progressed, item.total, 0, state, reason, item.purpose, item.drag_id};
+            FileTransferProgress progress{id, item.filename, item.progressed, item.total, 0, state, reason, item.purpose, item.drag_id, true};
             finished = {};
             report(std::move(progress));
             found = true;
+        } else if (const auto queued = std::ranges::find(deferredStarts, id, &Start::id); queued != deferredStarts.end()) {
+            report({id, sanitizeFilename(queued->request.filename), 0, 0, 0, state, reason,
+                    queued->request.purpose, queued->request.drag_id});
+            deferredStarts.erase(queued);
         } else if (const auto out = outgoing.find(id); out != outgoing.end()) {
             publish(id, out->second.transfer, state, reason);
             outgoing.erase(out);
@@ -823,13 +834,23 @@ struct FileTransferManager::Impl {
         try {
             auto nextExpiry = Clock::now();
             while (!isStopping()) {
+                while (!deferredStarts.empty() && !atCapacity(outgoing, TransferPurpose::Default)) {
+                    auto request = std::move(deferredStarts.front());
+                    deferredStarts.pop_front();
+                    start(request);
+                }
                 for (int i = 0; i < 32; ++i) {
                     auto command = takeCommand();
                     if (!command) {
                         break;
                     }
                     if (auto* request = std::get_if<Start>(&*command)) {
-                        start(*request);
+                        if (request->request.purpose == TransferPurpose::Default &&
+                            atCapacity(outgoing, TransferPurpose::Default) && deferredStarts.size() < maxCommands) {
+                            deferredStarts.push_back(std::move(*request));
+                        } else {
+                            start(*request);
+                        }
                     } else if (auto* stop = std::get_if<Cancel>(&*command)) {
                         fail(stop->id, FileTransferState::Cancelled, "Cancelled locally", true);
                     } else {
@@ -872,6 +893,10 @@ struct FileTransferManager::Impl {
                 const auto id = outgoing.begin()->first;
                 fail(id, FileTransferState::Cancelled, reason, false);
             }
+            while (!deferredStarts.empty()) {
+                const auto id = deferredStarts.front().id;
+                fail(id, FileTransferState::Cancelled, reason, false);
+            }
             for (const auto& command : remaining) {
                 if (const auto* start = std::get_if<Start>(&command)) {
                     report({start->id, sanitizeFilename(start->request.filename), 0, 0, 0, FileTransferState::Cancelled,
@@ -889,9 +914,11 @@ struct FileTransferManager::Impl {
     ProgressCallback callback;
     DestinationResolver destination;
     OfferValidator validate;
+    DefaultDestinationResolver defaultDestination;
     std::map<std::string, Incoming> incoming;
     std::map<std::string, Outgoing> outgoing;
     std::deque<Packet> signals;
+    std::deque<Start> deferredStarts;
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<Command> commands;
@@ -904,9 +931,9 @@ struct FileTransferManager::Impl {
 
 FileTransferManager::FileTransferManager(std::filesystem::path download_directory, SendPacket send,
                                          ProgressCallback progress, DestinationResolver destination,
-                                         OfferValidator validate)
+                                         OfferValidator validate, DefaultDestinationResolver defaultDestination)
     : impl_(std::make_unique<Impl>(std::move(download_directory), std::move(send), std::move(progress),
-                                  std::move(destination), std::move(validate))) {}
+                                  std::move(destination), std::move(validate), std::move(defaultDestination))) {}
 FileTransferManager::~FileTransferManager() { close(); }
 
 std::string FileTransferManager::sendFile(const std::filesystem::path& source, std::string filename) {

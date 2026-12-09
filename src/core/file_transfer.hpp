@@ -2,9 +2,13 @@
 
 #include "core/protocol.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace lanremote {
 
@@ -44,6 +48,8 @@ struct FileTransferProgress {
     std::string saved_path_or_error;
     TransferPurpose purpose{TransferPurpose::Default};
     std::string drag_id{};
+    bool incoming{false};
+    bool offered{true};
 };
 
 std::string sanitizeFilename(std::string_view filename);
@@ -55,10 +61,12 @@ public:
     using ProgressCallback = std::function<void(FileTransferProgress)>;
 
     using DestinationResolver = std::function<std::filesystem::path(TransferPurpose, std::string_view)>;
+    using DefaultDestinationResolver = std::function<std::filesystem::path(const FileOffer&)>;
     using OfferValidator = std::function<bool(const FileOffer&)>;
 
     FileTransferManager(std::filesystem::path download_directory, SendPacket send, ProgressCallback progress = {},
-                        DestinationResolver destination = {}, OfferValidator validate = {});
+                        DestinationResolver destination = {}, OfferValidator validate = {},
+                        DefaultDestinationResolver default_destination = {});
     ~FileTransferManager();
 
     // Returns the transfer ID synchronously. File IO and progress callbacks run on the transfer worker.

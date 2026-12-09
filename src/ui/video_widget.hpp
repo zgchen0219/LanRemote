@@ -15,11 +15,15 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
+#include <vector>
 
 class QOpenGLShaderProgram;
 class QDragEnterEvent;
@@ -111,6 +115,7 @@ private:
     PixelFormat texture_format_{};
     bool pending_upload_{};
     bool gl_ready_{};
+    bool nearest_luma_{};
     std::uint32_t display_id_{};
     std::set<MouseButton> pressed_buttons_;
     std::set<std::uint16_t> pressed_keys_;

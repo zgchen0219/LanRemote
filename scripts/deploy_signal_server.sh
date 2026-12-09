@@ -4,6 +4,8 @@ set -euo pipefail
 REPO="${LANREMOTE_REPO:-zgchen0219/LanRemote}"
 TAG="latest"
 PUBLIC_IP=""
+RELAY_KBPS=""
+RELAY_MAX_SESSIONS=""
 FROM_SOURCE=0
 VERIFY_SHA=1
 CONF_DIR="/etc/lanremote"
@@ -11,6 +13,8 @@ CONF_FILE="$CONF_DIR/deploy.conf"
 PSK_FILE="$CONF_DIR/signal.psk"
 BIN_PATH="/usr/local/bin/lanremote-signal"
 SERVICE_PATH="/etc/systemd/system/lanremote-signal.service"
+DROP_IN_DIR="${SERVICE_PATH}.d"
+DROP_IN_PATH="$DROP_IN_DIR/override.conf"
 
 usage() {
     cat <<EOF
@@ -21,6 +25,8 @@ LanRemote 信令服务器一键部署 / GitHub 拉取更新脚本（Linux x86_64
 
 选项:
   --public-ip <IP>         首次部署必填：当前服务器的公网 IP（本机保存在 /etc/lanremote/deploy.conf，绝不入库）
+  --relay-kbps <kbps>      中继总限速（0..1000000，0 关闭中继，默认由服务单元提供）
+  --relay-max-sessions <n> 最大中继会话数（1..16，默认由服务单元提供）
   --version, -v <tag>      从 GitHub Release 拉取指定版本（默认 latest）
   --repo, -r <owner/name>  GitHub 仓库（默认 zgchen0219/LanRemote）
   --from-source            改用当前仓库 server/ 源码单核低优先级编译（默认直接拉取 GitHub 预编译二进制）
@@ -34,19 +40,21 @@ LanRemote 信令服务器一键部署 / GitHub 拉取更新脚本（Linux x86_64
 EOF
 }
 
+fail() { printf 'lanremote-signal 部署失败: %s\n' "$*" >&2; exit 1; }
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --public-ip) PUBLIC_IP="$2"; shift 2 ;;
-        --version|-v) TAG="$2"; shift 2 ;;
-        --repo|-r) REPO="$2"; shift 2 ;;
+        --public-ip) [[ -n "${2:-}" ]] || fail "$1 缺少参数。"; PUBLIC_IP="$2"; shift 2 ;;
+        --relay-kbps) [[ -n "${2:-}" ]] || fail "$1 缺少参数。"; RELAY_KBPS="$2"; shift 2 ;;
+        --relay-max-sessions) [[ -n "${2:-}" ]] || fail "$1 缺少参数。"; RELAY_MAX_SESSIONS="$2"; shift 2 ;;
+        --version|-v) [[ -n "${2:-}" ]] || fail "$1 缺少参数。"; TAG="$2"; shift 2 ;;
+        --repo|-r) [[ -n "${2:-}" ]] || fail "$1 缺少参数。"; REPO="$2"; shift 2 ;;
         --from-source) FROM_SOURCE=1; shift ;;
         --no-verify) VERIFY_SHA=0; shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf '未知参数: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-
-fail() { printf 'lanremote-signal 部署失败: %s\n' "$*" >&2; exit 1; }
 
 [[ "$(uname -s)" == "Linux" ]] || fail "此脚本仅用于 Linux 服务器。"
 [[ $EUID -eq 0 ]] || fail "请使用 sudo 或 root 运行此脚本。"
@@ -59,6 +67,20 @@ if [[ -f "$CONF_FILE" && ! -L "$CONF_FILE" ]]; then
     if [[ -z "$PUBLIC_IP" && -n "${LANREMOTE_SIGNAL_PUBLIC_IP:-}" ]]; then
         PUBLIC_IP="$LANREMOTE_SIGNAL_PUBLIC_IP"
     fi
+    RELAY_KBPS="${RELAY_KBPS:-${LANREMOTE_SIGNAL_RELAY_KBPS:-}}"
+    RELAY_MAX_SESSIONS="${RELAY_MAX_SESSIONS:-${LANREMOTE_SIGNAL_RELAY_MAX_SESSIONS:-}}"
+fi
+
+if [[ -n "$RELAY_KBPS" ]]; then
+    [[ "$RELAY_KBPS" =~ ^[0-9]{1,7}$ ]] && (( 10#$RELAY_KBPS <= 1000000 )) ||
+        fail "--relay-kbps 必须是 0 到 1000000 的整数。"
+    RELAY_KBPS=$((10#$RELAY_KBPS))
+fi
+if [[ -n "$RELAY_MAX_SESSIONS" ]]; then
+    [[ "$RELAY_MAX_SESSIONS" =~ ^[0-9]{1,2}$ ]] &&
+        (( 10#$RELAY_MAX_SESSIONS >= 1 && 10#$RELAY_MAX_SESSIONS <= 16 )) ||
+        fail "--relay-max-sessions 必须是 1 到 16 的整数。"
+    RELAY_MAX_SESSIONS=$((10#$RELAY_MAX_SESSIONS))
 fi
 
 # 首次部署强制输入公网 IP（绝不硬编码任何服务器 IP）
@@ -206,6 +228,24 @@ else
     new_service="$workdir/lanremote-signal.service"
 fi
 
+# 保留发布单元里的其余启动参数，只有显式配置的中继参数才需要覆盖。
+relay_exec_start=$(sed -n 's/^ExecStart=//p' "$new_service")
+[[ -n "$relay_exec_start" && "$relay_exec_start" != *$'\n'* ]] || fail "信令服务单元缺少唯一的 ExecStart。"
+if [[ -n "$RELAY_KBPS" ]]; then
+    if [[ "$relay_exec_start" =~ [[:space:]]--relay-kbps[[:space:]]+[0-9]+ ]]; then
+        relay_exec_start=$(sed -E "s/ --relay-kbps +[0-9]+/ --relay-kbps $RELAY_KBPS/" <<< "$relay_exec_start")
+    else
+        relay_exec_start+=" --relay-kbps $RELAY_KBPS"
+    fi
+fi
+if [[ -n "$RELAY_MAX_SESSIONS" ]]; then
+    if [[ "$relay_exec_start" =~ [[:space:]]--relay-max-sessions[[:space:]]+[0-9]+ ]]; then
+        relay_exec_start=$(sed -E "s/ --relay-max-sessions +[0-9]+/ --relay-max-sessions $RELAY_MAX_SESSIONS/" <<< "$relay_exec_start")
+    else
+        relay_exec_start+=" --relay-max-sessions $RELAY_MAX_SESSIONS"
+    fi
+fi
+
 # 创建 0700 目录与 0600 密钥（严格 32 字节原始二进制；若已存在则绝不覆盖）
 install -d -m 0700 "$CONF_DIR"
 if [[ ! -f "$PSK_FILE" ]]; then
@@ -222,10 +262,12 @@ fi
 
 # 保存本机部署参数（0600，仅留在本机）
 umask 077
-cat > "$CONF_FILE.tmp" <<EOF
-LANREMOTE_SIGNAL_PUBLIC_IP="${PUBLIC_IP}"
-LANREMOTE_REPO="${REPO}"
-EOF
+{
+    printf 'LANREMOTE_SIGNAL_PUBLIC_IP=%q\n' "$PUBLIC_IP"
+    printf 'LANREMOTE_REPO=%q\n' "$REPO"
+    if [[ -n "$RELAY_KBPS" ]]; then printf 'LANREMOTE_SIGNAL_RELAY_KBPS=%s\n' "$RELAY_KBPS"; fi
+    if [[ -n "$RELAY_MAX_SESSIONS" ]]; then printf 'LANREMOTE_SIGNAL_RELAY_MAX_SESSIONS=%s\n' "$RELAY_MAX_SESSIONS"; fi
+} > "$CONF_FILE.tmp"
 chmod 0600 "$CONF_FILE.tmp"
 mv "$CONF_FILE.tmp" "$CONF_FILE"
 
@@ -233,6 +275,21 @@ mv "$CONF_FILE.tmp" "$CONF_FILE"
 install -m 0755 "$new_bin" "$BIN_PATH.new"
 mv -f "$BIN_PATH.new" "$BIN_PATH"
 install -m 0644 "$new_service" "$SERVICE_PATH"
+if [[ -n "$RELAY_KBPS" || -n "$RELAY_MAX_SESSIONS" ]]; then
+    install -d -m 0755 "$DROP_IN_DIR"
+    drop_in_tmp=$(mktemp "$DROP_IN_DIR/.lanremote-override.XXXXXX")
+    if [[ -f "$DROP_IN_PATH" ]]; then
+        awk '
+            /^# BEGIN LANREMOTE RELAY$/ { managed = 1; next }
+            /^# END LANREMOTE RELAY$/ { managed = 0; next }
+            !managed { print }
+        ' "$DROP_IN_PATH" > "$drop_in_tmp"
+    fi
+    printf '%s\n' '# BEGIN LANREMOTE RELAY' '[Service]' 'ExecStart=' "ExecStart=$relay_exec_start" \
+        '# END LANREMOTE RELAY' >> "$drop_in_tmp"
+    chmod 0644 "$drop_in_tmp"
+    mv -f "$drop_in_tmp" "$DROP_IN_PATH"
+fi
 
 systemd-analyze verify "$SERVICE_PATH" >/dev/null 2>&1 || true
 systemctl daemon-reload
@@ -245,7 +302,13 @@ systemctl is-active --quiet lanremote-signal.service || fail "lanremote-signal.s
 printf '\n=== 部署 / 更新完成 ===\n'
 printf '服务器公网 IP : %s\n' "$PUBLIC_IP"
 printf '监听 UDP 端口 : 17891（信令主端口）, 17892（NAT 探测辅端口）\n'
-printf '资源硬上限    : MemoryMax=24M / CPUQuota=20%% / Nice=19（优先 P2P 直连，仅打洞失败时启加密中继限速 8 Mbps）\n'
+printf '资源硬上限    : MemoryMax=24M / CPUQuota=%s / Nice=19\n' "$(sed -n 's/^CPUQuota=//p' "$new_service")"
+if [[ "$relay_exec_start" =~ [[:space:]]--relay-kbps[[:space:]]+([0-9]+) ]]; then
+    printf '中继总限速    : %s kbps（0 表示禁用）\n' "${BASH_REMATCH[1]}"
+fi
+if [[ "$relay_exec_start" =~ [[:space:]]--relay-max-sessions[[:space:]]+([0-9]+) ]]; then
+    printf '中继并发上限  : %s 路\n' "${BASH_REMATCH[1]}"
+fi
 systemctl show -p ActiveState -p MainPID -p MemoryCurrent -p MemoryMax lanremote-signal.service
 printf '\n请确保云服务器安全组/防火墙已放行入方向 UDP 17891 与 17892。\n'
 printf '客户端「公网信令设置」填写：\n'

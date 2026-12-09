@@ -1,14 +1,18 @@
 #pragma once
 
 #include "core/protocol.hpp"
+#include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QRectF>
 #include <QStringList>
 
-#include <functional>
-#include <optional>
 
 class QComboBox;
 class QAction;
@@ -24,6 +28,7 @@ struct FileTransferProgress;
 class FileTransferPanel;
 class SessionViewer;
 class VideoWidget;
+class RemoteFilesDialog;
 
 class ViewerWindow final : public QMainWindow {
 public:
@@ -36,6 +41,9 @@ public:
     void setStats(const ViewerStats& stats);
     void setReconnecting(bool active, const QString& message = {});
     void setTransferProgress(const FileTransferProgress& progress);
+    void setRemoteFileList(const FileListResponse& response);
+    void showClipboardFilesSynced(std::size_t count);
+    void showClipboardFilesTooLarge();
     void setDragTargetHint(const DragTargetHint& hint);
     void setDragFeedback(const DragFeedback& feedback);
     void handleReverseOffer(const DragReverseOffer& offer);
@@ -58,6 +66,7 @@ private:
     VideoWidget* video_{};
     QComboBox* displays_{};
     QComboBox* bitrate_{};
+    QComboBox* quality_{};
     QComboBox* resolution_{};
     QAction* cursor_action_{};
     bool cursor_offload_{};
@@ -66,6 +75,7 @@ private:
     QWidget* reconnecting_bar_{};
     QLabel* reconnecting_label_{};
     FileTransferPanel* transfers_{};
+    QPointer<RemoteFilesDialog> remote_files_dialog_;
     std::string pending_target_drop_;
     DragPosition pending_drop_position_;
     std::optional<QRectF> pending_drop_bounds_;

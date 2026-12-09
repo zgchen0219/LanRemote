@@ -245,7 +245,9 @@ QT_QPA_PLATFORM=offscreen ctest --test-dir build-x11 --output-on-failure
 
 ## 三、Linux 云服务器：自建公网信令与加密中继服务端完整部署
 
-服务端 `lanremote-signal` 负责节点注册、撮合与 NAT 探测；**局域网与 P2P 直连成功时 0 流量经过服务器**，仅当双端对称 NAT 或严苛防火墙导致 P2P 打洞失败时，才自动在**同一个 UDP `17891` 端口**启用端到端 QUIC 加密中继兜底（服务器看不到任何明文内容）。服务由 systemd 隔离为 `MemoryMax=24M / CPUQuota=20% / Nice=19`，默认总中继限速 `8 Mbps`、最多 `4` 路并发（可在 `lanremote-signal.service` 调整 `--relay-kbps` 与 `--relay-max-sessions`，设为 `--relay-kbps 0` 可关闭中继），部署脚本不会修改系统 UFW 或干扰同机其他业务。
+服务端 `lanremote-signal` 负责节点注册、撮合与 NAT 探测；**局域网与 P2P 直连成功时 0 流量经过服务器**，仅当双端对称 NAT 或严苛防火墙导致 P2P 打洞失败时，才自动在**同一个 UDP `17891` 端口**启用端到端 QUIC 加密中继兜底（服务器看不到任何明文内容）。服务由 systemd 隔离为 `MemoryMax=24M / CPUQuota=30% / Nice=19`，默认总中继限速 `24 Mbps`、最多 `4` 路并发。部署脚本接受 `--relay-kbps` 与 `--relay-max-sessions`，并在后续更新时保留自定义值。设为 `--relay-kbps 0` 可关闭中继，部署脚本不会修改系统 UFW 或干扰同机其他业务。
+
+服务器峰值带宽约 200 Mbps 且可持续负载充足时，可从 `24000` 到 `30000` kbps 起步。带宽为 3～5 Mbps 时，可从 `2000` 到 `3500` kbps 起步，并考虑将中继并发限制为 1 路。限速是所有中继会话共享的总预算。[中继部署与升级说明](docs/DEPLOY_GUIDE.md)
 
 ### 步骤 1：放行服务器安全组 / 防火墙端口
 
@@ -271,7 +273,8 @@ curl -fsSLO https://github.com/zgchen0219/LanRemote/releases/latest/download/dep
 chmod +x deploy_signal_server.sh
 
 # 2. 首次部署（必须输入当前服务器的公网 IP，仅以 0600 保存在本机 /etc/lanremote/deploy.conf）
-sudo ./deploy_signal_server.sh --public-ip <YOUR_SERVER_PUBLIC_IP>
+sudo ./deploy_signal_server.sh --public-ip "$SERVER_PUBLIC_IP"
+# 按服务器带宽覆盖中继配置时，可加 --relay-kbps 30000 --relay-max-sessions 4
 
 # 3. 导出 64 位十六进制共享密钥 PSK（文件本身为 32 字节原始二进制，请勿直接 cat）
 sudo od -An -tx1 -v /etc/lanremote/signal.psk | tr -d ' \n'; echo
@@ -300,7 +303,7 @@ sudo systemctl status lanremote-signal.service --no-pager
 sudo ss -ulnp | grep -E '17891|17892'
 sudo journalctl -u lanremote-signal.service -n 50 --no-pager
 
-# 后续直接从 GitHub 拉取升级（自动保留已有 /etc/lanremote/signal.psk 与 deploy.conf）
+# 后续直接从 GitHub 拉取升级（保留已有密钥、地址和中继配置）
 sudo ./deploy_signal_server.sh
 
 # 完全卸载服务端（如需删除密钥与配置，再执行 rm -rf /etc/lanremote）
@@ -390,7 +393,7 @@ lanremote --wan-probe --signal-server <YOUR_SERVER_PUBLIC_IP> --signal-psk-file 
 ### 公网 P2P、仲裁与代理 TUN 直绑绕过
 
 - **连接仲裁（`ConnectionArbiter`）**：在连接框输入局域网 `IP:端口`、公网短 ID（`XXX-XXX-XXXX`）或设备名片（`lanremote://wan/...`）时，同局域网 200ms 优先命中 `LAN-TLS`（零公网信令流量），跨网自动切换为 `picoquic + picotls` 端到端加密的 `WAN-IPv6` / `WAN-IPv4` P2P 直连。
-- **公网自适应码率与断线重连**：公网视频流启用迟滞 ABR（`8000 kbps` 起步、`1500 ~ 14000 kbps`、运行期平滑调码率防 IDR 风暴、1.25x VBV、900ms 静止刷新）与 30 秒内短断线自动重连（保持 Wayland Portal 授权会话不销毁）。
+- **公网自适应码率与断线重连**：公网视频流启用迟滞 ABR。直连从 `10000 kbps` 起步，中继从 `6000 kbps` 起步，均受工具栏码率上限约束；清晰办公模式在弱网下优先降帧率以保留分辨率，并支持 30 秒内短断线自动重连（保持 Wayland Portal 授权会话不销毁）。
 - **单 Socket 直绑物理网卡绕过代理 TUN（默认开启，`--wan-bypass-tun`）**：在 macOS 上通过 `IP_BOUND_IF` / `IPV6_BOUND_IF`，在 Ubuntu Linux ≥ 5.7 上通过 `SO_BINDTODEVICE`（无需 root），仅将 LanRemote 自身公网 UDP Socket 绑定至活跃物理网卡（自动排除 `utun` / `Meta` / `docker` / `198.18.0.0/15`）。本机代理（如 Clash Verge 全局 + TUN）无需关闭或修改路由表，也不影响其他进程；当信令地址为 IP 字面量时不触发系统 DNS 查询，直绑失败时自动安全回退为普通 Socket。
 
 ### X11 与 Wayland 技术细节

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LanRemote VERSION 0.4.2 LANGUAGES C CXX)
+project(LanRemote VERSION 0.4.3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -103,7 +103,7 @@ if(LANREMOTE_BUILD_GUI)
     set(CMAKE_AUTOMOC ON)
     add_library(lanremote_app STATIC
         src/ui/main_window.cpp src/ui/viewer_window.cpp src/ui/video_widget.cpp
-        src/ui/clipboard_qt.cpp src/ui/file_transfer_ui.cpp src/ui/outbound_drag_qt.cpp)
+        src/ui/clipboard_qt.cpp src/ui/file_transfer_ui.cpp src/ui/remote_files_dialog.cpp src/ui/outbound_drag_qt.cpp)
     if(APPLE)
         target_sources(lanremote_app PRIVATE src/ui/outbound_drag_macos.mm)
     endif()

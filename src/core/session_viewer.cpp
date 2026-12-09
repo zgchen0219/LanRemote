@@ -7,12 +7,29 @@
 #include "net/trust_store.hpp"
 #include "net/transport.hpp"
 
-#include <condition_variable>
-#include <cstdlib>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <ratio>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -44,9 +61,10 @@ public:
         }
     }
 
-    void rememberDisplaySelection(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height) {
+    void rememberDisplaySelection(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height,
+                                  std::string_view quality_mode) {
         std::lock_guard lock(mutex_);
-        lastDisplaySelection_ = DisplaySelection{id, bitrate_kbps, max_fps, max_width, max_height};
+        lastDisplaySelection_ = DisplaySelection{id, bitrate_kbps, max_fps, max_width, max_height, std::string(quality_mode)};
     }
 
     void run(const ViewerOptions& options, PreboundChannels bound, std::stop_token stop) {
@@ -426,14 +444,20 @@ private:
                 send(makeJsonPacket(MsgType::SelectDisplay, 0,
                     {{"display_id", selection->id}, {"bitrate_kbps", selection->bitrate_kbps},
                      {"max_fps", selection->max_fps}, {"max_width", selection->max_width},
-                     {"max_height", selection->max_height}}));
+                     {"max_height", selection->max_height}, {"quality_mode", selection->quality_mode}}));
             }
         }
     }
 
     void controlPacket(Packet packet) {
         try {
-            if (isDragMessage(packet.header.type)) {
+            if (packet.header.type == MsgType::FileListResponse) {
+                if (const auto channels = office(); channels && channels->remoteFilePullAvailable()) {
+                    auto response = std::get<FileListResponse>(decodeRemoteFileMessage(packet));
+                    channels->noteRemoteFileResponse(response);
+                    if (callbacks_.onRemoteFileList) callbacks_.onRemoteFileList(std::move(response));
+                }
+            } else if (isDragMessage(packet.header.type)) {
                 if (const auto channels = office()) {
                     channels->receiveDragMessage(packet);
                 }
@@ -511,6 +535,8 @@ private:
         auto intervalStart = Clock::now();
         auto nextPing = intervalStart;
         std::size_t rendered{};
+        int videoWidth{};
+        int videoHeight{};
         const bool diagnostics = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
         std::optional<Clock::time_point> previousFrame;
         std::vector<double> frameIntervals;
@@ -532,7 +558,7 @@ private:
                         stats = ViewerStats{rtt_, static_cast<double>(rendered) / seconds,
                             static_cast<double>(bytesReceived_) * 8.0 / 1000.0 / seconds, backend_, input_backend_,
                             loggedDecoder.empty() ? std::string{} : std::string(loggedDecoder),
-                            transport_kind_, 0.0, remote_app_version_};
+                            transport_kind_, 0.0, remote_app_version_, videoWidth, videoHeight};
                         bytesReceived_ = 0;
                         rendered = 0;
                         intervalStart = now;
@@ -578,6 +604,8 @@ private:
                             }
                             previousFrame = now;
                         }
+                        videoWidth = frame.width;
+                        videoHeight = frame.height;
                         ++rendered;
                         if (callbacks_.onFrame) {
                             callbacks_.onFrame(std::move(frame));
@@ -619,6 +647,7 @@ private:
         int max_fps{};
         int max_width{};
         int max_height{};
+        std::string quality_mode;
     };
 
     const TlsContext& identity_;
@@ -697,6 +726,7 @@ void SessionViewer::connect(ViewerOptions options, PreboundChannels channels) {
     optionsForOffice.on_transfer = impl_->callbacks.onTransferProgress;
     optionsForOffice.drag_callbacks.accept_forward = false;
     optionsForOffice.drag_callbacks.on_target_hint = impl_->callbacks.onDragTargetHint;
+    optionsForOffice.drag_callbacks.on_clipboard_too_large = impl_->callbacks.onClipboardFilesTooLarge;
     optionsForOffice.drag_callbacks.on_message = [callback = impl_->callbacks.onDragFeedback,
                                                   reverse = impl_->callbacks.onReverseOffer](const DragMessage& message) {
         if (const auto* feedback = std::get_if<DragFeedback>(&message); callback && feedback) callback(*feedback);
@@ -747,12 +777,14 @@ void SessionViewer::requestIdr() {
     }
 }
 
-void SessionViewer::selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height) {
+void SessionViewer::selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width, int max_height,
+                                  std::string_view quality_mode) {
+    quality_mode = quality_mode == "smooth" ? "smooth" : "clarity";
     if (const auto state = impl_->connection()) {
-        state->rememberDisplaySelection(id, bitrate_kbps, max_fps, max_width, max_height);
+        state->rememberDisplaySelection(id, bitrate_kbps, max_fps, max_width, max_height, quality_mode);
         state->send(makeJsonPacket(MsgType::SelectDisplay, 0,
             {{"display_id", id}, {"bitrate_kbps", bitrate_kbps}, {"max_fps", max_fps},
-             {"max_width", max_width}, {"max_height", max_height}}));
+             {"max_width", max_width}, {"max_height", max_height}, {"quality_mode", quality_mode}}));
     }
 }
 
@@ -801,6 +833,32 @@ std::string SessionViewer::sendFile(const FileTransferRequest& request) {
         if (const auto office = state->office()) return office->sendFile(request);
     }
     throw std::runtime_error("No active Host session");
+}
+
+bool SessionViewer::peerSupportsRemoteFilePull() const {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office()) return office->remoteFilePullAvailable();
+    }
+    return false;
+}
+
+std::string SessionViewer::requestRemoteFileList(const std::string& path) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->remoteFilePullAvailable()) {
+            FileListRequest request{generateRandomHex(16), path};
+            if (state->send(encodeRemoteFileMessage(request))) return request.req_id;
+        }
+    }
+    return {};
+}
+
+bool SessionViewer::requestRemoteDownload(const std::vector<std::string>& paths, std::filesystem::path directory) {
+    if (const auto state = impl_->connection()) {
+        if (const auto office = state->office(); office && office->remoteFilePullAvailable()) {
+            return office->requestRemoteDownload({generateRandomHex(16), paths}, std::move(directory));
+        }
+    }
+    return false;
 }
 
 bool SessionViewer::peerSupportsDragDrop() const {

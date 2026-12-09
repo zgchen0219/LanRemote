@@ -33,8 +33,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include <system_error>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -59,12 +71,29 @@ uniform sampler2D planeU;
 uniform sampler2D planeV;
 uniform int layoutMode;
 uniform bool bt709;
+uniform bool sharpenLuma;
+
+float sampleLuma() {
+    float center = texture(planeY, uv).r;
+    if (!sharpenLuma) return center;
+    vec2 texel = 1.0 / vec2(textureSize(planeY, 0));
+    float left = texture(planeY, uv - vec2(texel.x, 0.0)).r;
+    float right = texture(planeY, uv + vec2(texel.x, 0.0)).r;
+    float up = texture(planeY, uv - vec2(0.0, texel.y)).r;
+    float down = texture(planeY, uv + vec2(0.0, texel.y)).r;
+    float lo = min(center, min(min(left, right), min(up, down)));
+    float hi = max(center, max(max(left, right), max(up, down)));
+    float contrast = smoothstep(0.02, 0.15, hi - lo);
+    float neighborhood = (left + right + up + down) * 0.25;
+    return clamp(center + contrast * 0.30 * (center - neighborhood), lo, hi);
+}
+
 void main() {
     if (layoutMode == 2) {
         color = vec4(texture(planeY, uv).rgb, 1.0);
         return;
     }
-    float y = (texture(planeY, uv).r - 16.0 / 255.0) * 255.0 / 219.0;
+    float y = (sampleLuma() - 16.0 / 255.0) * 255.0 / 219.0;
     vec2 cbcr = layoutMode == 0
         ? texture(planeU, uv).rg
         : vec2(texture(planeU, uv).r, texture(planeV, uv).r);
@@ -652,6 +681,7 @@ void VideoWidget::initializeGL() {
     program_->release();
     vertices_.release();
 
+    nearest_luma_ = false;
     glGenTextures(static_cast<GLsizei>(textures_.size()), textures_.data());
     // The shader declares three samplers even when some planes are unused.
     const GLubyte neutral = 128;
@@ -746,15 +776,25 @@ void VideoWidget::paintGL() {
     const int framebufferHeight = qRound(height() * dpr);
     const int bottom = framebufferHeight - qRound(rect.bottom() * dpr);
     const int top = framebufferHeight - qRound(rect.top() * dpr);
-    glViewport(left, bottom, right - left, top - bottom);
+    const int viewportW = right - left;
+    const int viewportH = top - bottom;
+    glViewport(left, bottom, viewportW, viewportH);
+    const bool exactPixels = viewportW == texture_width_ && viewportH == texture_height_;
 
     for (std::size_t i = 0; i < textures_.size(); ++i) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(GL_TEXTURE_2D, textures_[i]);
     }
     glActiveTexture(GL_TEXTURE0);
+    if (nearest_luma_ != exactPixels) {
+        const auto filter = exactPixels ? GL_NEAREST : GL_LINEAR;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        nearest_luma_ = exactPixels;
+    }
     QOpenGLVertexArrayObject::Binder binding(&vertex_array_);
     program_->bind();
+    program_->setUniformValue("sharpenLuma", !exactPixels);
     const int mode = frame_->format == PixelFormat::NV12 ? 0 : (frame_->format == PixelFormat::YUV420P ? 1 : 2);
     program_->setUniformValue("layoutMode", mode);
     const bool bt709 = frame_->color_matrix == ColorMatrix::Bt709 ||
@@ -814,7 +854,8 @@ void VideoWidget::trackReverseGesture(const QMouseEvent& event) {
     } else {
         reverse_inside_.reset();
     }
-    if (reverse_distance_ < 12 || QRectF(rect()).contains(point) || video.isEmpty() ||
+    const double margin = dropBackend && dropBackend() == DndBackend::WaylandFallback ? 20.0 : 0.0;
+    if (reverse_distance_ < 12 || QRectF(rect()).adjusted(-margin, -margin, margin, margin).contains(point) || video.isEmpty() ||
         !seamless_drops_ || !canReverseDrag || !canReverseDrag() || !onReverseProbe) return;
     reverse_attempted_ = true;
     flushMouse();
@@ -823,8 +864,8 @@ void VideoWidget::trackReverseGesture(const QMouseEvent& event) {
         std::clamp((point.y() - video.top()) / video.height(), 0.0, 1.0)}};
     if (onReverseProbe(probe)) {
         reverse_probe_id_ = std::move(probe.drag_id);
-        reverse_probe_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
-        reverse_probe_timer_.start(300);
+        reverse_probe_deadline_ = std::chrono::steady_clock::now() + reverseDragProbeTimeout;
+        reverse_probe_timer_.start(reverseDragProbeTimeout);
     }
 }
 

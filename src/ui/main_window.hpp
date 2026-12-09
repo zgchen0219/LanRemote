@@ -7,10 +7,14 @@
 #include <QMainWindow>
 #include <QPointer>
 
+#include <filesystem>
 #include <memory>
 #include <thread>
+#include <vector>
 
 class QCheckBox;
+class QDragEnterEvent;
+class QDropEvent;
 class QLabel;
 class QLineEdit;
 class QMessageBox;
@@ -43,10 +47,13 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private:
     struct ViewerUiState;
 
+    void sendFilesToViewer(const std::vector<std::filesystem::path>& paths);
     void refreshPermission();
     void setupTray();
     void toggleHost(bool enabled);
@@ -97,6 +104,7 @@ private:
     QWidget* proxy_warning_bar_{};
     QLabel* proxy_warning_text_{};
     QLabel* host_state_{};
+    QPushButton* host_send_files_{};
     QLabel* pin_label_{};
     QLabel* port_label_{};
     QLabel* lan_ipv4_label_{};

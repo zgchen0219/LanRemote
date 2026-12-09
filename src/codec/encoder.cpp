@@ -5,7 +5,15 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 extern "C" {
 #include <libavcodec/bsf.h>
@@ -43,15 +51,16 @@ constexpr Backend backends[] = {
 };
 #endif
 
-void setOption(AVCodecContext& context, const char* key, const char* value) {
-    check(av_opt_set(context.priv_data, key, value, 0), key);
+bool setPrivateOption(AVCodecContext& context, const char* key, const char* value) {
+    return context.priv_data && av_opt_find(context.priv_data, key, nullptr, 0, 0) &&
+           av_opt_set(context.priv_data, key, value, 0) >= 0;
 }
 
 void applyRateControl(AVCodecContext& context, std::string_view backendName, int bitrate_kbps, bool wan_mode) {
     context.bit_rate = static_cast<std::int64_t>(bitrate_kbps) * 1000;
     if (backendName != "libopenh264") {
         context.rc_max_rate = wan_mode ? (context.bit_rate * 5 / 4) : (context.bit_rate * 3 / 2);
-        context.rc_buffer_size = static_cast<int>(std::min<std::int64_t>(INT_MAX, context.bit_rate / 2));
+        context.rc_buffer_size = static_cast<int>(std::min<std::int64_t>(INT_MAX, wan_mode ? context.bit_rate * 2 / 3 : context.bit_rate));
     }
 }
 
@@ -59,7 +68,7 @@ bool backendSupportsLiveBitrate(std::string_view backendName) noexcept {
     return backendName == "libx264" || backendName == "h264_nvenc";
 }
 
-Context openBackend(const Backend& backend, const EncoderConfig& config, const AVFrame* native) {
+Context openBackend(const Backend& backend, const EncoderConfig& config, const AVFrame* native, bool quality_options = true) {
     const auto* codec = avcodec_find_encoder_by_name(backend.name);
     if (!codec) {
         throw std::runtime_error("Encoder is unavailable in this FFmpeg build");
@@ -97,31 +106,44 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
             check(av_hwframe_ctx_init(frames.get()), "Initialize VAAPI frame pool");
             context->hw_frames_ctx = frames.release();
             // Older FFmpeg VAAPI encoders already issue and retrieve each picture synchronously.
-            if (av_opt_find(context->priv_data, "async_depth", nullptr, 0, 0)) {
-                setOption(*context, "async_depth", "1");
-            }
+            setPrivateOption(*context, "async_depth", "1");
         }
     }
     const std::string_view name = backend.name;
     if (name == "libx264") {
-        setOption(*context, "preset", "veryfast");
-        setOption(*context, "tune", "zerolatency");
-        setOption(*context, "forced-idr", "1");
+        setPrivateOption(*context, "preset", "veryfast");
+        setPrivateOption(*context, "tune", "zerolatency");
+        setPrivateOption(*context, "forced-idr", "1");
+        setPrivateOption(*context, "profile", "high");
+        setPrivateOption(*context, "aq-mode", "2");
     } else if (name == "h264_videotoolbox") {
-        setOption(*context, "realtime", "1");
-        setOption(*context, "allow_sw", "0");
-        if (av_opt_find(context->priv_data, "prioritize_encoding_speed", nullptr, 0, 0)) {
-            setOption(*context, "prioritize_encoding_speed", "1");
-        }
+        setPrivateOption(*context, "realtime", "1");
+        setPrivateOption(*context, "allow_sw", "0");
+        setPrivateOption(*context, "profile", "high");
     } else if (name == "h264_nvenc") {
-        setOption(*context, "preset", "p1");
-        setOption(*context, "tune", "ull");
-        setOption(*context, "zerolatency", "1");
-        setOption(*context, "forced-idr", "1");
-        setOption(*context, "delay", "0");
+        if (!setPrivateOption(*context, "preset", "p4")) setPrivateOption(*context, "preset", "p1");
+        setPrivateOption(*context, "tune", "ull");
+        setPrivateOption(*context, "zerolatency", "1");
+        setPrivateOption(*context, "forced-idr", "1");
+        setPrivateOption(*context, "delay", "0");
+        setPrivateOption(*context, "profile", "high");
+        if (!setPrivateOption(*context, "spatial_aq", "1")) setPrivateOption(*context, "spatial-aq", "1");
+    } else if (name == "h264_vaapi" && quality_options) {
+        setPrivateOption(*context, "profile", "high");
+        setPrivateOption(*context, "rc_mode", "VBR");
+        if (!setPrivateOption(*context, "compression_level", "2") &&
+            av_opt_find(context.get(), "compression_level", nullptr, 0, 0)) {
+            av_opt_set_int(context.get(), "compression_level", 2, 0);
+        }
     }
 
-    check(avcodec_open2(context.get(), codec, nullptr), "Open H.264 encoder");
+    const int opened = avcodec_open2(context.get(), codec, nullptr);
+    if (opened < 0 && name == "h264_vaapi" && quality_options) {
+        // The AVOptions can exist even when the driver rejects this combination.
+        context.reset();
+        return openBackend(backend, config, native, false);
+    }
+    check(opened, "Open H.264 encoder");
     return context;
 }
 
@@ -220,7 +242,9 @@ struct Encoder::Impl {
                 check(av_frame_copy(paddedInput.get(), &input), "Pad encoder input");
                 source = paddedInput.get();
             }
-            convert(scaler, *source, *converted, context->colorspace, SWS_FAST_BILINEAR);
+            const bool scaling = input_width != config.width || input_height != config.height;
+            const int flags = (scaling ? SWS_BICUBIC : SWS_BILINEAR) | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+            convert(scaler, *source, *converted, context->colorspace, flags);
             source = converted.get();
         }
         ffmpeg::Frame hardware;

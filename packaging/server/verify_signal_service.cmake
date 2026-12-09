@@ -3,9 +3,9 @@ foreach(setting
     "DynamicUser=yes" "LoadCredential=signal.psk:/etc/lanremote/signal.psk"
     "RuntimeDirectory=lanremote-signal" "RuntimeDirectoryMode=0700"
     "ExecStartPre=/usr/bin/install -m 0600 %d/signal.psk %t/lanremote-signal/signal.psk"
-    "ExecStart=/usr/local/bin/lanremote-signal --psk-file %t/lanremote-signal/signal.psk --allow-v4-only --relay-kbps 8000 --relay-max-sessions 4"
+    "ExecStart=/usr/local/bin/lanremote-signal --psk-file %t/lanremote-signal/signal.psk --allow-v4-only --relay-kbps 24000 --relay-max-sessions 4"
     "MemoryHigh=16M" "MemoryMax=24M" "MemorySwapMax=0"
-    "CPUQuota=20%" "CPUWeight=10" "Nice=19" "IOSchedulingClass=idle" "TasksMax=4"
+    "CPUQuota=30%" "CPUWeight=10" "Nice=19" "IOSchedulingClass=idle" "TasksMax=4"
     "NoNewPrivileges=yes" "ProtectSystem=strict" "ProtectHome=yes" "CapabilityBoundingSet=")
     string(REGEX REPLACE "=.*$" "" key "${setting}")
     set(entries ${unit})

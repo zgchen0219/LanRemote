@@ -3,9 +3,15 @@
 #include "core/file_transfer.hpp"
 
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace lanremote {
 
@@ -38,6 +44,7 @@ public:
         std::function<void(const DragPosition&)> on_hover{};
         std::function<void(const DragTargetHint&)> on_target_hint{};
         std::function<std::optional<DragTargetHint>(const DragPosition&)> probe_target{};
+        std::function<void()> on_clipboard_too_large{};
     };
 
     DragDropController(StagingStore& staging, std::string session, std::filesystem::path downloads,

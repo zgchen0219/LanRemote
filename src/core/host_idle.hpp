@@ -3,6 +3,8 @@
 #include "core/types.hpp"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 
 namespace lanremote {
@@ -11,6 +13,8 @@ struct HostIdleConfig {
     std::chrono::milliseconds static_threshold_ms{300};
     // Zero disables idle keepalive frames.
     std::chrono::milliseconds idle_keepalive_ms{1000};
+    unsigned static_refine_frames{0};
+    std::chrono::milliseconds static_refine_interval_ms{80};
 };
 
 enum class IdleFrameAction { Encode, Refresh, Skip };
@@ -24,6 +28,7 @@ public:
                              Clock::time_point now = Clock::now(), bool captured = true);
     void noteActivity(Clock::time_point now = Clock::now()) noexcept;
     std::optional<Clock::time_point> nextDeadline() const;
+    bool isIdle() const noexcept { return idle_; }
     void reset() noexcept;
 
 private:
@@ -42,6 +47,7 @@ private:
     Clock::time_point changed_{};
     Clock::time_point sent_{};
     bool idle_{};
+    unsigned refine_remaining_{};
 };
 
 } // namespace lanremote

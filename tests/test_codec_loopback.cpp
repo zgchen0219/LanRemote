@@ -2,6 +2,11 @@
 #include "codec/encoder.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
@@ -135,6 +140,59 @@ TEST(CodecLoopback, ScalesPackedBgraAndContinuesAfterStaticIdr) {
         EXPECT_EQ(output[0].height, 360);
         ASSERT_GE(output[0].data.size(), 640U * 360U);
         EXPECT_GT(output[0].data[600] - output[0].data[40], 100);
+    }
+}
+
+TEST(CodecLoopback, FineStripesStayDistinctAfterStaticIdrAndRefinementFrames) {
+    constexpr int sourceWidth = 1920;
+    constexpr int sourceHeight = 1080;
+    constexpr int scaledWidth = 1280;
+    constexpr int scaledHeight = 720;
+    FrameBufferPool pool;
+    RawVideoFrame source{0, sourceWidth, sourceHeight, PixelFormat::BGRA,
+                         pool.acquire(sourceWidth * sourceHeight * 4), ColorMatrix::Bt709};
+    for (int y = 0; y < sourceHeight; ++y) {
+        for (int x = 0; x < sourceWidth; ++x) {
+            // A three-pixel stroke becomes a two-pixel stroke at the target size.
+            const auto intensity = static_cast<std::uint8_t>(x % 12 < 3 || y % 36 < 3 ? 24 : 235);
+            auto* pixel = source.data.data() + 4 * (y * sourceWidth + x);
+            std::fill_n(pixel, 3, intensity);
+            pixel[3] = 255;
+        }
+    }
+    Encoder encoder({scaledWidth, scaledHeight, 30, 3000, PixelFormat::BGRA,
+                     ColorMatrix::Bt709, sourceWidth, sourceHeight, true, "libx264"});
+    auto refresh = encoder.encodeStaticFrame(source);
+    ASSERT_EQ(refresh.size(), 1u);
+    ASSERT_TRUE(containsIdr(refresh.front().data));
+    Decoder decoder(PixelFormat::YUV420P);
+
+    const auto checkContrast = [&](const EncodedVideoPacket& packet) {
+        const auto frames = decoder.decode(packet);
+        ASSERT_EQ(frames.size(), 1u);
+        const auto& frame = frames.front();
+        ASSERT_EQ(frame.width, scaledWidth);
+        ASSERT_EQ(frame.height, scaledHeight);
+        EXPECT_EQ(frame.pts_us, packet.pts_us);
+        ASSERT_GE(frame.data.size(), static_cast<std::size_t>(scaledWidth * scaledHeight));
+        int contrast{};
+        int count{};
+        for (int y = 8; y < scaledHeight; y += 24) {
+            for (int x = 8; x < scaledWidth - 8; x += 8) {
+                contrast += int(frame.data[y * scaledWidth + x + 5]) - int(frame.data[y * scaledWidth + x + 1]);
+                ++count;
+            }
+        }
+        EXPECT_GT(static_cast<double>(contrast) / count, 115);
+    };
+    checkContrast(refresh.front());
+    for (int i = 1; i <= 2; ++i) {
+        source.pts_us = i * 80'000;
+        const auto refinement = encoder.encode(source);
+        ASSERT_EQ(refinement.size(), 1u);
+        EXPECT_FALSE(refinement.front().is_keyframe);
+        EXPECT_FALSE(containsIdr(refinement.front().data));
+        checkContrast(refinement.front());
     }
 }
 

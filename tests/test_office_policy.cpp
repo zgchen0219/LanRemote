@@ -14,12 +14,21 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <ratio>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -112,6 +121,30 @@ TEST(HostIdlePolicy, HardwareUpdatesDoNotHashPixelsAndRetainedSurfaceRefreshes) 
     EXPECT_EQ(scheduler.nextDeadline(), start + 599ms);
     EXPECT_EQ(scheduler.consider(frame, false, start + 599ms, false), Action::Refresh);
     EXPECT_EQ(scheduler.consider(frame, false, start + 700ms, false), Action::Skip);
+}
+
+TEST(HostIdlePolicy, StaticIdrSchedulesTwoRefinementsBeforeKeepalive) {
+    HostIdleScheduler scheduler({300ms, 1s, 2, 80ms});
+    const auto frame = colorFrame(320, 180);
+    const HostIdleScheduler::Clock::time_point start{};
+    EXPECT_EQ(scheduler.consider(frame, false, start), Action::Encode);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 300ms), Action::Refresh);
+    EXPECT_EQ(scheduler.nextDeadline(), start + 380ms);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 379ms, false), Action::Skip);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 380ms, false), Action::Encode);
+    EXPECT_EQ(scheduler.nextDeadline(), start + 460ms);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 459ms, false), Action::Skip);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 460ms, false), Action::Encode);
+    EXPECT_EQ(scheduler.nextDeadline(), start + 1460ms);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 1459ms, false), Action::Skip);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 1460ms, false), Action::Encode);
+
+    scheduler.reset();
+    EXPECT_EQ(scheduler.consider(frame, false, start), Action::Encode);
+    EXPECT_EQ(scheduler.consider(frame, false, start + 300ms), Action::Refresh);
+    scheduler.noteActivity(start + 320ms);
+    EXPECT_FALSE(scheduler.isIdle());
+    EXPECT_EQ(scheduler.nextDeadline(), start + 620ms);
 }
 
 TEST(HostIdlePolicy, TwentyStaticFramesProduceOneRefreshAndWakeImmediately) {

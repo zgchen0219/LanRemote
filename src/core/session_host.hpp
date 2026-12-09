@@ -5,9 +5,11 @@
 #include "core/pin_rate_limiter.hpp"
 #include "net/channel.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 
 namespace lanremote {
@@ -45,6 +47,8 @@ public:
     // Configure before starting the Host. The backend must outlive the session.
     void setDragDropBackend(IDragDropBackend* backend, std::function<void(bool)> on_input_paused = {});
     void setWaylandPasteFallback(bool enabled);
+    void setWaylandReverseCapture(bool enabled);
+    bool hasActiveSession() const;
     void setOpenDropDirectory(std::function<void(std::filesystem::path)> open);
     void setDownloadDirectory(std::filesystem::path directory);
     void setFileTransferProgress(std::function<void(FileTransferProgress)> callback);

@@ -3,6 +3,7 @@
 #include "core/keycode_map.hpp"
 #include "core/session_viewer.hpp"
 #include "ui/file_transfer_ui.hpp"
+#include "ui/remote_files_dialog.hpp"
 #include "ui/video_widget.hpp"
 #include "ui/outbound_drag_bridge.hpp"
 #include <QPointer>
@@ -27,9 +28,17 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -142,9 +151,15 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     bitrate_->setAccessibleName(tr("编码码率"));
     bitrate_->addItem(tr("8 Mbps"), 8000);
     bitrate_->addItem(tr("15 Mbps"), 15000);
+    bitrate_->addItem(tr("25 Mbps"), 25000);
     bitrate_->addItem(tr("30 Mbps"), 30000);
     bitrate_->setCurrentIndex(1);
     toolbar->addWidget(bitrate_);
+    quality_ = new QComboBox(toolbar);
+    quality_->setAccessibleName(tr("画质模式"));
+    quality_->addItem(tr("清晰办公（推荐）"), QStringLiteral("clarity"));
+    quality_->addItem(tr("流畅优先"), QStringLiteral("smooth"));
+    toolbar->addWidget(quality_);
     resolution_ = new QComboBox(toolbar);
     resolution_->setAccessibleName(tr("流分辨率"));
     resolution_->addItem(tr("办公 2K（推荐）"), QSize(2560, 1440));
@@ -154,6 +169,7 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     connect(resolution_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
     connect(displays_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
     connect(bitrate_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
+    connect(quality_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
 
     const auto remoteOs = session_.remoteOs();
     auto* shortcuts = toolbar->addAction(tr("快捷键互通（Cmd↔Ctrl）"));
@@ -206,10 +222,20 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     auto* seamless = toolbar->addAction(tr("无缝拖放"));
     seamless->setCheckable(true);
     seamless->setChecked(true);
-    seamless->setToolTip(tr("从 Wayland 被控端取回文件时，请用跨机文件复制粘贴"));
+    seamless->setToolTip(tr("支持拖入远程界面和从支持的被控端拖出文件"));
     connect(seamless, &QAction::toggled, video_, &VideoWidget::setSeamlessDropsEnabled);
 
     auto* files = toolbar->addAction(tr("发送文件"));
+    auto* getFiles = toolbar->addAction(tr("获取远程文件"));
+    connect(getFiles, &QAction::triggered, this, [this] {
+        if (!session_.peerSupportsRemoteFilePull()) {
+            statusBar()->showMessage(tr("当前连接不支持获取远程文件，请升级被控端或使用跨机复制粘贴"), 8000);
+            return;
+        }
+        if (!remote_files_dialog_) remote_files_dialog_ = new RemoteFilesDialog(session_, this);
+        remote_files_dialog_->open();
+        remote_files_dialog_->raise();
+    });
     connect(files, &QAction::triggered, this, [this] {
         sendFiles(QFileDialog::getOpenFileNames(this, tr("发送文件")));
     });
@@ -251,6 +277,7 @@ void ViewerWindow::setFrame(RawVideoFrame frame) { video_->setFrame(std::move(fr
 void ViewerWindow::setReconnecting(bool active, const QString& message) {
     if (active) {
         pending_target_drop_.clear();
+        if (remote_files_dialog_) remote_files_dialog_->close();
         video_->hideDropOverlay();
         reverse_drag_.clear();
         reconnecting_label_->setText(message.isEmpty() ? tr("网络波动，正在重连…") : message);
@@ -283,12 +310,15 @@ void ViewerWindow::setStats(const ViewerStats& stats) {
     }
     backends.append(cursor_offload_ ? QStringLiteral("hw-cursor") :
                     (cursor_embedded_ ? QStringLiteral("embedded-cursor") : QStringLiteral("local-cursor")));
-    stats_->setText(tr("%1 | RTT %2 ms | 丢包 %3% | %4 fps | %5 Mbps | %6")
+    const auto dimensions = stats.video_width > 0 && stats.video_height > 0
+        ? tr("%1×%2").arg(stats.video_width).arg(stats.video_height) : QStringLiteral("—");
+    stats_->setText(tr("%1 | RTT %2 ms | 丢包 %3% | %4 fps | %5 Mbps | %6 | %7")
         .arg(pathLabel(stats.transport_kind))
         .arg(stats.rtt_ms, 0, 'f', 1)
         .arg(stats.loss_rate * 100.0, 0, 'f', 1)
         .arg(stats.fps, 0, 'f', 1)
         .arg(stats.bitrate_kbps / 1000.0, 0, 'f', 1)
+        .arg(dimensions)
         .arg(backends.isEmpty() ? QStringLiteral("—") : backends.join(QStringLiteral(" · "))));
 }
 
@@ -329,6 +359,28 @@ void ViewerWindow::handleReverseOffer(const DragReverseOffer& offer) {
             }
         }
     });
+}
+
+void ViewerWindow::setRemoteFileList(const FileListResponse& response) {
+    if (remote_files_dialog_ && remote_files_dialog_->setFileList(response)) return;
+    if (!response.ok) {
+        const auto message = tr("远程文件下载失败 · %1").arg(QString::fromStdString(response.error));
+        if (remote_files_dialog_) remote_files_dialog_->showDownloadError(message);
+        statusBar()->showMessage(message, 10000);
+    }
+}
+
+void ViewerWindow::showClipboardFilesSynced(std::size_t count) {
+#ifdef Q_OS_MACOS
+    const auto shortcut = QStringLiteral("Cmd+V");
+#else
+    const auto shortcut = QStringLiteral("Ctrl+V");
+#endif
+    statusBar()->showMessage(tr("已同步远程复制的 %1 个文件，按 %2 即可粘贴到本机文件夹").arg(count).arg(shortcut), 12000);
+}
+
+void ViewerWindow::showClipboardFilesTooLarge() {
+    statusBar()->showMessage(tr("对端复制的文件超过 200 MiB 剪贴板自动同步上限，请点击「获取远程文件」下载"), 12000);
 }
 
 void ViewerWindow::setDragTargetHint(const DragTargetHint& hint) {
@@ -434,7 +486,8 @@ void ViewerWindow::selectDisplay() {
         const auto id = displays_->currentData().toUInt();
         video_->setDisplay(id);
         const auto limit = resolution_->currentData().toSize();
-        session_.selectDisplay(id, bitrate_->currentData().toInt(), 60, limit.width(), limit.height());
+        session_.selectDisplay(id, bitrate_->currentData().toInt(), 60, limit.width(), limit.height(),
+                               quality_->currentData().toString().toStdString());
         video_->setFocus(Qt::OtherFocusReason);
     }
 }

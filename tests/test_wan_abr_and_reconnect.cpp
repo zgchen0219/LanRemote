@@ -16,13 +16,27 @@
 #include <net/if.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <future>
+#include <ios>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -193,7 +207,7 @@ TEST(WanAbrController, DropsFastRampsSlowAndRespectsCooldowns) {
     EXPECT_EQ(d.recommended_max_height, 1440);
     EXPECT_LE(d.bitrate_kbps, 14000);
 
-    // Verify coarse-grained 4-tier mode enforces >= 10s cooldown.
+    // Verify coarse-grained bitrate changes enforce >= 10s cooldown.
     WanAbrController coarse({}, [&] { return now; });
     coarse.setCoarseMode(true);
     now += 500ms;
@@ -206,6 +220,100 @@ TEST(WanAbrController, DropsFastRampsSlowAndRespectsCooldowns) {
         }
     }
     EXPECT_LE(tierChanges, 1);
+}
+
+TEST(WanAbrController, AppLimitedIdleDoesNotFalseTriggerPacingDropAndCanRecover) {
+    auto now = Clock::time_point{};
+    WanAbrController abr({}, [&] { return now; });
+    TransportMetrics metrics{TransportKind::WanQuicIpv4, 25.0, 0.0, 1'000'000, 0, 65536};
+    int minimum = abr.bitrateKbps();
+    for (int i = 0; i <= 20; ++i, now += 500ms) {
+        minimum = std::min(minimum, abr.sample(metrics, true).bitrate_kbps);
+    }
+    EXPECT_EQ(minimum, 8000);
+    const int beforeLoss = abr.bitrateKbps();
+
+    metrics.loss_rate = 0.08;
+    for (int i = 0; i <= 4; ++i, now += 500ms) abr.sample(metrics, true);
+    EXPECT_LT(abr.bitrateKbps(), beforeLoss);
+    const int afterLoss = abr.bitrateKbps();
+    metrics.loss_rate = 0.0;
+    metrics.smoothed_rtt_ms = 90.0;
+    for (int i = 0; i <= 4; ++i, now += 500ms) abr.sample(metrics, true);
+    EXPECT_LT(abr.bitrateKbps(), afterLoss);
+    const int afterCongestion = abr.bitrateKbps();
+
+    metrics.smoothed_rtt_ms = 25.0;
+    for (int i = 0; i <= 16; ++i, now += 500ms) abr.sample(metrics, true);
+    EXPECT_GT(abr.bitrateKbps(), afterCongestion);
+    EXPECT_DOUBLE_EQ(abr.baseRttMs(), 25.0);
+}
+
+TEST(WanAbrController, ClarityModeReducesFpsBeforeBlurryDownscaleAndRespectsUserCeiling) {
+    auto now = Clock::time_point{};
+    WanAbrConfig config;
+    config.initial_bitrate_kbps = 6000;
+    config.max_bitrate_kbps = 8000;
+    config.downscale_threshold_kbps = 2000;
+    WanAbrController abr(config, [&] { return now; });
+    WanAbrController smooth(config, [&] { return now; });
+    smooth.setQualityMode(VideoQualityMode::Smooth);
+    const TransportMetrics healthy{TransportKind::WanQuicRelay, 25.0, 0.0, 1'000'000, 0, 65536};
+    auto lossy = healthy;
+    lossy.loss_rate = 0.05;
+    EXPECT_EQ(abr.sample(healthy, true).recommended_max_fps, 60);
+    smooth.sample(healthy, true);
+    auto decision = abr.sample(healthy, true);
+    for (int i = 0; i < 13; ++i) {
+        now += 500ms;
+        decision = abr.sample(lossy, true);
+        const auto smoothDecision = smooth.sample(lossy, true);
+        if (i == 4) EXPECT_EQ(decision.recommended_max_fps, 30);
+        EXPECT_EQ(smoothDecision.recommended_max_fps, 60);
+    }
+    EXPECT_EQ(decision.recommended_max_fps, 20);
+    EXPECT_EQ(decision.recommended_max_height, 1440);
+    EXPECT_GT(decision.bitrate_kbps, 2000);
+    for (int i = 0; i < 14; ++i) {
+        now += 500ms;
+        decision = abr.sample(healthy, true);
+        smooth.sample(healthy, true);
+    }
+    EXPECT_FALSE(abr.isDownscaled());
+    EXPECT_TRUE(smooth.isDownscaled());
+
+    const int beforeRaise = abr.bitrateKbps();
+    abr.setMaxBitrateKbps(25000);
+    now += 500ms;
+    EXPECT_GT(abr.sample(healthy, true).bitrate_kbps, beforeRaise);
+    for (int i = 0; i < 19; ++i) {
+        now += 8s;
+        decision = abr.sample(healthy, true);
+    }
+    EXPECT_EQ(decision.bitrate_kbps, 25000);
+    abr.setMaxBitrateKbps(8000);
+    EXPECT_EQ(abr.bitrateKbps(), 8000);
+    EXPECT_DOUBLE_EQ(abr.baseRttMs(), 25.0);
+
+    WanAbrController coarse(config, [&] { return now; });
+    coarse.setMaxBitrateKbps(25000);
+    coarse.setCoarseMode(true);
+    std::optional<Clock::time_point> lastChange;
+    unsigned changes{};
+    int previous = coarse.bitrateKbps();
+    for (int i = 0; i < 40; ++i, now += 500ms) {
+        const auto step = coarse.sample(lossy, true);
+        if (!step.bitrate_changed) continue;
+        if (lastChange) EXPECT_GE(now - *lastChange, 10s);
+        EXPECT_LT(step.bitrate_kbps, previous);
+        EXPECT_GE(step.bitrate_kbps, config.min_bitrate_kbps);
+        lastChange = now;
+        previous = step.bitrate_kbps;
+        ++changes;
+    }
+    EXPECT_GE(changes, 2u);
+    EXPECT_EQ(WanAbrController::snapToCoarseTier(14500), 14000);
+    EXPECT_EQ(WanAbrController::snapToCoarseTier(22000), 20000);
 }
 
 TEST(EncoderAbr, BitrateUpdateAvoidsIdrStorm) {

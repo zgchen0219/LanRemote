@@ -9,9 +9,26 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <fstream>
+#include <ios>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -286,6 +303,49 @@ TEST_F(DndControllerTest, TargetHintProbesAreThrottledAndUnchangedHintsAreSuppre
     EXPECT_EQ(moves, 4u);
     ASSERT_EQ(hints.size(), 2u);
     EXPECT_EQ(hints.back().norm_x, 0.5);
+}
+
+TEST_F(DndControllerTest, ReverseProbeAcceptsAt500msAndExpiresAt1200ms) {
+    auto clock = DragDropController::Clock::time_point{};
+    unsigned accepted{};
+    DragDropController controller(staging, "probe", temp.downloads, allCaps, allCaps, {
+        .send_control = [](const Packet&) { return true; },
+        .files = {}, .deliver = {}, .cancel_delivery = {},
+        .on_message = [&](const DragMessage& message) {
+            if (std::holds_alternative<DragReverseOffer>(message)) ++accepted;
+        },
+        .write_clipboard = {}
+    }, [&] { return clock; });
+    ASSERT_TRUE(controller.probeReverse({drag, {7, 0.25, 0.5}}));
+    clock += 500ms;
+    controller.receive(DragReverseOffer{drag, false, {}, "fixture"});
+    EXPECT_EQ(accepted, 1u);
+    ASSERT_TRUE(controller.probeReverse({firstItem, {7, 0.25, 0.5}}));
+    clock += 1201ms;
+    controller.receive(DragReverseOffer{firstItem, false, {}, "fixture"});
+    EXPECT_EQ(accepted, 1u);
+}
+
+TEST_F(DndControllerTest, Clipboard200MiBBoundaryAndOverflowNotification) {
+    constexpr std::uint64_t limit = 200ULL * 1024 * 1024;
+    unsigned warnings{};
+    unsigned pulls{};
+    DragDropController controller(staging, "clipboard", temp.downloads, allCaps, allCaps, {
+        .send_control = [&](const Packet& packet) {
+            if (packet.header.type == MsgType::DragPullRequest) ++pulls;
+            return true;
+        },
+        .files = [&] { return incoming; }, .deliver = {}, .cancel_delivery = {}, .on_message = {}, .write_clipboard = {},
+        .on_clipboard_too_large = [&] { ++warnings; }
+    });
+    controller.pullClipboard({drag, {{firstItem, "fixture.bin", limit}}}, 3);
+    controller.tick();
+    EXPECT_EQ(pulls, 1u);
+    EXPECT_EQ(warnings, 0u);
+    controller.pullClipboard({firstTransfer, {{firstItem, "fixture.bin", limit}, {secondItem, "extra.bin", 1}}}, 4);
+    EXPECT_EQ(warnings, 1u);
+    controller.tick();
+    EXPECT_EQ(pulls, 1u);
 }
 
 TEST_F(DndControllerTest, UnsupportedDeliveryPromotesCompletedFiles) {

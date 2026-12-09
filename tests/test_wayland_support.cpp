@@ -7,14 +7,28 @@
 #include "core/wayland_support.hpp"
 #include "core/stream_resolution.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
-#include <gtest/gtest.h>
-#include <limits>
+#include <ios>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+#include <gtest/gtest.h>
 
 namespace lanremote {
 namespace {
@@ -152,7 +166,8 @@ TEST_F(WaylandTokens, LoadsLegacyTokenAndPersistsClipboardCheck) {
 
 TEST(WaylandClipboard, SelectsPreferredMime) {
     std::vector<std::string> mimes{"STRING", "text/plain", "UTF8_STRING", "text/plain;charset=utf-8",
-                                   "text/uri-list", "image/tiff", "image/webp", "image/bmp", "image/jpeg", "image/png"};
+                                   "text/uri-list", "image/tiff", "image/webp", "image/bmp", "image/jpeg", "image/png",
+                                   "x-special/gnome-copied-files"};
     while (!mimes.empty()) {
         EXPECT_EQ(selectWaylandClipboardMime(mimes), mimes.back());
         mimes.pop_back();
@@ -189,6 +204,118 @@ TEST_F(WaylandTokens, FormatsAndParsesLocalFileSelections) {
     std::string repeated;
     for (std::size_t i = 0; i <= dragFileLimit; ++i) repeated += uri;
     EXPECT_EQ(parseWaylandUriList(repeated).size(), dragFileLimit);
+}
+
+TEST_F(WaylandTokens, ParsesGnomeCopyAndCutWithOnlyLocalRegularFiles) {
+    using namespace std::string_literals;
+    store.saveToken("fixture");
+    const auto first = directory / "a b#%.txt";
+    const auto second = directory / "目录.txt";
+    const auto link = directory / "link";
+    std::ofstream(first).put('a');
+    std::ofstream(second).put('b');
+    std::filesystem::create_symlink(first, link);
+    const auto urls = formatWaylandFileSelection("text/uri-list", {first, directory, second, link}) +
+        "file://remote/ignored\r\nfile:///bad%00path";
+    const auto expected = std::vector{first, second};
+    EXPECT_EQ(parseWaylandFileSelection("x-special/gnome-copied-files", "copy\n"s + urls), expected);
+    EXPECT_EQ(parseWaylandFileSelection("x-special/gnome-copied-files", "cut\r\n"s + urls), expected);
+    EXPECT_EQ(parseWaylandFileSelection("text/uri-list", urls), expected);
+    EXPECT_TRUE(parseWaylandFileSelection("x-special/gnome-copied-files", "move\n"s + urls).empty());
+    EXPECT_TRUE(parseWaylandFileSelection("x-special/gnome-copied-files", "copy").empty());
+}
+
+class CaptureClipboard final : public IClipboard {
+public:
+    std::optional<ClipboardContent> read() const override { return {}; }
+    void write(const ClipboardContent&) override {}
+    bool canCaptureWaylandFiles() const override { return available; }
+
+    std::uint64_t beginReverseClipboardCapture() override {
+        ++begins;
+        return capture.begin();
+    }
+    void endReverseClipboardCapture() override {
+        ++ends;
+        capture.end();
+    }
+    std::vector<std::filesystem::path> waitForCapturedFiles(std::uint64_t generation,
+                                                           std::chrono::milliseconds timeout) override {
+        using namespace std::chrono_literals;
+        EXPECT_EQ(timeout, 500ms);
+        EXPECT_EQ(generation, capture.activeGeneration());
+        return capture.wait(generation, 0ms);
+    }
+    void publishSelection() {
+        const auto encoded = formatWaylandFileSelection("x-special/gnome-copied-files", files);
+        if (encoded.empty()) return;
+        std::vector<std::uint8_t> data(encoded.begin(), encoded.end());
+        if (!capture.intercept(capture.activeGeneration(), "x-special/gnome-copied-files", data)) ++published;
+    }
+    WaylandFileCapture capture;
+    std::vector<std::filesystem::path> files;
+    bool available{true};
+    unsigned begins{}, ends{}, published{};
+};
+
+class CaptureInput final : public IInputInjector {
+public:
+    explicit CaptureInput(CaptureClipboard& clipboard) : clipboard_(clipboard) {}
+    void injectMouse(const MouseEvent& event) override { events.push_back(event); }
+    void injectKey(const KeyEvent& event) override {
+        events.push_back(event);
+        if (event.hid_usage == hid::C && !event.down) clipboard_.publishSelection();
+    }
+    std::vector<std::variant<KeyEvent, MouseEvent>> events;
+private:
+    CaptureClipboard& clipboard_;
+};
+
+TEST_F(WaylandTokens, ReverseCaptureCancelsBeforeReleasingAndSuppressesPublish) {
+    store.saveToken("fixture");
+    const auto path = directory / "file.txt";
+    std::ofstream(path) << "synthetic";
+    const auto link = directory / "link";
+    std::filesystem::create_symlink(path, link);
+    CaptureClipboard clipboard;
+    clipboard.files = {path, directory, link};
+    CaptureInput input(clipboard);
+    const std::atomic<bool> enabled{true};
+    const auto captured = captureWaylandReverseDrag(input, clipboard, {9, 0.25, 0.5}, enabled);
+    ASSERT_EQ(captured.size(), 1u);
+    EXPECT_EQ(captured.front().path, path);
+    EXPECT_EQ(captured.front().size, 9u);
+    const std::vector<std::variant<KeyEvent, MouseEvent>> expected{
+        KeyEvent{hid::Escape, true, 0}, KeyEvent{hid::Escape, false, 0},
+        MouseEvent{9, MouseEventKind::ButtonUp, .25f, .5f, MouseButton::Left},
+        KeyEvent{hid::LeftCtrl, true, ModLeftCtrl}, KeyEvent{hid::C, true, ModLeftCtrl},
+        KeyEvent{hid::C, false, ModLeftCtrl}, KeyEvent{hid::LeftCtrl, false, 0}};
+    EXPECT_EQ(input.events, expected);
+    EXPECT_EQ(clipboard.begins, 1u);
+    EXPECT_EQ(clipboard.ends, 1u);
+    EXPECT_EQ(clipboard.published, 0u);
+    clipboard.publishSelection();
+    EXPECT_EQ(clipboard.published, 1u);
+    auto late = std::vector<std::uint8_t>{'x'};
+    EXPECT_TRUE(clipboard.capture.intercept(1, "text/uri-list", late));
+    EXPECT_FALSE(clipboard.capture.intercept(1, "text/plain", late));
+}
+
+TEST(WaylandClipboard, ReverseCaptureHandlesNoFilesAndDisabledClipboard) {
+    CaptureClipboard clipboard;
+    CaptureInput input(clipboard);
+    std::atomic<bool> enabled{false};
+    EXPECT_TRUE(captureWaylandReverseDrag(input, clipboard, {}, enabled).empty());
+    EXPECT_TRUE(input.events.empty());
+    EXPECT_EQ(clipboard.begins, 0u);
+    enabled = true;
+    clipboard.available = false;
+    EXPECT_TRUE(captureWaylandReverseDrag(input, clipboard, {}, enabled).empty());
+    EXPECT_TRUE(input.events.empty());
+    clipboard.available = true;
+    EXPECT_TRUE(captureWaylandReverseDrag(input, clipboard, {}, enabled).empty());
+    EXPECT_EQ(clipboard.begins, 1u);
+    EXPECT_EQ(clipboard.ends, 1u);
 }
 
 TEST(WaylandInput, AbsolutePositionIsRelativeToEachStreamAndClamped) {

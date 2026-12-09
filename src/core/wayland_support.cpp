@@ -5,11 +5,25 @@
 #include "core/protocol.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <mutex>
+#include <optional>
 #include <ranges>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace lanremote {
 
@@ -44,7 +58,7 @@ std::optional<std::filesystem::path> localUriPath(std::string_view uri) {
 } // namespace
 
 std::string_view selectWaylandClipboardMime(std::span<const std::string> mimes) {
-    for (std::string_view mime : {"image/png", "image/jpeg", "image/bmp", "image/webp", "image/tiff",
+    for (std::string_view mime : {"x-special/gnome-copied-files", "image/png", "image/jpeg", "image/bmp", "image/webp", "image/tiff",
                                   "text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"}) {
         if (std::ranges::find(mimes, mime) != mimes.end()) return mime;
     }
@@ -91,6 +105,91 @@ std::vector<std::filesystem::path> parseWaylandUriList(std::string_view data) {
         data.remove_prefix(newline + 1);
     }
     return paths;
+}
+
+std::vector<std::filesystem::path> parseWaylandFileSelection(std::string_view mime, std::string_view data) {
+    if (mime == "text/uri-list") return parseWaylandUriList(data);
+    if (mime != "x-special/gnome-copied-files") return {};
+    const auto newline = data.find('\n');
+    if (newline == data.npos) return {};
+    auto action = data.substr(0, newline);
+    if (action.ends_with('\r')) action.remove_suffix(1);
+    return action == "copy" || action == "cut" ? parseWaylandUriList(data.substr(newline + 1))
+                                                 : std::vector<std::filesystem::path>{};
+}
+
+std::uint64_t WaylandFileCapture::begin() {
+    std::lock_guard lock(mutex_);
+    bytes_.clear();
+    active_ = true;
+    ready_.notify_all();
+    return ++generation_;
+}
+
+void WaylandFileCapture::end() {
+    std::lock_guard lock(mutex_);
+    active_ = false;
+    bytes_.clear();
+    ready_.notify_all();
+}
+
+std::uint64_t WaylandFileCapture::activeGeneration() const {
+    std::lock_guard lock(mutex_);
+    return active_ ? generation_ : 0;
+}
+
+bool WaylandFileCapture::intercept(std::uint64_t generation, std::string_view mime, std::vector<std::uint8_t>& data) {
+    if (generation == 0 || (mime != "x-special/gnome-copied-files" && mime != "text/uri-list")) return false;
+    std::lock_guard lock(mutex_);
+    if (active_ && generation == generation_ && !data.empty()) {
+        mime_ = mime;
+        bytes_ = std::move(data);
+        ready_.notify_all();
+    }
+    // Reads started during capture never publish, even if their pipe completes late.
+    return true;
+}
+
+std::vector<std::filesystem::path> WaylandFileCapture::wait(std::uint64_t generation, std::chrono::milliseconds timeout) {
+    std::unique_lock lock(mutex_);
+    ready_.wait_for(lock, timeout, [&] { return !active_ || generation != generation_ || !bytes_.empty(); });
+    if (!active_ || generation != generation_ || bytes_.empty()) return {};
+    auto bytes = std::move(bytes_);
+    auto mime = std::move(mime_);
+    lock.unlock();
+    return parseWaylandFileSelection(mime, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+}
+
+std::vector<DraggedFileMeta> captureWaylandReverseDrag(IInputInjector& input, IClipboard& clipboard,
+                                                       DragPosition position, const std::atomic<bool>& enabled) {
+    using namespace std::chrono_literals;
+    if (!enabled || !input.inputAvailable() || !clipboard.canCaptureWaylandFiles()) return {};
+    const auto before = clipboard.beginReverseClipboardCapture();
+    if (before == 0) return {};
+    struct CaptureGuard {
+        IClipboard& clipboard;
+        ~CaptureGuard() { clipboard.endReverseClipboardCapture(); }
+    } capture{clipboard};
+    input.injectKey({hid::Escape, true, 0});
+    input.injectKey({hid::Escape, false, 0});
+    input.injectMouse({position.display_id, MouseEventKind::ButtonUp, static_cast<float>(position.norm_x),
+                       static_cast<float>(position.norm_y), MouseButton::Left});
+    std::this_thread::sleep_for(80ms);
+    if (!enabled || !input.inputAvailable()) return {};
+    input.injectKey({hid::LeftCtrl, true, ModLeftCtrl});
+    input.injectKey({hid::C, true, ModLeftCtrl});
+    input.injectKey({hid::C, false, ModLeftCtrl});
+    input.injectKey({hid::LeftCtrl, false, 0});
+    std::vector<DraggedFileMeta> files;
+    for (const auto& path : clipboard.waitForCapturedFiles(before, 500ms)) {
+        if (files.size() == dragFileLimit) break;
+        std::error_code error;
+        if (!path.is_absolute() || path.native().find('\0') != std::string::npos ||
+            !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) continue;
+        const auto size = std::filesystem::file_size(path, error);
+        if (!error) files.push_back({path, path.filename().string(), size});
+    }
+    return files;
 }
 
 DropDeliveryResult deliverWaylandFilePaste(IInputInjector& input, IClipboard& clipboard, DragPosition position,

@@ -13,6 +13,7 @@
 #include "platform/interfaces.hpp"
 #include "ui/clipboard_qt.hpp"
 #include "ui/file_transfer_ui.hpp"
+#include "ui/file_urls.hpp"
 #include "ui/viewer_window.hpp"
 
 #include <QAbstractItemView>
@@ -22,6 +23,9 @@
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileDialog>
 #include <QFile>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
@@ -49,12 +53,24 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -325,6 +341,22 @@ MainWindow::MainWindow(QWidget* parent)
     pin_font.setBold(true);
     pin_label_->setFont(pin_font);
     add_value(tr("临时 PIN"), pin_label_, 3, 0);
+    host_send_files_ = new QPushButton(tr("发送文件给控制端…"), local);
+    host_send_files_->setEnabled(false);
+    setAcceptDrops(true);
+    connect(host_send_files_, &QPushButton::clicked, this, [this] {
+        if (!host_ || !host_->hasActiveSession()) return;
+        std::vector<std::filesystem::path> paths;
+        for (const auto& name : QFileDialog::getOpenFileNames(this, tr("发送文件给控制端"))) {
+            paths.emplace_back(QFile::encodeName(name).constData());
+        }
+        sendFilesToViewer(paths);
+    });
+    auto* hostSessionTimer = new QTimer(this);
+    connect(hostSessionTimer, &QTimer::timeout, this, [this] {
+        host_send_files_->setEnabled(!closing_ && host_ && host_->hasActiveSession());
+    });
+    hostSessionTimer->start(300);
     refresh_pin_ = new QPushButton(tr("刷新 PIN"), local);
     local_layout->addWidget(refresh_pin_, 3, 2, 1, 2, Qt::AlignRight);
 
@@ -502,11 +534,17 @@ MainWindow::MainWindow(QWidget* parent)
                 if (!closing_) QDesktopServices::openUrl(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
             }, Qt::QueuedConnection);
         });
+        local_layout->addWidget(host_send_files_, local_layout->rowCount(), 0, 1, 4);
         if (usesWaylandPortal()) {
             auto* paste = new QCheckBox(tr("Wayland 拖放时自动粘贴"), local);
             paste->setChecked(true);
             local_layout->addWidget(paste, local_layout->rowCount(), 0, 1, 4);
             connect(paste, &QCheckBox::toggled, this, [this](bool enabled) { host_->setWaylandPasteFallback(enabled); });
+            auto* reverse = new QCheckBox(tr("Wayland 拖出时自动捕获文件"), local);
+            reverse->setChecked(true);
+            reverse->setToolTip(tr("新连接建立时协商 Wayland 反向拖出能力"));
+            local_layout->addWidget(reverse, local_layout->rowCount(), 0, 1, 4);
+            connect(reverse, &QCheckBox::toggled, this, [this](bool enabled) { host_->setWaylandReverseCapture(enabled); });
         }
         auto* transfers = new FileTransferPanel(this);
         statusBar()->addPermanentWidget(transfers, 1);
@@ -533,6 +571,9 @@ MainWindow::MainWindow(QWidget* parent)
         connect_manual_->setEnabled(false);
         host_state_->setText(tr("身份初始化失败 · %1").arg(text(error.what())));
     }
+    clipboard_->onFilesSynced = [this](std::size_t count) {
+        if (!closing_ && viewer_window_) viewer_window_->showClipboardFilesSynced(count);
+    };
     clipboard_->onChange = [this] {
         if (!closing_) {
             try {
@@ -620,6 +661,36 @@ void MainWindow::setupTray() {
 
     QApplication::setQuitOnLastWindowClosed(false);
     tray_->show();
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (host_ && host_->hasActiveSession() && event->possibleActions().testFlag(Qt::CopyAction) &&
+        !localFileUrls(event->mimeData()).files.empty()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+    }
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    if (!host_ || !host_->hasActiveSession() || !event->possibleActions().testFlag(Qt::CopyAction)) return;
+    const auto paths = localFileUrls(event->mimeData()).files;
+    if (paths.empty()) return;
+    sendFilesToViewer(paths);
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void MainWindow::sendFilesToViewer(const std::vector<std::filesystem::path>& paths) {
+    if (!host_ || paths.empty()) return;
+    std::size_t queued{};
+    for (const auto& path : paths) {
+        try {
+            if (!host_->sendFile(path).empty()) ++queued;
+        } catch (const std::exception&) {
+            break;
+        }
+    }
+    statusBar()->showMessage(tr("已排队发送 %1 / %2 个文件给控制端，请查看传输进度").arg(queued).arg(paths.size()), 6000);
 }
 
 void MainWindow::refreshPermission() {
@@ -1257,6 +1328,16 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     callbacks.onReverseOffer = [this, state](DragReverseOffer offer) {
         QMetaObject::invokeMethod(this, [this, state, offer = std::move(offer)] {
             if (viewer_state_ == state && viewer_window_) viewer_window_->handleReverseOffer(offer);
+        }, Qt::QueuedConnection);
+    };
+    callbacks.onRemoteFileList = [this, state](FileListResponse response) {
+        QMetaObject::invokeMethod(this, [this, state, response = std::move(response)] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setRemoteFileList(response);
+        }, Qt::QueuedConnection);
+    };
+    callbacks.onClipboardFilesTooLarge = [this, state] {
+        QMetaObject::invokeMethod(this, [this, state] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->showClipboardFilesTooLarge();
         }, Qt::QueuedConnection);
     };
     callbacks.onDragTargetHint = [this, state](DragTargetHint hint) {

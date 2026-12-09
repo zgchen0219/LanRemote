@@ -5,10 +5,12 @@
 #include "net/channel.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -49,6 +51,8 @@ struct ViewerStats {
     TransportKind transport_kind{TransportKind::LanTls};
     double loss_rate{};
     std::string remote_app_version;
+    int video_width{};
+    int video_height{};
 };
 
 struct ViewerCallbacks {
@@ -65,6 +69,8 @@ struct ViewerCallbacks {
     std::function<void(DragFeedback)> onDragFeedback{};
     std::function<void(DragReverseOffer)> onReverseOffer{};
     std::function<void(DragTargetHint)> onDragTargetHint{};
+    std::function<void(FileListResponse)> onRemoteFileList{};
+    std::function<void()> onClipboardFilesTooLarge{};
 };
 
 class SessionViewer {
@@ -80,7 +86,8 @@ public:
     void sendMouseEvent(const MouseEvent& event);
     void sendKeyEvent(const KeyEvent& event);
     void requestIdr();
-    void selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width = 0, int max_height = 0);
+    void selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width = 0, int max_height = 0,
+                       std::string_view quality_mode = "clarity");
     OsType remoteOs() const noexcept;
 
     // Setup before connect(). Keep the clipboard adapter alive until disconnect() returns.
@@ -91,6 +98,9 @@ public:
     std::string sendFile(const std::filesystem::path& path, std::string filename = {});
     std::string sendFile(const FileTransferRequest& request);
     void cancelFile(std::string_view transfer_id);
+    bool peerSupportsRemoteFilePull() const;
+    std::string requestRemoteFileList(const std::string& path = {});
+    bool requestRemoteDownload(const std::vector<std::string>& paths, std::filesystem::path directory = {});
     bool peerSupportsDragDrop() const;
     bool peerSupportsReverseDrag() const;
     bool probeReverseDrag(const DragReverseProbe& probe);

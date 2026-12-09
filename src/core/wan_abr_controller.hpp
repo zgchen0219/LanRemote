@@ -6,12 +6,15 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <optional>
 #include <utility>
 
 namespace lanremote {
+
+enum class VideoQualityMode { Clarity, Smooth };
 
 struct WanAbrConfig {
     int initial_bitrate_kbps{8000};
@@ -34,6 +37,7 @@ struct WanAbrConfig {
     std::chrono::milliseconds resolution_cooldown{15000};
     std::chrono::milliseconds coarse_cooldown{10000};
     std::chrono::milliseconds base_rtt_window{30000};
+    int smooth_downscale_threshold_kbps{3500};
 };
 
 struct WanAbrDecision {
@@ -46,6 +50,7 @@ struct WanAbrDecision {
     bool resolution_changed{false};
     bool coarse_mode{false};
     double base_rtt_ms{0.0};
+    int recommended_max_fps{60};
 };
 
 class WanAbrController {
@@ -53,7 +58,7 @@ public:
     using Clock = std::chrono::steady_clock;
     using Now = std::function<Clock::time_point()>;
 
-    static constexpr std::array<int, 4> coarseTiers{1500, 3000, 6000, 12000};
+    static constexpr std::array<int, 8> coarseTiers{1500, 2500, 4000, 6000, 9000, 14000, 20000, 28000};
 
     explicit WanAbrController(WanAbrConfig config = {}, Now clock = Clock::now)
         : config_(config),
@@ -68,6 +73,36 @@ public:
         }
     }
 
+    void setBitrateBounds(int min_kbps, int max_kbps) {
+        min_kbps = std::max(1, min_kbps);
+        max_kbps = std::max(min_kbps, max_kbps);
+        if (max_kbps > config_.max_bitrate_kbps && healthy_since_) {
+            expedite_ramp_ = true;
+        }
+        config_.min_bitrate_kbps = min_kbps;
+        config_.max_bitrate_kbps = max_kbps;
+        target_bitrate_kbps_ = std::clamp(target_bitrate_kbps_, min_kbps, max_kbps);
+        const auto bounded = std::clamp(output_bitrate_kbps_, min_kbps, max_kbps);
+        if (coarse_mode_ && bounded != output_bitrate_kbps_) last_coarse_change_ = now_();
+        output_bitrate_kbps_ = bounded;
+    }
+
+    void setMaxBitrateKbps(int max_kbps) { setBitrateBounds(config_.min_bitrate_kbps, max_kbps); }
+
+    void setQualityMode(VideoQualityMode quality, int requested_fps = 60) noexcept {
+        requested_fps_ = requested_fps;
+        if (quality == quality_) return;
+        quality_ = quality;
+        below_downscale_since_.reset();
+        above_upscale_since_.reset();
+    }
+
+    int recommendedMaxFps() const noexcept {
+        if (quality_ == VideoQualityMode::Smooth) return output_bitrate_kbps_ < 2000 ? std::min(30, requested_fps_) : requested_fps_;
+        if (output_bitrate_kbps_ < 3000) return 20;
+        return output_bitrate_kbps_ < 6000 ? 30 : 60;
+    }
+
     bool coarseMode() const noexcept { return coarse_mode_; }
     int bitrateKbps() const noexcept { return output_bitrate_kbps_; }
     int targetBitrateKbps() const noexcept { return target_bitrate_kbps_; }
@@ -79,6 +114,7 @@ public:
         target_bitrate_kbps_ = std::clamp(config_.initial_bitrate_kbps, config_.min_bitrate_kbps, config_.max_bitrate_kbps);
         output_bitrate_kbps_ = target_bitrate_kbps_;
         downscaled_ = false;
+        expedite_ramp_ = false;
         base_rtt_ms_ = 0.0;
         rtt_window_.clear();
         last_sample_.reset();
@@ -90,7 +126,7 @@ public:
         last_coarse_change_.reset();
     }
 
-    WanAbrDecision sample(const TransportMetrics& metrics) {
+    WanAbrDecision sample(const TransportMetrics& metrics, bool app_limited = false) {
         if (metrics.kind == TransportKind::LanTls) {
             return makeDecision(false, false, false);
         }
@@ -107,7 +143,7 @@ public:
         const bool loss_congested = metrics.loss_rate > config_.loss_drop_threshold;
         const bool rtt_congested = base_rtt_ms_ > 0.0 &&
             metrics.smoothed_rtt_ms > base_rtt_ms_ + config_.rtt_drop_delta_ms;
-        const bool pacing_congested = metrics.pacing_rate_bps > 0 &&
+        const bool pacing_congested = !app_limited && metrics.pacing_rate_bps > 0 &&
             static_cast<double>(metrics.pacing_rate_bps) * config_.bandwidth_headroom < current_bps;
         const bool congested = loss_congested || rtt_congested || pacing_congested;
 
@@ -115,8 +151,8 @@ public:
         const bool rtt_stable = base_rtt_ms_ <= 0.0 ||
             metrics.smoothed_rtt_ms < base_rtt_ms_ + config_.rtt_ramp_delta_ms;
         const bool queue_drained = metrics.max_queued_bytes == 0 ||
-            metrics.queued_bytes * 2 <= metrics.max_queued_bytes;
-        const bool pacing_headroom = metrics.pacing_rate_bps == 0 ||
+            metrics.queued_bytes <= metrics.max_queued_bytes / 2;
+        const bool pacing_headroom = app_limited || metrics.pacing_rate_bps == 0 ||
             static_cast<double>(metrics.pacing_rate_bps) * config_.bandwidth_headroom >= current_bps;
         const bool healthy = !congested && low_loss && rtt_stable && queue_drained && pacing_headroom;
 
@@ -134,9 +170,9 @@ public:
             if (healthy) {
                 if (!healthy_since_) {
                     healthy_since_ = now;
-                } else if (now - *healthy_since_ >= config_.ramp_hold) {
+                } else if (expedite_ramp_ || now - *healthy_since_ >= config_.ramp_hold) {
                     int probed = static_cast<int>(std::lround(static_cast<double>(target_bitrate_kbps_) * config_.ramp_factor));
-                    if (metrics.pacing_rate_bps > 0) {
+                    if (!app_limited && metrics.pacing_rate_bps > 0) {
                         const int pacing_cap = static_cast<int>(
                             static_cast<double>(metrics.pacing_rate_bps) * config_.bandwidth_headroom / 1000.0);
                         probed = std::min(probed, std::max(config_.min_bitrate_kbps, pacing_cap));
@@ -150,6 +186,7 @@ public:
             }
         }
 
+        expedite_ramp_ = false;
         bool bitrate_changed = false;
         if (!coarse_mode_) {
             if (output_bitrate_kbps_ != target_bitrate_kbps_) {
@@ -157,8 +194,11 @@ public:
                 bitrate_changed = true;
             }
         } else {
-            const int desired_tier = snapToCoarseTier(target_bitrate_kbps_);
-            if (desired_tier != output_bitrate_kbps_ &&
+            const int desired_tier = target_bitrate_kbps_ == config_.max_bitrate_kbps
+                ? config_.max_bitrate_kbps
+                : std::clamp(snapToCoarseTier(target_bitrate_kbps_), config_.min_bitrate_kbps, config_.max_bitrate_kbps);
+            const bool target_moved = target_bitrate_kbps_ != output_bitrate_kbps_;
+            if (target_moved && desired_tier != output_bitrate_kbps_ &&
                 (!last_coarse_change_ || now - *last_coarse_change_ >= config_.coarse_cooldown)) {
                 output_bitrate_kbps_ = desired_tier;
                 last_coarse_change_ = now;
@@ -171,7 +211,9 @@ public:
             now - *last_resolution_change_ >= config_.resolution_cooldown;
         if (!downscaled_) {
             above_upscale_since_.reset();
-            if (target_bitrate_kbps_ < config_.downscale_threshold_kbps) {
+            const int threshold = quality_ == VideoQualityMode::Smooth ? config_.smooth_downscale_threshold_kbps
+                                                                        : config_.downscale_threshold_kbps;
+            if (target_bitrate_kbps_ < threshold) {
                 if (!below_downscale_since_) {
                     below_downscale_since_ = now;
                 } else if (now - *below_downscale_since_ >= config_.downscale_hold && resolution_ready) {
@@ -203,10 +245,10 @@ public:
     }
 
     static int snapToCoarseTier(int kbps) noexcept {
-        if (kbps >= 9000) return coarseTiers[3];
-        if (kbps >= 4500) return coarseTiers[2];
-        if (kbps >= 2250) return coarseTiers[1];
-        return coarseTiers[0];
+        for (std::size_t i = 1; i < coarseTiers.size(); ++i) {
+            if (kbps < (coarseTiers[i - 1] + coarseTiers[i]) / 2) return coarseTiers[i - 1];
+        }
+        return coarseTiers.back();
     }
 
 private:
@@ -234,6 +276,7 @@ private:
             resolution_changed,
             coarse_mode_,
             base_rtt_ms_,
+            recommendedMaxFps(),
         };
     }
 
@@ -241,6 +284,9 @@ private:
     Now now_;
     int target_bitrate_kbps_;
     int output_bitrate_kbps_;
+    int requested_fps_{60};
+    VideoQualityMode quality_{VideoQualityMode::Clarity};
+    bool expedite_ramp_{};
     bool coarse_mode_{false};
     bool downscaled_{false};
     double base_rtt_ms_{0.0};

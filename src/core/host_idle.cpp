@@ -1,8 +1,13 @@
 #include "core/host_idle.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -37,7 +42,8 @@ std::uint64_t sampledDigest(const std::vector<std::uint8_t>& data) {
 } // namespace
 
 HostIdleScheduler::HostIdleScheduler(HostIdleConfig config) : config_(config) {
-    if (config_.static_threshold_ms.count() < 0 || config_.idle_keepalive_ms.count() < 0) {
+    if (config_.static_threshold_ms.count() < 0 || config_.idle_keepalive_ms.count() < 0 ||
+        (config_.static_refine_frames && config_.static_refine_interval_ms.count() <= 0)) {
         throw std::invalid_argument("Idle intervals cannot be negative");
     }
 }
@@ -50,6 +56,7 @@ IdleFrameAction HostIdleScheduler::consider(const RawVideoFrame& frame, bool use
         changed_ = now;
         sent_ = now;
         idle_ = false;
+        refine_remaining_ = 0;
         return IdleFrameAction::Encode;
     }
 
@@ -57,8 +64,16 @@ IdleFrameAction HostIdleScheduler::consider(const RawVideoFrame& frame, bool use
         sent_ = now;
         if (now - changed_ >= config_.static_threshold_ms) {
             idle_ = true;
+            refine_remaining_ = config_.static_refine_frames;
             return IdleFrameAction::Refresh;
         }
+        return IdleFrameAction::Encode;
+    }
+
+    if (refine_remaining_ != 0) {
+        if (now - sent_ < config_.static_refine_interval_ms) return IdleFrameAction::Skip;
+        --refine_remaining_;
+        sent_ = now;
         return IdleFrameAction::Encode;
     }
 
@@ -72,6 +87,7 @@ IdleFrameAction HostIdleScheduler::consider(const RawVideoFrame& frame, bool use
 void HostIdleScheduler::noteActivity(Clock::time_point now) noexcept {
     changed_ = now;
     idle_ = false;
+    refine_remaining_ = 0;
 }
 
 std::optional<HostIdleScheduler::Clock::time_point> HostIdleScheduler::nextDeadline() const {
@@ -81,6 +97,7 @@ std::optional<HostIdleScheduler::Clock::time_point> HostIdleScheduler::nextDeadl
     if (!idle_) {
         return changed_ + config_.static_threshold_ms;
     }
+    if (refine_remaining_ != 0) return sent_ + config_.static_refine_interval_ms;
     if (config_.idle_keepalive_ms.count() != 0) {
         return sent_ + config_.idle_keepalive_ms;
     }
@@ -90,6 +107,7 @@ std::optional<HostIdleScheduler::Clock::time_point> HostIdleScheduler::nextDeadl
 void HostIdleScheduler::reset() noexcept {
     previous_.reset();
     idle_ = false;
+    refine_remaining_ = 0;
 }
 
 } // namespace lanremote

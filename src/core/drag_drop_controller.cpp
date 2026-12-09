@@ -4,10 +4,24 @@
 #include "core/file_paths.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -20,7 +34,7 @@ namespace {
 
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
-constexpr std::uint64_t maxClipboardFileBytes = 50ULL * 1024 * 1024;
+constexpr std::uint64_t maxClipboardFileBytes = 200ULL * 1024 * 1024;
 
 struct Source {
     fs::path path;
@@ -739,7 +753,7 @@ bool DragDropController::probeReverse(const DragReverseProbe& probe) {
         (!self.pendingProbe.empty() && self.now() < self.probeExpires)) return false;
     if (!self.callbacks.send_control(packet)) return false;
     self.pendingProbe = probe.drag_id;
-    self.probeExpires = self.now() + 300ms;
+    self.probeExpires = self.now() + reverseDragProbeTimeout;
     return true;
 }
 
@@ -782,19 +796,27 @@ void DragDropController::cancelReverse(std::string_view drag) {
 void DragDropController::pullClipboard(const ClipboardFileList& list, std::uint64_t revision) {
     auto& self = *impl_;
     if (!self.clipboard) return;
-    std::lock_guard lock(self.mutex);
+    std::unique_lock lock(self.mutex);
     if (self.isRetired(list.drag_id)) return;
+    std::uint64_t total{};
+    for (const auto& file : list.files) {
+        if (file.size > maxClipboardFileBytes - total) {
+            self.pendingClipboard.reset();
+            if (self.incomingClipboard && self.incomingClipboard->id != list.drag_id) {
+                self.incomingClipboard->failure = "Replaced by a newer file clipboard";
+            }
+            lock.unlock();
+            if (self.callbacks.on_clipboard_too_large) self.callbacks.on_clipboard_too_large();
+            return;
+        }
+        total += file.size;
+    }
     if (self.incomingClipboard) {
         if (self.incomingClipboard->id != list.drag_id) {
             self.incomingClipboard->failure = "Replaced by a newer file clipboard";
             self.pendingClipboard = {list, revision};
         }
         return;
-    }
-    std::uint64_t total{};
-    for (const auto& file : list.files) {
-        if (file.size > maxClipboardFileBytes - total) return;
-        total += file.size;
     }
     if (list.files.empty()) return;
     self.incomingClipboard = self.makePull(list);

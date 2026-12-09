@@ -1,6 +1,9 @@
 #include "ui/file_transfer_ui.hpp"
 
+#include <QDesktopServices>
+#include <QFileInfo>
 #include <QHBoxLayout>
+#include <QUrl>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
@@ -10,6 +13,9 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <string>
 #include <utility>
 
 namespace lanremote {
@@ -114,6 +120,8 @@ void FileTransferPanel::updateTransfer(const FileTransferProgress& value) {
     row.filename->setText(filename);
     row.filename->setToolTip(filename.toHtmlEscaped());
     const bool completed = value.state == FileTransferState::Completed;
+    const bool downloaded = completed && value.incoming && value.purpose == TransferPurpose::Default &&
+        !value.saved_path_or_error.empty();
     const auto fraction = value.total_bytes == 0 ? 0.0
         : static_cast<double>(value.bytes_transferred) / static_cast<double>(value.total_bytes);
     row.progress->setValue(completed ? 100 : static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100));
@@ -130,8 +138,21 @@ void FileTransferPanel::updateTransfer(const FileTransferProgress& value) {
     if (completed || value.state == FileTransferState::Cancelled || value.state == FileTransferState::Failed) {
         row.finished = true;
         row.cancel->hide();
+        if (downloaded) {
+            const auto path = QString::fromStdString(value.saved_path_or_error);
+            row.status->setWordWrap(true);
+            row.status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            row.status->setText(tr("已下载至：%1").arg(path));
+            row.progress->hide();
+            auto* open = new QPushButton(tr("打开所在目录"), row.widget);
+            row.widget->layout()->addWidget(open);
+            connect(open, &QPushButton::clicked, this, [path] {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+            });
+            resizeRows();
+        }
         row.status->setToolTip(QString::fromStdString(value.saved_path_or_error).toHtmlEscaped());
-        QTimer::singleShot(8000, this, [this, id = value.transfer_id] {
+        QTimer::singleShot(downloaded ? 30000 : 8000, this, [this, id = value.transfer_id] {
             if (const auto finished = rows_.find(id); finished != rows_.end()) {
                 layout_->removeWidget(finished->second.widget);
                 finished->second.widget->deleteLater();

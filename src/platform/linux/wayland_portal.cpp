@@ -9,22 +9,30 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -564,7 +572,7 @@ public:
         bool fileSelection;
     };
 
-    using ReadObserver = std::function<void(std::string, std::vector<std::uint8_t>)>;
+    using ReadObserver = std::function<void(std::uint64_t, std::string, std::vector<std::uint8_t>)>;
 
     explicit ClipboardPipes(ReadObserver observer)
         : reader_([this, observer = std::move(observer)](std::stop_token stop) { readLoop(stop, observer); }),
@@ -576,9 +584,9 @@ public:
         read_.reset();
     }
 
-    void read(Descriptor fd, std::string mime) {
+    void read(Descriptor fd, std::string mime, std::uint64_t capture) {
         std::lock_guard lock(mutex_);
-        read_.emplace(ReadJob{std::move(fd), std::move(mime), generation_, Clock::now() + 3s});
+        read_.emplace(ReadJob{std::move(fd), std::move(mime), generation_, Clock::now() + 3s, capture});
         ready_.notify_all();
     }
 
@@ -601,6 +609,7 @@ private:
         std::string mime;
         std::uint64_t generation;
         Clock::time_point deadline;
+        std::uint64_t capture;
     };
     struct WriteJob {
         Descriptor fd;
@@ -625,7 +634,7 @@ private:
                 const auto count = ::read(job.fd.get(), buffer.data(), buffer.size());
                 if (count == 0) {
                     lock.lock();
-                    if (!cancelled() && !bytes.empty()) observer(std::move(job.mime), std::move(bytes));
+                    if (!cancelled() && !bytes.empty()) observer(job.capture, std::move(job.mime), std::move(bytes));
                     break;
                 }
                 if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
@@ -695,8 +704,10 @@ struct WaylandPortal::Impl {
     std::deque<SelectionRequest> selections;
     std::condition_variable_any fileSelectionChanged;
     std::uint64_t fileSelectionTransfers{};
+    WaylandFileCapture reverseCapture;
     std::mutex observerMutex;
     ClipboardObserver clipboardObserver;
+    std::function<void(std::size_t)> clipboardFilesWrittenObserver;
     bool authorizing{};
     std::atomic<bool> inputOverloaded{};
     std::jthread worker;
@@ -746,6 +757,7 @@ struct WaylandPortal::Impl {
             }
             selections.clear();
         }
+        reverseCapture.end();
         fileSelectionChanged.notify_all();
         readyChanged.notify_all();
         if (!pending.empty()) {
@@ -838,6 +850,10 @@ struct WaylandPortal::Impl {
                 pipes.invalidate();
                 selection = std::move(pending->selection);
                 success = true;
+                if (!pending->done && selection.mime == clipboardFileListMime) {
+                    std::lock_guard lock(observerMutex);
+                    if (clipboardFilesWrittenObserver) clipboardFilesWrittenObserver(selection.paths.size());
+                }
             }
         } catch (const std::exception&) {
             // The selection may have disappeared or the session may have closed.
@@ -878,12 +894,13 @@ struct WaylandPortal::Impl {
             }
             const auto preferred = selectWaylandClipboardMime(mimes);
             if (preferred.empty()) return;
+            const auto capture = reverseCapture.activeGeneration();
             auto message = clipboardMethod(owner, path, "SelectionRead");
             const char* mime = preferred.data();
             checkMemory(dbus_message_append_args(message.get(), DBUS_TYPE_STRING, &mime, DBUS_TYPE_INVALID));
             const auto reply = call(connection, message);
             Descriptor fd(basic<int>(readFrom(reply), DBUS_TYPE_UNIX_FD));
-            pipes.read(std::move(fd), std::string(preferred));
+            pipes.read(std::move(fd), std::string(preferred), capture);
         } else if (dbus_message_is_signal(signal.get(), clipboardInterface, "SelectionTransfer")) {
             const char* session{};
             const char* mime{};
@@ -1081,7 +1098,8 @@ struct WaylandPortal::Impl {
         std::optional<ClipboardPipes> pipes;
         ClipboardSelection selection;
         if (clipboardEnabled) {
-            pipes.emplace([this](std::string mime, std::vector<std::uint8_t> bytes) {
+            pipes.emplace([this](std::uint64_t capture, std::string mime, std::vector<std::uint8_t> bytes) {
+                if (reverseCapture.intercept(capture, mime, bytes)) return;
                 std::lock_guard lock(observerMutex);
                 if (clipboardObserver) clipboardObserver(std::move(mime), std::move(bytes));
             });
@@ -1241,6 +1259,21 @@ bool WaylandPortal::clipboardAvailable() const {
     return impl_->active && impl_->active->clipboardEnabled;
 }
 
+std::uint64_t WaylandPortal::beginReverseClipboardCapture() {
+    std::lock_guard lock(impl_->stateMutex);
+    return impl_->active && impl_->active->clipboardEnabled ? impl_->reverseCapture.begin() : 0;
+}
+
+void WaylandPortal::endReverseClipboardCapture() {
+    impl_->reverseCapture.end();
+}
+
+std::vector<std::filesystem::path> WaylandPortal::waitForCapturedFiles(std::uint64_t generation,
+                                                                      std::chrono::milliseconds timeout) {
+    if (generation == 0) return {};
+    return impl_->reverseCapture.wait(generation, timeout);
+}
+
 std::uint64_t WaylandPortal::fileSelectionTransferCount() const {
     std::lock_guard lock(impl_->stateMutex);
     return impl_->fileSelectionTransfers;
@@ -1258,6 +1291,11 @@ bool WaylandPortal::waitForFileSelectionConsumed(std::uint64_t after, std::chron
 void WaylandPortal::setClipboardObserver(ClipboardObserver callback) {
     std::lock_guard lock(impl_->observerMutex);
     impl_->clipboardObserver = std::move(callback);
+}
+
+void WaylandPortal::setClipboardFilesWrittenObserver(std::function<void(std::size_t)> callback) {
+    std::lock_guard lock(impl_->observerMutex);
+    impl_->clipboardFilesWrittenObserver = std::move(callback);
 }
 
 void WaylandPortal::setClipboardContent(std::string mime, std::vector<std::uint8_t> data) {

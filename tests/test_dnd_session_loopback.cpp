@@ -1,5 +1,8 @@
 #include "core/file_transfer.hpp"
 #include "core/session_host.hpp"
+#include "core/session_protocol.hpp"
+#include "net/transport.hpp"
+#include <sys/stat.h>
 #include "core/session_viewer.hpp"
 #include "net/tls_context.hpp"
 #include "net/trust_store.hpp"
@@ -8,12 +11,27 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
 #include <fstream>
+#include <ios>
+#include <iterator>
 #include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -195,7 +213,13 @@ protected:
         result.onTransferProgress = [this](FileTransferProgress progress) {
             if (progress.purpose != TransferPurpose::Default || progress.state != FileTransferState::Completed) return;
             std::lock_guard lock(mutex);
-            completedDefault = std::move(progress.transfer_id);
+            completedDefault = progress.transfer_id;
+            if (progress.incoming) receivedFiles.push_back(std::move(progress));
+            ready.notify_all();
+        };
+        result.onRemoteFileList = [this](FileListResponse response) {
+            std::lock_guard lock(mutex);
+            remoteReplies.push_back(std::move(response));
             ready.notify_all();
         };
         result.onReverseOffer = [this](DragReverseOffer offer) {
@@ -290,10 +314,143 @@ protected:
     std::vector<bool> pauses;
     fs::path opened;
     std::string completedDefault;
+    std::vector<FileTransferProgress> receivedFiles;
+    std::vector<FileListResponse> remoteReplies;
     bool connected{};
     SessionHost host{capture, input, hostId, hostTrust};
     SessionViewer viewer{viewerId, viewerTrust, callbacks()};
 };
+
+TEST_F(DndSessionLoopback, ListsRemoteFilesAndDownloadsBatchWithoutAffectingHostPush) {
+    namespace fs = std::filesystem;
+    const auto source = home.path / "Desktop";
+    const auto custom = home.path / "custom";
+    const auto viewerDownloads = home.path / "viewer-downloads";
+    fs::create_directories(source / "z-dir");
+    fs::create_directories(source / "a-dir");
+    std::vector<std::string> requested;
+    // More than the ordinary 8-transfer window, exercising queued batch downloads.
+    for (int i = 10; i < 22; ++i) {
+        const auto path = source / ("sample-" + std::to_string(i));
+        std::ofstream(path) << "fixture-" << i;
+        requested.push_back(path.string());
+    }
+    fs::create_symlink(requested.front(), source / "link");
+    ASSERT_EQ(::mkfifo((source / "named-pipe").c_str(), 0600), 0);
+    viewer.setDownloadDirectory(viewerDownloads);
+    ASSERT_TRUE(connect());
+    ASSERT_TRUE(viewer.peerSupportsRemoteFilePull());
+    const auto replyId = viewer.requestRemoteFileList("~/Desktop");
+    ASSERT_FALSE(replyId.empty());
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 3s, [&] { return !remoteReplies.empty(); }));
+        const auto& reply = remoteReplies.front();
+        ASSERT_TRUE(host.hasActiveSession());
+        ASSERT_TRUE(reply.ok);
+        EXPECT_EQ(reply.req_id, replyId);
+        EXPECT_EQ(reply.current_path, source.string());
+        EXPECT_EQ(reply.parent_path, home.path.string());
+        ASSERT_EQ(reply.entries.size(), 14u);
+        EXPECT_TRUE(reply.entries[0].is_dir);
+        EXPECT_EQ(reply.entries[0].name, "a-dir");
+        EXPECT_EQ(reply.entries[1].name, "z-dir");
+        EXPECT_EQ(reply.entries[2].path, requested.front());
+        EXPECT_EQ(reply.entries.back().path, requested.back());
+    }
+    requested.push_back((source / "a-dir").string());
+    requested.push_back((source / "missing").string());
+    requested.push_back((source / "named-pipe").string());
+    ASSERT_TRUE(viewer.requestRemoteDownload(requested, custom));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 12s, [&] { return receivedFiles.size() == 12 && remoteReplies.size() == 4; }));
+    }
+    std::vector<std::string> pushed;
+    for (int i = 10; i < 22; ++i) {
+        const auto name = "sample-" + std::to_string(i);
+        pushed.push_back(host.sendFile(source / name, name));
+    }
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 5s, [&] { return receivedFiles.size() == 24; }));
+        for (const auto& progress : receivedFiles) {
+            EXPECT_TRUE(progress.incoming);
+            const auto saved = fs::path(progress.saved_path_or_error);
+            const bool direct = std::ranges::find(pushed, progress.transfer_id) != pushed.end();
+            EXPECT_EQ(saved.parent_path(), direct ? viewerDownloads : custom);
+            EXPECT_TRUE(fs::is_regular_file(saved));
+        }
+        for (std::size_t i = 1; i < remoteReplies.size(); ++i) {
+            EXPECT_FALSE(remoteReplies[i].ok);
+            EXPECT_FALSE(remoteReplies[i].error.empty());
+        }
+    }
+    const auto digest = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), {}};
+        return sha256Hex(bytes);
+    };
+    for (int i = 10; i < 22; ++i) {
+        const auto name = "sample-" + std::to_string(i);
+        const auto expected = digest(source / name);
+        EXPECT_EQ(digest(custom / name), expected);
+        EXPECT_EQ(digest(viewerDownloads / name), expected);
+    }
+    EXPECT_EQ(std::distance(fs::directory_iterator(custom), fs::directory_iterator{}), 12);
+}
+
+TEST_F(DndSessionLoopback, ViewerConnectsToLegacyPeerAndLeavesRemotePullDisabled) {
+    TlsServer legacy(hostId, "127.0.0.1", 0);
+    std::atomic<bool> sawInput{};
+    std::jthread peer([&](std::stop_token stop) {
+        try {
+            const auto control = legacy.accept();
+            if (!control->recvPacket(2s)) return;
+            control->sendPacket(makeJsonPacket(MsgType::AuthChallenge, 0,
+                {{"nonce_hex", generateRandomHex(16)}, {"salt_hex", generateRandomHex(16)}}));
+            if (!control->recvPacket(2s)) return;
+            auto auth = session::Json{{"ok", true}, {"session_id", generateRandomHex(16)}, {"bulk", true},
+                {"app_version", "0.4.2"}, {"displays", session::Json::array({session::displayJson(capture.displays().front())})}};
+            writeOfficeCapabilities(auth, {true, false, false, DndBackend::MacOS, true});
+            control->sendPacket(makeJsonPacket(MsgType::AuthResult, 0, auth));
+            auto media = legacy.accept();
+            if (!media->recvPacket(2s)) return;
+            auto bulk = legacy.accept();
+            if (!bulk->recvPacket(2s)) return;
+            while (!stop.stop_requested()) {
+                const auto packet = control->recvPacket(200ms);
+                if (!packet) continue;
+                if (packet->header.type == MsgType::MouseEvent) {
+                    sawInput = true;
+                    ready.notify_all();
+                }
+            }
+        } catch (const std::exception&) {
+            // Closing the fixture releases any accept or receive in progress.
+        }
+    });
+    const struct StopLegacy { TlsServer& server; ~StopLegacy() { server.stop(); } } stopLegacy{legacy};
+    ViewerOptions options;
+    options.host = "127.0.0.1";
+    options.port = legacy.port();
+    options.pin = generatePin6();
+    options.expected_fingerprint = hostId.getCertFingerprintSha256();
+    viewer.connect(std::move(options));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 4s, [&] { return connected; }));
+    }
+    EXPECT_FALSE(viewer.peerSupportsRemoteFilePull());
+    EXPECT_TRUE(viewer.requestRemoteFileList().empty());
+    EXPECT_FALSE(viewer.requestRemoteDownload({"/fixture/file.txt"}));
+    viewer.sendMouseEvent(blockedMouse);
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(ready.wait_for(lock, 2s, [&] { return sawInput.load(); }));
+    }
+    viewer.disconnect();
+}
 
 TEST_F(DndSessionLoopback, HoverMovesPointerAndDeliversHintSeparatelyFromFeedback) {
     ASSERT_TRUE(connect());

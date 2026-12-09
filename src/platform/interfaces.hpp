@@ -2,12 +2,15 @@
 
 #include "core/protocol.hpp"
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lanremote {
 
@@ -64,6 +67,10 @@ public:
     virtual bool canConfirmFilePaste() const { return false; }
     virtual std::uint64_t filePasteConsumptionCounter() const { return 0; }
     virtual bool waitForFilePasteConsumed(std::uint64_t, std::chrono::milliseconds, std::stop_token) { return false; }
+    virtual bool canCaptureWaylandFiles() const { return canConfirmFilePaste(); }
+    virtual std::vector<std::filesystem::path> waitForCapturedFiles(std::uint64_t, std::chrono::milliseconds) { return {}; }
+    virtual std::uint64_t beginReverseClipboardCapture() { return 0; }
+    virtual void endReverseClipboardCapture() {}
     virtual bool writeFilesForDrop(const ClipboardFiles&, std::stop_token) { return false; }
 };
 
@@ -95,6 +102,8 @@ public:
     virtual void recordDragStart() {}
     virtual std::vector<DraggedFileMeta> captureActiveDrag(std::uint32_t, double, double) { return {}; }
     virtual void setWaylandPasteFallback(IClipboard*, bool) {}
+    virtual void setWaylandReverseCapture(bool) {}
+    virtual bool reverseCaptureReleasesPointer() const noexcept { return false; }
 };
 
 class IPermissionChecker {

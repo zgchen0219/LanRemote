@@ -4,7 +4,13 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -91,6 +97,44 @@ TEST(DndProtocol, RejectsInvalidTargetHintFields) {
     json["has_bounds"] = true;
     json["norm_h"] = 2;
     EXPECT_THROW(decodeDragMessage(makeJsonPacket(MsgType::DragTargetHint, 0, json)), std::invalid_argument);
+}
+
+TEST(DndProtocol, RemoteFileMessagesRoundTripAndNegotiateIndependently) {
+    const std::vector<RemoteFileMessage> messages{
+        FileListRequest{drag, {}},
+        FileListResponse{drag, true, "/fixture", "/",
+            {{"folder", "/fixture/folder", true, 0, 123}, {"file.txt", "/fixture/file.txt", false, 7, -1}}, true, {}},
+        FileDownloadRequest{drag, {"/fixture/file.txt", "/fixture/other.txt"}}};
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto packet = encodeRemoteFileMessage(messages[i]);
+        EXPECT_EQ(static_cast<std::uint16_t>(packet.header.type), 0x54u + i);
+        EXPECT_EQ(decodeRemoteFileMessage(decodePacket(encodePacket(packet))), messages[i]);
+    }
+    nlohmann::json handshake;
+    writeOfficeCapabilities(handshake, {true, true, true, DndBackend::MacOS, true, true});
+    EXPECT_TRUE(readOfficeCapabilities(handshake).remote_file_pull);
+    EXPECT_EQ(handshake["capabilities"].back(), "remote_file_pull_v1");
+    handshake["capabilities"].erase(handshake["capabilities"].size() - 1);
+    EXPECT_FALSE(readOfficeCapabilities(handshake).remote_file_pull);
+    EXPECT_TRUE(readOfficeCapabilities(handshake).target_hint);
+}
+
+TEST(DndProtocol, RejectsInvalidRemoteFilePathsCountsAndPayloads) {
+    EXPECT_THROW(encodeRemoteFileMessage(FileListRequest{"bad-id", {}}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileListRequest{drag, std::string(4097, 'a')}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileListRequest{drag, std::string("a\0b", 3)}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileDownloadRequest{drag, {"relative"}}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileDownloadRequest{drag, {std::string("/a\0b", 4)}}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileDownloadRequest{drag, {"/" + std::string(4096, 'a')}}), std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileDownloadRequest{drag, std::vector<std::string>(65, "/fixture")}),
+                 std::invalid_argument);
+    EXPECT_THROW(encodeRemoteFileMessage(FileDownloadRequest{drag, std::vector<std::string>(64, "/" + std::string(4095, 'x'))}),
+                 std::invalid_argument);
+    auto packet = encodeRemoteFileMessage(FileListRequest{drag, {}});
+    packet.payload.resize(remoteFilePayloadLimit + 1);
+    packet.header.payload_len = static_cast<std::uint32_t>(packet.payload.size());
+    EXPECT_THROW(decodeRemoteFileMessage(packet), std::invalid_argument);
+    EXPECT_THROW(encodeHeader(packet.header), std::invalid_argument);
 }
 
 TEST(DndProtocol, LegacyFileOfferAndOptionalHandshakeFields) {

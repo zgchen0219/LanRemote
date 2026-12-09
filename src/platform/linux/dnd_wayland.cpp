@@ -3,6 +3,12 @@
 #include "core/wayland_support.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string_view>
+#include <vector>
 
 namespace lanremote::wayland {
 namespace {
@@ -16,6 +22,20 @@ public:
     bool supportsOutboundDelivery() const noexcept override {
         const auto* clipboard = clipboard_.load();
         return enabled_ && input_ && clipboard && clipboard->supportsFileClipboard();
+    }
+
+    bool supportsReverseCapture() const noexcept override {
+        const auto* clipboard = clipboard_.load();
+        return reverseEnabled_ && input_ && clipboard && clipboard->canCaptureWaylandFiles();
+    }
+
+    void setWaylandReverseCapture(bool enabled) override { reverseEnabled_ = enabled; }
+    bool reverseCaptureReleasesPointer() const noexcept override { return true; }
+
+    std::vector<DraggedFileMeta> captureActiveDrag(std::uint32_t display, double x, double y) override {
+        auto* clipboard = clipboard_.load();
+        if (!input_ || !clipboard) return {};
+        return captureWaylandReverseDrag(*input_, *clipboard, {display, x, y}, reverseEnabled_);
     }
 
     bool supportsTargetHint() const noexcept override { return true; }
@@ -42,6 +62,7 @@ private:
     IInputInjector* const input_;
     std::atomic<IClipboard*> clipboard_{};
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> reverseEnabled_{true};
 };
 
 } // namespace

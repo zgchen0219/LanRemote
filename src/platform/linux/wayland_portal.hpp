@@ -3,6 +3,7 @@
 #include "core/wayland_support.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -54,9 +55,13 @@ public:
 
     using ClipboardObserver = std::function<void(std::string, std::vector<std::uint8_t>)>;
     bool clipboardAvailable() const;
+    std::uint64_t beginReverseClipboardCapture();
+    void endReverseClipboardCapture();
+    std::vector<std::filesystem::path> waitForCapturedFiles(std::uint64_t generation, std::chrono::milliseconds timeout);
     std::uint64_t fileSelectionTransferCount() const;
     bool waitForFileSelectionConsumed(std::uint64_t after, std::chrono::milliseconds timeout, std::stop_token stop);
     void setClipboardObserver(ClipboardObserver callback);
+    void setClipboardFilesWrittenObserver(std::function<void(std::size_t)> callback);
     void setClipboardContent(std::string mime, std::vector<std::uint8_t> data);
     void setClipboardFiles(const std::vector<std::filesystem::path>& paths);
     bool setClipboardFilesSync(const std::vector<std::filesystem::path>& paths, std::stop_token stop);

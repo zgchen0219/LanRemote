@@ -2,10 +2,18 @@
 
 #include "core/drag_drop_controller.hpp"
 
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <condition_variable>
+#include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace lanremote {
@@ -40,6 +48,11 @@ public:
 
     void markBulkUnavailable();
     bool attachBulk(const std::shared_ptr<IChannel>& bulk);
+    bool hasBulk() const;
+    bool remoteFilePullAvailable() const;
+    bool requestRemoteDownload(const FileDownloadRequest& request, std::filesystem::path directory);
+    void receiveRemoteFileRequest(const Packet& packet);
+    void noteRemoteFileResponse(const FileListResponse& response);
     void receiveDragMessage(const Packet& packet);
     DragDropController* dragController() const { return drag_.get(); }
     bool canSendDrag() const;
@@ -55,6 +68,12 @@ public:
     void close();
 
 private:
+    void serviceRemoteFileRequest(const RemoteFileMessage& message, std::stop_token stop);
+    void queueRemoteFileReply(FileListResponse response);
+    bool flushRemoteFileReplies();
+    void sendRemoteFileError(std::string id, std::string message);
+    std::filesystem::path defaultDestination(const FileOffer& offer, const std::filesystem::path& directory);
+    void consumeDownloadLocked(const std::string& id);
     void receiveBulk(Packet packet);
     void detachBulk();
     std::shared_ptr<FileTransferManager> fileManager();
@@ -75,6 +94,13 @@ private:
     bool waitingForBulk_{};
     bool closed_{};
     bool clipboardChanged_{};
+    struct DownloadBatch {
+        std::filesystem::path directory;
+        std::size_t remaining;
+    };
+    std::map<std::string, DownloadBatch> downloads_;
+    std::deque<RemoteFileMessage> pendingRemoteFiles_;
+    std::deque<Packet> pendingRemoteReplies_;
     std::deque<DragMessage> pendingDrag_;
     std::jthread clipboardWorker_;
 };

@@ -23,13 +23,24 @@
 #include <QUrl>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <system_error>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace lanremote {
 #ifdef Q_OS_MACOS
 std::int64_t macosPasteboardChangeCount();
+bool macosWritePasteboardFileUrls(const std::vector<std::filesystem::path>& paths);
 #endif
 namespace {
 
@@ -111,6 +122,11 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
 #ifdef LANREMOTE_HAS_WAYLAND
     portal_ = waylandClipboardPortal();
     if (portal_) {
+        portal_->setClipboardFilesWrittenObserver([this](std::size_t count) {
+            QMetaObject::invokeMethod(this, [this, count] {
+                if (onFilesSynced) onFilesSynced(count);
+            }, Qt::QueuedConnection);
+        });
         portal_->setClipboardObserver([this](std::string mime, std::vector<std::uint8_t> bytes) {
             std::uint64_t observed;
             {
@@ -135,7 +151,10 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
 
 QtClipboard::~QtClipboard() {
 #ifdef LANREMOTE_HAS_WAYLAND
-    if (portal_) portal_->setClipboardObserver({});
+    if (portal_) {
+        portal_->setClipboardObserver({});
+        portal_->setClipboardFilesWrittenObserver({});
+    }
 #endif
 }
 
@@ -178,6 +197,30 @@ void QtClipboard::writeFiles(const ClipboardFiles& files) {
     if (!files.paths.empty() && files.paths.size() <= dragFileLimit) {
         queueWrite(files);
     }
+}
+
+std::uint64_t QtClipboard::beginReverseClipboardCapture() {
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portal_) return portal_->beginReverseClipboardCapture();
+#endif
+    return 0;
+}
+
+void QtClipboard::endReverseClipboardCapture() {
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portal_) portal_->endReverseClipboardCapture();
+#endif
+}
+
+std::vector<std::filesystem::path> QtClipboard::waitForCapturedFiles(std::uint64_t generation,
+                                                                   std::chrono::milliseconds timeout) {
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portal_) return portal_->waitForCapturedFiles(generation, timeout);
+#else
+    static_cast<void>(generation);
+    static_cast<void>(timeout);
+#endif
+    return {};
 }
 
 bool QtClipboard::canConfirmFilePaste() const {
@@ -246,15 +289,22 @@ bool QtClipboard::applyFileUrls(const ClipboardFiles& files) {
         return true;
     }
 #endif
-    QList<QUrl> urls;
     for (const auto& path : files.paths) {
         std::error_code error;
-        if (!path.is_absolute() ||
+        if (!path.is_absolute() || path.native().find('\0') != std::string::npos ||
             !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) return false;
-        urls.push_back(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
     }
-    auto mime = std::make_unique<QMimeData>();
     const QScopedValueRollback applying(applyingRemote_, true);
+#ifdef Q_OS_MACOS
+    const bool written = macosWritePasteboardFileUrls(files.paths);
+    // The change count covers both synchronous notifications and the poller.
+    lastChangeCount_ = macosPasteboardChangeCount();
+    storeLocalSnapshot({}, {});
+    return written;
+#else
+    QList<QUrl> urls;
+    for (const auto& path : files.paths) urls.push_back(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
+    auto mime = std::make_unique<QMimeData>();
     mime->setUrls(urls);
 #ifdef Q_OS_LINUX
     mime->setData(QStringLiteral("x-special/gnome-copied-files"),
@@ -263,12 +313,10 @@ bool QtClipboard::applyFileUrls(const ClipboardFiles& files) {
     // Suppress both file-list and Qt text echoes of staged URLs.
     mime->setData(stagedUrlsMime, QByteArrayLiteral("1"));
     clipboard_->setMimeData(mime.release());
-#ifdef Q_OS_MACOS
-    lastChangeCount_ = macosPasteboardChangeCount();
-#endif
     storeLocalSnapshot({}, {});
     const auto* current = clipboard_->mimeData();
     return current && current->urls() == urls;
+#endif
 }
 
 void QtClipboard::queueWrite(Pending pending) {
@@ -333,8 +381,8 @@ void QtClipboard::updateSnapshot() {
 void QtClipboard::updatePortalSnapshot(std::string mime, std::vector<std::uint8_t> data) {
     if (data.empty() || data.size() > static_cast<std::size_t>(maxClipboardBytes)) return;
     const auto* bytes = reinterpret_cast<const char*>(data.data());
-    if (mime == "text/uri-list") {
-        storeLocalSnapshot({}, parseWaylandUriList({bytes, data.size()}));
+    if (mime == "text/uri-list" || mime == "x-special/gnome-copied-files") {
+        storeLocalSnapshot({}, parseWaylandFileSelection(mime, {bytes, data.size()}));
     } else if (mime.starts_with("image/")) {
         storeLocalSnapshot(readEncodedImage(QByteArray::fromRawData(bytes, static_cast<qsizetype>(data.size())),
                                             QByteArray::fromStdString(mime.substr(6))), {});
@@ -387,7 +435,12 @@ void QtClipboard::applyPending() {
     if (!pending) return;
     auto mime = std::make_unique<QMimeData>();
     if (const auto* files = std::get_if<ClipboardFiles>(&*pending)) {
-        static_cast<void>(applyFileUrls(*files));
+        if (applyFileUrls(*files)) {
+#ifdef LANREMOTE_HAS_WAYLAND
+            if (portal_ && portal_->clipboardAvailable()) return; // The portal reports completion asynchronously.
+#endif
+            if (onFilesSynced) onFilesSynced(files->paths.size());
+        }
         return;
     }
     auto* content = std::get_if<ClipboardContent>(&*pending);

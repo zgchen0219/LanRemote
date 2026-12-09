@@ -1,13 +1,23 @@
 #include "core/protocol.hpp"
 
-#include <set>
-#include <type_traits>
-
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <climits>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
@@ -16,6 +26,12 @@
 
 namespace lanremote {
 namespace {
+
+constexpr std::size_t payloadLimit(MsgType type) {
+    if (isRemoteFileMessage(type)) return remoteFilePayloadLimit;
+    return isDragMessage(type) ? dragPayloadLimit : maxPayloadSize;
+}
+
 
 template<class UInt>
 void writeBigEndian(std::span<std::uint8_t> bytes, std::size_t offset, UInt value) {
@@ -43,7 +59,7 @@ void require(bool valid, const char* message) {
 void validateHeader(const PacketHeader& header) {
     require(header.magic == packetMagic, "Invalid packet magic");
     require(header.version == packetVersion, "Unsupported packet version");
-    require(header.payload_len <= (isDragMessage(header.type) ? dragPayloadLimit : maxPayloadSize), "Payload exceeds 16 MiB");
+    require(header.payload_len <= payloadLimit(header.type), "Payload exceeds message limit");
 }
 
 void validateMouse(const MouseEvent& event) {
@@ -131,7 +147,7 @@ PacketHeader decodeHeader(ByteView data) {
 }
 
 Packet makePacket(MsgType type, std::uint32_t seq_or_ts, std::vector<std::uint8_t> payload) {
-    require(payload.size() <= (isDragMessage(type) ? dragPayloadLimit : maxPayloadSize), "Payload exceeds message limit");
+    require(payload.size() <= payloadLimit(type), "Payload exceeds message limit");
     return {{packetMagic, packetVersion, type, static_cast<std::uint32_t>(payload.size()), seq_or_ts},
             std::move(payload)};
 }
@@ -342,6 +358,7 @@ void writeOfficeCapabilities(Json& handshake, OfficeCapabilities caps) {
         capabilities.push_back("file_clipboard_v1");
     }
     if (caps.target_hint) capabilities.push_back("dnd_target_hint_v1");
+    if (caps.remote_file_pull) capabilities.push_back("remote_file_pull_v1");
     handshake["dnd_backend"] = backendNames.at(static_cast<std::size_t>(caps.backend));
 }
 
@@ -353,6 +370,7 @@ OfficeCapabilities readOfficeCapabilities(const Json& handshake) {
             result.reverse |= cap == "dnd_reverse_v1";
             result.file_clipboard |= cap == "file_clipboard_v1";
             result.target_hint |= cap == "dnd_target_hint_v1";
+            result.remote_file_pull |= cap == "remote_file_pull_v1";
         }
     }
     if (const auto it = handshake.find("dnd_backend"); it != handshake.end() && it->is_string()) {
@@ -362,6 +380,99 @@ OfficeCapabilities readOfficeCapabilities(const Json& handshake) {
         }
     }
     return result;
+}
+
+namespace {
+
+std::string readRemotePath(const Json& value, bool absolute, bool allowEmpty = false) {
+    auto path = readString(value, 4096);
+    if (allowEmpty && path.empty()) return path;
+    require(!path.empty() && (!absolute || std::filesystem::path(path).is_absolute()), "Invalid remote file path");
+    return path;
+}
+
+RemoteFileMessage readRemoteFile(MsgType type, const Json& value) {
+    auto id = readId(value.at("req_id"));
+    if (type == MsgType::FileListRequest) {
+        requireObject(value, 2);
+        return FileListRequest{std::move(id), readRemotePath(value.at("path"), false, true)};
+    }
+    if (type == MsgType::FileDownloadRequest) {
+        requireObject(value, 2);
+        const auto& encoded = value.at("paths");
+        requireList(encoded);
+        require(!encoded.empty(), "No requested files");
+        std::vector<std::string> paths;
+        for (const auto& path : encoded) paths.push_back(readRemotePath(path, true));
+        return FileDownloadRequest{std::move(id), std::move(paths)};
+    }
+    require(type == MsgType::FileListResponse, "Unknown remote file message");
+    requireObject(value, 7);
+    const auto& encoded = value.at("entries");
+    require(encoded.is_array() && encoded.size() <= remoteFileListLimit &&
+            value.at("ok").is_boolean() && value.at("truncated").is_boolean(), "Invalid remote directory response");
+    FileListResponse result{std::move(id), value.at("ok").get<bool>(),
+                            readRemotePath(value.at("current_path"), true, true),
+                            readRemotePath(value.at("parent_path"), true, true), {},
+                            value.at("truncated").get<bool>(), readString(value.at("error"), 4096)};
+    for (const auto& item : encoded) {
+        requireObject(item, 5);
+        const auto& time = item.at("mtime_sec");
+        auto name = readString(item.at("name"), 4096);
+        require(!name.empty() && name != "." && name != ".." && name.find('/') == name.npos &&
+                item.at("is_dir").is_boolean() && item.at("size").is_number_unsigned() &&
+                time.is_number_integer() && (!time.is_number_unsigned() ||
+                time.get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())),
+                "Invalid remote directory entry");
+        result.entries.push_back({std::move(name), readRemotePath(item.at("path"), true),
+                                  item.at("is_dir").get<bool>(), item.at("size").get<std::uint64_t>(),
+                                  time.get<std::int64_t>()});
+    }
+    require((result.ok || result.entries.empty()) && (!result.current_path.empty() || result.entries.empty()),
+            "Inconsistent remote directory response");
+    return result;
+}
+
+} // namespace
+
+Packet encodeRemoteFileMessage(const RemoteFileMessage& message) {
+    try {
+        return std::visit([](const auto& entry) {
+            using T = std::decay_t<decltype(entry)>;
+            Json value{{"req_id", entry.req_id}};
+            auto type = MsgType::FileListRequest;
+            if constexpr (std::is_same_v<T, FileListRequest>) {
+                value["path"] = entry.path;
+            } else if constexpr (std::is_same_v<T, FileDownloadRequest>) {
+                type = MsgType::FileDownloadRequest;
+                value["paths"] = entry.paths;
+            } else {
+                type = MsgType::FileListResponse;
+                require(entry.entries.size() <= remoteFileListLimit, "Too many remote directory entries");
+                auto items = Json::array();
+                for (const auto& file : entry.entries) {
+                    items.push_back({{"name", file.name}, {"path", file.path}, {"is_dir", file.is_dir},
+                                     {"size", file.size}, {"mtime_sec", file.mtime_sec}});
+                }
+                value.update({{"ok", entry.ok}, {"current_path", entry.current_path}, {"parent_path", entry.parent_path},
+                              {"entries", std::move(items)}, {"truncated", entry.truncated}, {"error", entry.error}});
+            }
+            static_cast<void>(readRemoteFile(type, value));
+            return makeJsonPacket(type, 0, value);
+        }, message);
+    } catch (const Json::exception&) {
+        throw std::invalid_argument("Invalid remote file message");
+    }
+}
+
+RemoteFileMessage decodeRemoteFileMessage(const Packet& packet) {
+    require(isRemoteFileMessage(packet.header.type) && packet.payload.size() == packet.header.payload_len &&
+            packet.payload.size() <= remoteFilePayloadLimit, "Invalid remote file packet");
+    try {
+        return readRemoteFile(packet.header.type, decodeJson(packet));
+    } catch (const Json::exception&) {
+        throw std::invalid_argument("Invalid remote file message");
+    }
 }
 
 std::string truncateDragTargetTitle(std::string_view title) {

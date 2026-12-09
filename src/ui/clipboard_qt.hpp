@@ -5,10 +5,18 @@
 #include <QObject>
 #include <QString>
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
-#include <mutex>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
 #include <variant>
+#include <vector>
 
 class QClipboard;
 
@@ -30,6 +38,9 @@ public:
     std::uint64_t revision() const override;
     void writeFiles(const ClipboardFiles& files) override;
     bool canConfirmFilePaste() const override;
+    std::uint64_t beginReverseClipboardCapture() override;
+    void endReverseClipboardCapture() override;
+    std::vector<std::filesystem::path> waitForCapturedFiles(std::uint64_t generation, std::chrono::milliseconds timeout) override;
     std::uint64_t filePasteConsumptionCounter() const override;
     bool waitForFilePasteConsumed(std::uint64_t after, std::chrono::milliseconds timeout, std::stop_token stop) override;
     bool writeFilesForDrop(const ClipboardFiles& files, std::stop_token stop) override;
@@ -37,6 +48,7 @@ public:
     // Copy UI data that is local to this device, such as the Host PIN.
     void copyLocalText(const QString& text);
     std::function<void()> onChange;
+    std::function<void(std::size_t)> onFilesSynced;
 
 private:
     void updateSnapshot();
