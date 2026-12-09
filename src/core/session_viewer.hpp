@@ -89,6 +89,9 @@ public:
     void selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width = 0, int max_height = 0,
                        std::string_view quality_mode = "clarity");
     OsType remoteOs() const noexcept;
+    std::string peerFingerprint() const;
+    std::string remoteHostName() const;
+    TransportKind transportKind() const noexcept;
 
     // Setup before connect(). Keep the clipboard adapter alive until disconnect() returns.
     void setClipboard(IClipboard* clipboard);

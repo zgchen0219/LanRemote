@@ -32,14 +32,22 @@ RemoteFilesDialog::RemoteFilesDialog(SessionViewer& session, QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose);
     resize(780, 460);
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(10);
     auto* toolbar = new QHBoxLayout;
+    toolbar->setSpacing(6);
     auto* home = new QPushButton(tr("主目录"), this);
     auto* desktop = new QPushButton(tr("桌面"), this);
     auto* downloads = new QPushButton(tr("下载"), this);
     up_ = new QPushButton(tr("上一级"), this);
     up_->setEnabled(false);
     auto* refresh = new QPushButton(tr("刷新"), this);
-    for (auto* button : {home, desktop, downloads, up_, refresh}) toolbar->addWidget(button);
+    for (auto* button : {home, desktop, downloads, up_, refresh}) {
+        button->setProperty("buttonRole", QStringLiteral("ghost"));
+        button->setCursor(Qt::PointingHandCursor);
+        toolbar->addWidget(button);
+    }
+    toolbar->addStretch(1);
     layout->addLayout(toolbar);
     connect(home, &QPushButton::clicked, this, [this] { request({}); });
     connect(desktop, &QPushButton::clicked, this, [this] { request("~/Desktop"); });
@@ -74,9 +82,15 @@ RemoteFilesDialog::RemoteFilesDialog(SessionViewer& session, QWidget* parent)
     status_->setWordWrap(true);
     layout->addWidget(status_);
     auto* actions = new QHBoxLayout;
+    actions->setSpacing(8);
     auto* downloadDefault = new QPushButton(tr("下载到默认下载目录"), this);
+    downloadDefault->setProperty("buttonRole", QStringLiteral("primary"));
+    downloadDefault->setCursor(Qt::PointingHandCursor);
     auto* downloadCustom = new QPushButton(tr("下载到指定目录…"), this);
+    downloadCustom->setProperty("buttonRole", QStringLiteral("soft"));
+    downloadCustom->setCursor(Qt::PointingHandCursor);
     auto* close = new QPushButton(tr("关闭"), this);
+    close->setCursor(Qt::PointingHandCursor);
     actions->addWidget(downloadDefault);
     actions->addWidget(downloadCustom);
     actions->addStretch();

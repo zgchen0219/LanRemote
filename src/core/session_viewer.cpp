@@ -48,6 +48,21 @@ public:
 
     OsType remoteOs() const noexcept { return remoteOs_.load(); }
 
+    std::string peerFingerprint() const {
+        std::lock_guard lock(mutex_);
+        return lastServerFp_;
+    }
+
+    std::string remoteHostName() const {
+        std::lock_guard lock(mutex_);
+        return remoteHostName_;
+    }
+
+    TransportKind transportKind() const noexcept {
+        std::lock_guard lock(mutex_);
+        return transport_kind_;
+    }
+
     std::shared_ptr<OfficeChannels> office() {
         std::lock_guard lock(mutex_);
         return office_;
@@ -351,7 +366,11 @@ private:
         const auto sessionId = auth.at("session_id").get<std::string>();
         remoteOs_ = parseOs(auth.value("host_os", "unknown"));
         input_backend_ = auth.value("input_backend", "");
-        transport_kind_ = kind;
+        {
+            std::lock_guard lock(mutex_);
+            transport_kind_ = kind;
+            remoteHostName_ = auth.value("host_name", "");
+        }
         remote_app_version_ = auth.value("app_version", "");
         std::vector<DisplayInfo> displays;
         for (const auto& display : auth.at("displays")) {
@@ -656,7 +675,7 @@ private:
     OfficeOptions officeOptions_;
     std::shared_ptr<OfficeChannels> office_;
     std::atomic<OsType> remoteOs_{OsType::Unknown};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable_any ready_;
     Connection control_;
     Connection media_;
@@ -667,6 +686,7 @@ private:
     bool awaitingKey_{true};
     std::string reason_;
     std::string lastServerFp_;
+    std::string remoteHostName_;
     std::string backend_;
     std::string input_backend_;
     TransportKind transport_kind_{TransportKind::LanTls};
@@ -791,6 +811,21 @@ void SessionViewer::selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fp
 OsType SessionViewer::remoteOs() const noexcept {
     const auto state = impl_->connection();
     return state ? state->remoteOs() : OsType::Unknown;
+}
+
+std::string SessionViewer::peerFingerprint() const {
+    const auto state = impl_->connection();
+    return state ? state->peerFingerprint() : std::string{};
+}
+
+std::string SessionViewer::remoteHostName() const {
+    const auto state = impl_->connection();
+    return state ? state->remoteHostName() : std::string{};
+}
+
+TransportKind SessionViewer::transportKind() const noexcept {
+    const auto state = impl_->connection();
+    return state ? state->transportKind() : TransportKind::LanTls;
 }
 
 void SessionViewer::setClipboard(IClipboard* clipboard) {

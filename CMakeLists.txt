@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LanRemote VERSION 0.4.3 LANGUAGES C CXX)
+project(LanRemote VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -65,7 +65,7 @@ add_library(lanremote_core STATIC
     src/core/host_idle.cpp src/core/office_keys.cpp
     src/core/wayland_support.cpp src/core/wayland_portal_store.cpp
     src/net/wan_udp_mux.cpp src/net/signal_client.cpp src/net/nat_puncher.cpp src/net/quic_transport.cpp src/net/connection_arbiter.cpp
-    src/net/wan_config.cpp src/net/wan_runtime.cpp
+    src/net/wan_config.cpp src/net/wan_runtime.cpp src/net/saved_devices.cpp
     src/net/tls_context.cpp src/net/transport.cpp src/net/discovery.cpp src/net/trust_store.cpp src/net/network_utils.cpp
     src/codec/encoder.cpp src/codec/decoder.cpp)
 target_include_directories(lanremote_core PUBLIC src)
@@ -102,12 +102,14 @@ if(LANREMOTE_BUILD_GUI)
     endif()
     set(CMAKE_AUTOMOC ON)
     add_library(lanremote_app STATIC
+        src/ui/ui_theme.cpp src/ui/device_card.cpp
         src/ui/main_window.cpp src/ui/viewer_window.cpp src/ui/video_widget.cpp
         src/ui/clipboard_qt.cpp src/ui/file_transfer_ui.cpp src/ui/remote_files_dialog.cpp src/ui/outbound_drag_qt.cpp)
     if(APPLE)
         target_sources(lanremote_app PRIVATE src/ui/outbound_drag_macos.mm)
     endif()
     target_link_libraries(lanremote_app PUBLIC lanremote_core Qt6::Widgets Qt6::OpenGLWidgets Qt6::OpenGL)
+    target_compile_definitions(lanremote_app PRIVATE LANREMOTE_VERSION="${PROJECT_VERSION}")
     lanremote_add_platform(lanremote_app)
     lanremote_warnings(lanremote_app)
     set(CMAKE_AUTOMOC OFF)
@@ -149,7 +151,8 @@ if(LANREMOTE_BUILD_TESTS)
         tests/test_dnd_session_loopback.cpp
         tests/test_office_policy.cpp tests/test_file_transfer_reliability.cpp
         tests/test_wayland_support.cpp tests/test_wan_foundation.cpp
-        tests/test_quic_session_loopback.cpp tests/test_wan_abr_and_reconnect.cpp)
+        tests/test_quic_session_loopback.cpp tests/test_wan_abr_and_reconnect.cpp
+        tests/test_saved_devices.cpp)
     target_link_libraries(lanremote_tests PRIVATE lanremote_core GTest::gtest_main)
     lanremote_warnings(lanremote_tests)
     include(GoogleTest)

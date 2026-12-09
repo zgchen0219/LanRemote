@@ -12,35 +12,38 @@
 #include "platform/factory.hpp"
 #include "platform/interfaces.hpp"
 #include "ui/clipboard_qt.hpp"
+#include "ui/device_card.hpp"
 #include "ui/file_transfer_ui.hpp"
 #include "ui/file_urls.hpp"
+#include "ui/ui_theme.hpp"
 #include "ui/viewer_window.hpp"
 
-#include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
-#include <QFileDialog>
+#include <QEvent>
 #include <QFile>
-#include <QDialogButtonBox>
-#include <QFontDatabase>
+#include <QFileDialog>
 #include <QFormLayout>
-#include <QGridLayout>
-#include <QGroupBox>
+#include <QFrame>
 #include <QHBoxLayout>
-#include <QHeaderView>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
@@ -48,10 +51,11 @@
 #include <QStyle>
 #include <QSysInfo>
 #include <QSystemTrayIcon>
-#include <QTableWidget>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <asio/ip/address.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -72,14 +76,14 @@
 #include <utility>
 #include <vector>
 
+#ifndef LANREMOTE_VERSION
+#define LANREMOTE_VERSION "0.5.0"
+#endif
+
 namespace lanremote {
 namespace {
 
 constexpr std::uint16_t defaultPort = 17890;
-constexpr auto deviceRole = Qt::UserRole;
-constexpr auto hostRole = Qt::UserRole + 1;
-constexpr auto portRole = Qt::UserRole + 2;
-constexpr auto lastSeenRole = Qt::UserRole + 3;
 
 constexpr auto localOs =
 #ifdef Q_OS_MACOS
@@ -91,6 +95,13 @@ constexpr auto localOs =
 #endif
 
 QString text(const std::string& content) { return QString::fromStdString(content); }
+
+QString formatPinSpaced(const QString& pin) {
+    if (pin.size() == 6) {
+        return pin.left(3) + QLatin1Char(' ') + pin.mid(3);
+    }
+    return pin;
+}
 
 QString connectionReason(const std::string& reason, bool connecting) {
     const auto detail = text(reason);
@@ -127,6 +138,9 @@ QString connectionReason(const std::string& reason, bool connecting) {
     if (lower.contains(QStringLiteral("incorrect pin"))) {
         return MainWindow::tr("PIN 不正确，请使用被控端当前显示的六位 PIN。");
     }
+    if (lower.contains(QStringLiteral("a pin is required for an unknown certificate"))) {
+        return MainWindow::tr("此设备尚未信任，请通过右键「输入 PIN 连接」或上方输入框输入六位 PIN。");
+    }
     if (lower.contains(QStringLiteral("display")) || lower.contains(QStringLiteral("screen recording"))) {
         return MainWindow::tr("被控端没有可用画面，请检查屏幕录制权限。");
     }
@@ -135,14 +149,14 @@ QString connectionReason(const std::string& reason, bool connecting) {
         lower.contains(QStringLiteral("wan handshake timed out")) ||
         lower.contains(QStringLiteral("quic connection cancelled or timed out")) ||
         lower == QStringLiteral("timeout")) {
-        return MainWindow::tr("公网连接超时，请确认双端「公网状态」均显示公网就绪，检查是否存在随机端口对称 NAT 或双端对称 NAT，并排查 UDP 防火墙或代理干扰。详情：%1")
+        return MainWindow::tr("公网连接超时，请确认双端「公网状态」均显示公网就绪，并排查 UDP 防火墙或代理干扰。详情：%1")
             .arg(detail);
     }
     if (lower.contains(QStringLiteral("timed out")) || lower.contains(QStringLiteral("timeout")) ||
         lower.contains(QStringLiteral("refused")) || lower.contains(QStringLiteral("unreachable")) ||
         lower.contains(QStringLiteral("permission denied")) ||
         (connecting && lower.contains(QStringLiteral("unexpected session message")))) {
-        return MainWindow::tr("连接失败，请核对被控端的局域网 IP、确认已开启主机模式，并检查两端防火墙是否放行 TCP 17890 或自定义端口。详情：%1")
+        return MainWindow::tr("连接失败，请核对被控端局域网 IP、确认已开启主机模式，并检查防火墙是否放行端口。详情：%1")
             .arg(detail);
     }
     return connecting ? MainWindow::tr("连接失败 · %1").arg(detail)
@@ -159,28 +173,31 @@ QString natTypeLabel(signal::NatType nat) {
     return MainWindow::tr("未知 NAT");
 }
 
-QString localIpv4() {
+QString primaryLocalIpv4() {
     QStringList addresses;
-    for (const auto& interface : localLanInterfaces(false)) {
-        addresses.append(QString::fromStdString(interface.address));
+    for (const auto& iface : localLanInterfaces(false)) {
+        addresses.append(QString::fromStdString(iface.address));
+    }
+    addresses.removeDuplicates();
+    return addresses.isEmpty() ? QStringLiteral("—") : addresses.first();
+}
+
+QString allLocalIpv4() {
+    QStringList addresses;
+    for (const auto& iface : localLanInterfaces(false)) {
+        addresses.append(QString::fromStdString(iface.address));
     }
     addresses.removeDuplicates();
     return addresses.isEmpty() ? QStringLiteral("—") : addresses.join(QStringLiteral(" · "));
 }
 
-QString osLabel(OsType os) {
-    switch (os) {
-    case OsType::MacOS: return QStringLiteral("macOS");
-    case OsType::Linux: return QStringLiteral("Linux");
-    case OsType::Unknown: return QObject::tr("未知");
-    }
-    return QObject::tr("未知");
-}
-
-QLabel* valueLabel(QString value, QWidget* parent) {
+QLabel* valueLabel(QString value, QWidget* parent, const char* role = nullptr) {
     auto* label = new QLabel(std::move(value), parent);
     label->setTextFormat(Qt::PlainText);
     label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    if (role) {
+        label->setProperty("textRole", QString::fromLatin1(role));
+    }
     return label;
 }
 
@@ -194,7 +211,7 @@ bool acceptablePin(const QLineEdit& field) {
     return field.text().isEmpty() || field.hasAcceptableInput();
 }
 
-qlonglong monotonicMilliseconds() {
+qint64 monotonicMilliseconds() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -205,6 +222,47 @@ QString groupFingerprint(const QString& fingerprint) {
         groups.append(fingerprint.mid(i, 8));
     }
     return groups.join(QLatin1Char(' '));
+}
+
+void setButtonActive(QPushButton* button, bool active) {
+    if (!button) return;
+    button->setProperty("active", active);
+    button->style()->unpolish(button);
+    button->style()->polish(button);
+    button->update();
+}
+
+void flashButtonCopied(QPushButton* button, const QString& originalText) {
+    if (!button) return;
+    button->setText(QObject::tr("已复制 ✓"));
+    QPointer<QPushButton> safeBtn(button);
+    QTimer::singleShot(1500, button, [safeBtn, originalText] {
+        if (safeBtn) {
+            safeBtn->setText(originalText);
+        }
+    });
+}
+
+QIcon renderAppIcon() {
+    BrandLogoWidget logo(64);
+    QPixmap pixmap(64, 64);
+    pixmap.fill(Qt::transparent);
+    logo.render(&pixmap);
+    return QIcon(pixmap);
+}
+
+bool parseHostPortInput(const QString& raw, std::string& hostOut, std::uint16_t& portOut) {
+    const auto trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) return false;
+    const QUrl parsed(QStringLiteral("lanremote://") + trimmed, QUrl::StrictMode);
+    const auto port = parsed.port(defaultPort);
+    if (!parsed.isValid() || parsed.host().isEmpty() || !parsed.userInfo().isEmpty() ||
+        !parsed.path().isEmpty() || parsed.hasQuery() || parsed.hasFragment() || port <= 0 || port > 65535) {
+        return false;
+    }
+    hostOut = parsed.host().toStdString();
+    portOut = static_cast<std::uint16_t>(port);
+    return true;
 }
 
 } // namespace
@@ -223,6 +281,8 @@ struct MainWindow::ViewerUiState {
     std::map<std::string, FileTransferProgress> pending_progress;
     bool progress_posted{};
     std::shared_ptr<WanDialContext> active_wan_dial;
+    std::string connected_lan_host;
+    std::uint16_t connected_lan_port{0};
 };
 
 MainWindow::MainWindow(QWidget* parent)
@@ -235,38 +295,19 @@ MainWindow::MainWindow(QWidget* parent)
         local_name_ = QStringLiteral("LanRemote");
     }
     setWindowTitle(QStringLiteral("LanRemote"));
-    resize(880, 720);
-    setMinimumWidth(680);
+    setWindowIcon(renderAppIcon());
+    resize(1020, 690);
+    setMinimumSize(840, 580);
+    setAcceptDrops(true);
 
-    auto* content = new QWidget(this);
-    setCentralWidget(content);
-    auto* sections = new QVBoxLayout(content);
-    sections->setContentsMargins(20, 18, 20, 14);
-    sections->setSpacing(14);
+    buildUi();
 
-    permission_bar_ = new QWidget(content);
-    auto* permissions = new QHBoxLayout(permission_bar_);
-    permissions->setContentsMargins(0, 0, 0, 0);
-    permission_text_ = valueLabel({}, permission_bar_);
-    permission_text_->setWordWrap(true);
-    auto permissionFont = permission_text_->font();
-    permissionFont.setBold(true);
-    permission_text_->setFont(permissionFont);
-    auto* open_settings = new QPushButton(usesWaylandPortal()
-        ? tr("授权屏幕录制与远程控制") : tr("打开系统权限设置"), permission_bar_);
-    auto* check_permissions = new QPushButton(tr("重新检测"), permission_bar_);
-    permissions->addWidget(permission_text_, 1);
-    permissions->addWidget(open_settings);
-    permissions->addWidget(check_permissions);
-    sections->addWidget(permission_bar_);
-    connect(check_permissions, &QPushButton::clicked, this, [this] { refreshPermission(); });
-    connect(open_settings, &QPushButton::clicked, this, [this] {
-        if (!permissions_->canCaptureScreen()) {
-            permissions_->requestScreenCapture();
-        } else if (!permissions_->canInjectInput()) {
-            permissions_->requestInputInjection();
+    statusBar()->showMessage(tr("正在扫描局域网设备…"));
+    refreshPermission();
+    connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive && !closing_) {
+            refreshPermission();
         }
-        refreshPermission();
     });
 
     if (usesWaylandPortal()) {
@@ -276,209 +317,14 @@ MainWindow::MainWindow(QWidget* parent)
         portal_status->start();
     }
 
-    proxy_warning_bar_ = new QWidget(content);
-    proxy_warning_bar_->setStyleSheet(QStringLiteral(
-        "background-color: #FFF8DC; color: #5C4300; border: 1px solid #E5C158; border-radius: 4px;"));
-    auto* proxy_layout = new QHBoxLayout(proxy_warning_bar_);
-    proxy_layout->setContentsMargins(10, 6, 10, 6);
-    proxy_warning_text_ = valueLabel(
-        tr("检测到代理 TUN（如 Clash）可能拦截公网打洞：建议在「公网信令设置」中启用「公网直绑物理网卡绕过代理 TUN」，或在代理分流中放行信令 IP。"),
-        proxy_warning_bar_);
-    proxy_warning_text_->setWordWrap(true);
-    auto* open_wan_cfg = new QPushButton(tr("公网信令设置…"), proxy_warning_bar_);
-    proxy_layout->addWidget(proxy_warning_text_, 1);
-    proxy_layout->addWidget(open_wan_cfg);
-    proxy_warning_bar_->hide();
-    sections->addWidget(proxy_warning_bar_);
-    connect(open_wan_cfg, &QPushButton::clicked, this, [this] { openWanSettingsDialog(); });
-
-    auto* local = new QGroupBox(tr("本机被控"), content);
-    auto* local_layout = new QGridLayout(local);
-    host_enabled_ = new QCheckBox(tr("启用 Host"), local);
-    host_enabled_->setChecked(true);
-    host_state_ = valueLabel(tr("正在启动"), local);
-    auto* host_controls = new QHBoxLayout;
-    host_controls->addWidget(host_state_, 1);
-    host_controls->addWidget(host_enabled_);
-    local_layout->addLayout(host_controls, 0, 0, 1, 4);
-
-    const auto add_value = [&](QString label, QLabel* value, int row, int column) {
-        auto* caption = new QLabel(std::move(label), local);
-        local_layout->addWidget(caption, row, column);
-        local_layout->addWidget(value, row, column + 1);
-    };
-    add_value(tr("本机名称"), valueLabel(local_name_, local), 1, 0);
-    port_label_ = valueLabel(QStringLiteral("—"), local);
-    add_value(tr("监听端口"), port_label_, 1, 2);
-    lan_ipv4_label_ = valueLabel(localIpv4(), local);
-    add_value(tr("局域网 IPv4"), lan_ipv4_label_, 2, 0);
-    fingerprint_label_ = valueLabel(QStringLiteral("—"), local);
-    auto* certificate = new QHBoxLayout;
-    auto* show_fingerprint = new QPushButton(tr("查看"), local);
-    show_fingerprint->setAccessibleName(tr("查看完整证书指纹"));
-    certificate->addWidget(fingerprint_label_);
-    certificate->addWidget(show_fingerprint);
-    certificate->addStretch();
-    local_layout->addWidget(new QLabel(tr("证书指纹"), local), 2, 2);
-    local_layout->addLayout(certificate, 2, 3);
-    connect(show_fingerprint, &QPushButton::clicked, this, [this] {
-        if (identity_) {
-            try {
-                QMessageBox box(QMessageBox::Information, tr("本机证书指纹"),
-                    groupFingerprint(text(identity_->getCertFingerprintSha256())), QMessageBox::Ok, this);
-                box.setTextFormat(Qt::PlainText);
-                box.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-                box.exec();
-            } catch (const std::exception& error) {
-                statusBar()->showMessage(tr("读取指纹失败 · %1").arg(text(error.what())), 6000);
-            }
-        }
-    });
-
-    pin_label_ = valueLabel(pin_, local);
-    auto pin_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    pin_font.setPointSize(29);
-    pin_font.setBold(true);
-    pin_label_->setFont(pin_font);
-    add_value(tr("临时 PIN"), pin_label_, 3, 0);
-    host_send_files_ = new QPushButton(tr("发送文件给控制端…"), local);
-    host_send_files_->setEnabled(false);
-    setAcceptDrops(true);
-    connect(host_send_files_, &QPushButton::clicked, this, [this] {
-        if (!host_ || !host_->hasActiveSession()) return;
-        std::vector<std::filesystem::path> paths;
-        for (const auto& name : QFileDialog::getOpenFileNames(this, tr("发送文件给控制端"))) {
-            paths.emplace_back(QFile::encodeName(name).constData());
-        }
-        sendFilesToViewer(paths);
-    });
     auto* hostSessionTimer = new QTimer(this);
     connect(hostSessionTimer, &QTimer::timeout, this, [this] {
-        host_send_files_->setEnabled(!closing_ && host_ && host_->hasActiveSession());
+        const bool active = !closing_ && host_ && host_->hasActiveSession();
+        host_send_files_->setEnabled(active);
+        host_send_files_->setText(active ? tr("发送文件给当前控制端…") : tr("发送文件（等待控制端连入）"));
     });
-    hostSessionTimer->start(300);
-    refresh_pin_ = new QPushButton(tr("刷新 PIN"), local);
-    local_layout->addWidget(refresh_pin_, 3, 2, 1, 2, Qt::AlignRight);
+    hostSessionTimer->start(350);
 
-    wan_enabled_ = new QCheckBox(tr("公网 P2P 待机"), local);
-    wan_id_label_ = valueLabel(QStringLiteral("—"), local);
-    auto id_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    id_font.setBold(true);
-    wan_id_label_->setFont(id_font);
-    copy_card_ = new QPushButton(tr("复制设备名片（含完整指纹）"), local);
-    wan_settings_ = new QPushButton(tr("公网信令设置…"), local);
-    auto* wan_row = new QHBoxLayout;
-    wan_row->addWidget(wan_enabled_);
-    wan_row->addSpacing(8);
-    wan_row->addWidget(new QLabel(tr("短 ID："), local));
-    wan_row->addWidget(wan_id_label_);
-    wan_row->addWidget(copy_card_);
-    wan_row->addStretch();
-    wan_row->addWidget(wan_settings_);
-    local_layout->addLayout(wan_row, 4, 0, 1, 4);
-
-    wan_status_label_ = valueLabel(tr("公网未启用"), local);
-    local_layout->addWidget(new QLabel(tr("公网状态"), local), 5, 0);
-    local_layout->addWidget(wan_status_label_, 5, 1, 1, 3);
-
-    wan_trusted_only_ = new QCheckBox(tr("仅允许已信任设备公网连入"), local);
-    wan_trusted_only_->setChecked(true);
-    wan_allow_pin_ = new QCheckBox(tr("临时允许陌生设备凭 6 位 PIN 从公网连入"), local);
-    wan_allow_pin_->setChecked(false);
-    auto* policy_row = new QHBoxLayout;
-    policy_row->addWidget(wan_trusted_only_);
-    policy_row->addSpacing(12);
-    policy_row->addWidget(wan_allow_pin_);
-#ifdef Q_OS_MACOS
-    prevent_sleep_ = new QCheckBox(tr("公网待机防休眠（允许息屏）"), local);
-    policy_row->addSpacing(12);
-    policy_row->addWidget(prevent_sleep_);
-    connect(prevent_sleep_, &QCheckBox::toggled, this, [this](bool checked) {
-        wan_config_.prevent_sleep_on_wan = checked;
-        if (wan_store_) {
-            try { wan_store_->save(wan_config_); } catch (...) {}
-        }
-        updatePowerAssertion();
-    });
-#endif
-    policy_row->addStretch();
-    local_layout->addLayout(policy_row, 6, 0, 1, 4);
-
-    local_layout->setColumnStretch(1, 2);
-    local_layout->setColumnStretch(3, 1);
-    sections->addWidget(local);
-    connect(host_enabled_, &QCheckBox::toggled, this, [this](bool enabled) { toggleHost(enabled); });
-    connect(refresh_pin_, &QPushButton::clicked, this, [this] { refreshPin(); });
-    connect(wan_enabled_, &QCheckBox::toggled, this, [this](bool enabled) { toggleWanStandby(enabled); });
-    connect(copy_card_, &QPushButton::clicked, this, [this] { copyDeviceCard(); });
-    connect(wan_settings_, &QPushButton::clicked, this, [this] { openWanSettingsDialog(); });
-    connect(wan_trusted_only_, &QCheckBox::toggled, this, [this](bool checked) {
-        const QSignalBlocker blocker(wan_allow_pin_);
-        wan_allow_pin_->setChecked(!checked);
-        applyWanAccessPolicy();
-    });
-    connect(wan_allow_pin_, &QCheckBox::toggled, this, [this](bool checked) {
-        const QSignalBlocker blocker(wan_trusted_only_);
-        wan_trusted_only_->setChecked(!checked);
-        applyWanAccessPolicy();
-    });
-
-    auto* lan = new QGroupBox(tr("局域网设备"), content);
-    auto* lan_layout = new QVBoxLayout(lan);
-    devices_ = new QTableWidget(0, 4, lan);
-    devices_->setHorizontalHeaderLabels({tr("设备名"), tr("系统"), tr("IP:端口"), tr("指纹前缀")});
-    devices_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    for (int i = 1; i < devices_->columnCount(); ++i) {
-        devices_->horizontalHeader()->setSectionResizeMode(i, QHeaderView::ResizeToContents);
-    }
-    devices_->verticalHeader()->hide();
-    devices_->setSelectionMode(QAbstractItemView::SingleSelection);
-    devices_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    devices_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    devices_->setAlternatingRowColors(true);
-    devices_->setAccessibleName(tr("发现的远程设备"));
-    lan_layout->addWidget(devices_, 1);
-    connect_selected_ = new QPushButton(tr("连接所选设备"), lan);
-    connect_selected_->setEnabled(false);
-    lan_layout->addWidget(connect_selected_, 0, Qt::AlignRight);
-    connect(devices_, &QTableWidget::itemSelectionChanged, this, [this] {
-        connect_selected_->setEnabled(devices_->currentRow() >= 0 && !viewer_);
-    });
-    connect(devices_, &QTableWidget::cellDoubleClicked, this, [this] { connectSelected(); });
-    connect(connect_selected_, &QPushButton::clicked, this, [this] { connectSelected(); });
-    sections->addWidget(lan, 1);
-
-    auto* manual = new QGroupBox(tr("直连 / 公网连接"), content);
-    auto* manual_layout = new QHBoxLayout(manual);
-    address_ = new QLineEdit(manual);
-    address_->setPlaceholderText(tr("192.168.1.20:17890 或公网短 ID（XXX-XXX-XXXX）/ 设备名片"));
-    address_->setAccessibleName(tr("远程地址或公网设备名片"));
-    remote_pin_ = new QLineEdit(manual);
-    configurePinField(*remote_pin_);
-    remote_pin_->setPlaceholderText(tr("六位 PIN"));
-    remote_pin_->setAccessibleName(tr("远程 PIN"));
-    remote_pin_->setToolTip(tr("已信任的设备可留空。"));
-    remote_pin_->setMaximumWidth(132);
-    connect_manual_ = new QPushButton(tr("连接"), manual);
-    cancel_connection_ = new QPushButton(tr("取消连接"), manual);
-    cancel_connection_->hide();
-    manual_layout->addWidget(address_, 1);
-    manual_layout->addWidget(remote_pin_);
-    manual_layout->addWidget(connect_manual_);
-    manual_layout->addWidget(cancel_connection_);
-    sections->addWidget(manual);
-    connect(connect_manual_, &QPushButton::clicked, this, [this] { connectManual(); });
-    connect(address_, &QLineEdit::returnPressed, this, [this] { connectManual(); });
-    connect(remote_pin_, &QLineEdit::returnPressed, this, [this] { connectManual(); });
-    connect(cancel_connection_, &QPushButton::clicked, this, [this] { stopViewer(tr("已取消连接")); });
-
-    statusBar()->showMessage(tr("正在扫描局域网"));
-    refreshPermission();
-    connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-        if (state == Qt::ApplicationActive && !closing_) {
-            refreshPermission();
-        }
-    });
     auto* expiry = new QTimer(this);
     connect(expiry, &QTimer::timeout, this, [this] {
         expireDevices();
@@ -491,7 +337,13 @@ MainWindow::MainWindow(QWidget* parent)
         identity_ = std::make_unique<TlsContext>(directory);
         trust_ = std::make_unique<TrustStore>(directory);
         wan_store_ = std::make_unique<WanConfigStore>(directory);
+        saved_store_ = std::make_unique<SavedDeviceStore>(directory);
         wan_config_ = wan_store_->load();
+        saved_devices_ = saved_store_->load();
+        if (SavedDeviceStore::importLegacyRecentPeers(saved_devices_, wan_config_.recent_wan_peers)) {
+            saveDevicesToDisk();
+        }
+
         const auto fullFp = identity_->getCertFingerprintSha256();
         fingerprint_prefix_ = text(fullFp).left(12);
         fingerprint_label_->setText(fingerprint_prefix_);
@@ -500,16 +352,16 @@ MainWindow::MainWindow(QWidget* parent)
             local_short_id_ = QString::fromLatin1(signal::formatId(signal::shortId(parsedFp)).data());
             wan_id_label_->setText(local_short_id_);
         }
+
         host_ = std::make_unique<SessionHost>(*capture_, *input_, *identity_, *trust_);
         wan_host_ = std::make_unique<WanHostRuntime>(*identity_, *host_);
-        {
-            const QSignalBlocker b1(wan_trusted_only_);
-            const QSignalBlocker b2(wan_allow_pin_);
-            const bool allowPin = wan_config_.access_policy == "trusted_or_pin";
-            wan_trusted_only_->setChecked(!allowPin);
-            wan_allow_pin_->setChecked(allowPin);
-            host_->setWanAccessPolicy(allowPin ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
-        }
+
+        const bool allowPin = wan_config_.access_policy == "trusted_or_pin";
+        wan_allow_pin_mode_ = allowPin;
+        setButtonActive(policy_trusted_btn_, !allowPin);
+        setButtonActive(policy_pin_btn_, allowPin);
+        host_->setWanAccessPolicy(allowPin ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
+
         if (prevent_sleep_) {
             const QSignalBlocker blocker(prevent_sleep_);
             prevent_sleep_->setChecked(wan_config_.prevent_sleep_on_wan);
@@ -518,12 +370,13 @@ MainWindow::MainWindow(QWidget* parent)
             const QSignalBlocker blocker(wan_enabled_);
             wan_enabled_->setChecked(wan_config_.enabled);
         }
+
         host_->setPinRotatedCallback([this](std::string) {
             QMetaObject::invokeMethod(this, [this] {
                 if (!closing_) {
                     pin_ = text(host_->currentPin());
-                    pin_label_->setText(pin_);
-                    statusBar()->showMessage(tr("警告：PIN 连续验证失败达到上限，已自动更换临时 PIN。"), 10000);
+                    pin_label_->setText(formatPinSpaced(pin_));
+                    statusBar()->showMessage(tr("安全提示：PIN 连续验证失败达到上限，已自动更换临时 PIN。"), 10000);
                 }
             }, Qt::QueuedConnection);
         });
@@ -534,24 +387,29 @@ MainWindow::MainWindow(QWidget* parent)
                 if (!closing_) QDesktopServices::openUrl(QUrl::fromLocalFile(QFile::decodeName(path.c_str())));
             }, Qt::QueuedConnection);
         });
-        local_layout->addWidget(host_send_files_, local_layout->rowCount(), 0, 1, 4);
-        if (usesWaylandPortal()) {
-            auto* paste = new QCheckBox(tr("Wayland 拖放时自动粘贴"), local);
+
+        if (usesWaylandPortal() && sidebar_extra_layout_) {
+            auto* paste = new QCheckBox(tr("Wayland 拖放时自动粘贴"), this);
             paste->setChecked(true);
-            local_layout->addWidget(paste, local_layout->rowCount(), 0, 1, 4);
+            sidebar_extra_layout_->addWidget(paste);
             connect(paste, &QCheckBox::toggled, this, [this](bool enabled) { host_->setWaylandPasteFallback(enabled); });
-            auto* reverse = new QCheckBox(tr("Wayland 拖出时自动捕获文件"), local);
+
+            auto* reverse = new QCheckBox(tr("Wayland 拖出时自动捕获文件"), this);
             reverse->setChecked(true);
             reverse->setToolTip(tr("新连接建立时协商 Wayland 反向拖出能力"));
-            local_layout->addWidget(reverse, local_layout->rowCount(), 0, 1, 4);
+            sidebar_extra_layout_->addWidget(reverse);
             connect(reverse, &QCheckBox::toggled, this, [this](bool enabled) { host_->setWaylandReverseCapture(enabled); });
         }
+
         auto* transfers = new FileTransferPanel(this);
         statusBar()->addPermanentWidget(transfers, 1);
         transfers->onCancel = [this](const std::string& id) { host_->cancelFile(id); };
         host_->setFileTransferProgress([transfers](FileTransferProgress progress) {
             transfers->postTransfer(std::move(progress));
         });
+
+        rebuildDeviceList();
+
         QTimer::singleShot(0, this, [this] {
             if (!closing_) {
                 toggleHost(host_enabled_->isChecked());
@@ -566,23 +424,21 @@ MainWindow::MainWindow(QWidget* parent)
         wan_enabled_->setEnabled(false);
         copy_card_->setEnabled(false);
         wan_settings_->setEnabled(false);
-        show_fingerprint->setEnabled(false);
+        show_fingerprint_->setEnabled(false);
         refresh_pin_->setEnabled(false);
         connect_manual_->setEnabled(false);
+        host_dot_->setTone(StatusTone::Danger);
         host_state_->setText(tr("身份初始化失败 · %1").arg(text(error.what())));
     }
+
     clipboard_->onFilesSynced = [this](std::size_t count) {
         if (!closing_ && viewer_window_) viewer_window_->showClipboardFilesSynced(count);
     };
     clipboard_->onChange = [this] {
         if (!closing_) {
             try {
-                if (host_) {
-                    host_->clipboardChanged();
-                }
-                if (viewer_) {
-                    viewer_->clipboardChanged();
-                }
+                if (host_) host_->clipboardChanged();
+                if (viewer_) viewer_->clipboardChanged();
             } catch (const std::exception& error) {
                 statusBar()->showMessage(tr("剪贴板同步失败 · %1").arg(text(error.what())), 5000);
             }
@@ -592,6 +448,489 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() { shutdown(); }
+
+void MainWindow::buildUi() {
+    auto* root = new QWidget(this);
+    setCentralWidget(root);
+    auto* split = new QHBoxLayout(root);
+    split->setContentsMargins(0, 0, 0, 0);
+    split->setSpacing(0);
+
+    // ==================== LEFT SIDEBAR: THIS DEVICE ====================
+    auto* sidebar = new QFrame(root);
+    sidebar->setObjectName(QStringLiteral("sidebarPanel"));
+    sidebar->setFixedWidth(340);
+
+    auto* sidebarOuter = new QVBoxLayout(sidebar);
+    sidebarOuter->setContentsMargins(0, 0, 0, 0);
+    sidebarOuter->setSpacing(0);
+
+    auto* sidebarScroll = new QScrollArea(sidebar);
+    sidebarScroll->setWidgetResizable(true);
+    sidebarScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sidebarScroll->viewport()->setAutoFillBackground(false);
+    auto* sidebarBody = new QWidget(sidebarScroll);
+    sidebarBody->setAutoFillBackground(false);
+    auto* side = new QVBoxLayout(sidebarBody);
+    side->setContentsMargins(18, 18, 18, 16);
+    side->setSpacing(14);
+
+    // Brand Header
+    auto* brandRow = new QHBoxLayout;
+    brandRow->setSpacing(10);
+    brandRow->addWidget(new BrandLogoWidget(34, sidebarBody));
+    auto* brandText = new QVBoxLayout;
+    brandText->setContentsMargins(0, 0, 0, 0);
+    brandText->setSpacing(1);
+    auto* appTitle = new QLabel(QStringLiteral("LanRemote"), sidebarBody);
+    appTitle->setProperty("textRole", QStringLiteral("title"));
+    auto* appSub = new QLabel(tr("跨网低延迟远程桌面"), sidebarBody);
+    appSub->setProperty("textRole", QStringLiteral("muted"));
+    brandText->addWidget(appTitle);
+    brandText->addWidget(appSub);
+    brandRow->addLayout(brandText, 1);
+    auto* verBadge = new QLabel(QStringLiteral("v%1").arg(QStringLiteral(LANREMOTE_VERSION)), sidebarBody);
+    verBadge->setProperty("badge", QStringLiteral("version"));
+    brandRow->addWidget(verBadge, 0, Qt::AlignTop);
+    side->addLayout(brandRow);
+
+    // Host Card
+    auto* hostCard = new QFrame(sidebarBody);
+    hostCard->setObjectName(QStringLiteral("sidebarCard"));
+    auto* hostLayout = new QVBoxLayout(hostCard);
+    hostLayout->setContentsMargins(14, 14, 14, 14);
+    hostLayout->setSpacing(11);
+
+    auto* hostHead = new QHBoxLayout;
+    hostHead->setSpacing(8);
+    host_dot_ = new StatusDot(StatusTone::Muted, hostCard);
+    auto* hostTitleCol = new QVBoxLayout;
+    hostTitleCol->setContentsMargins(0, 0, 0, 0);
+    hostTitleCol->setSpacing(2);
+    auto* hostTitleRow = new QHBoxLayout;
+    hostTitleRow->setContentsMargins(0, 0, 0, 0);
+    hostTitleRow->setSpacing(7);
+    auto* hostTitle = new QLabel(tr("本机被控服务"), hostCard);
+    hostTitle->setProperty("textRole", QStringLiteral("cardTitle"));
+    hostTitleRow->addWidget(host_dot_, 0, Qt::AlignVCenter);
+    hostTitleRow->addWidget(hostTitle, 1);
+    host_state_ = valueLabel(tr("正在启动…"), hostCard, "muted");
+    hostTitleCol->addLayout(hostTitleRow);
+    hostTitleCol->addWidget(host_state_);
+    host_enabled_ = new ToggleSwitch(hostCard);
+    host_enabled_->setChecked(true);
+    host_enabled_->setAccessibleName(tr("启用本机被控服务"));
+    hostHead->addLayout(hostTitleCol, 1);
+    hostHead->addWidget(host_enabled_, 0, Qt::AlignVCenter);
+    hostLayout->addLayout(hostHead);
+
+    // PIN Box
+    auto* pinBox = new QFrame(hostCard);
+    pinBox->setObjectName(QStringLiteral("pinDisplayBox"));
+    auto* pinBoxLayout = new QVBoxLayout(pinBox);
+    pinBoxLayout->setContentsMargins(12, 10, 10, 10);
+    pinBoxLayout->setSpacing(4);
+    auto* pinCaption = new QLabel(tr("临时连接 PIN"), pinBox);
+    pinCaption->setProperty("textRole", QStringLiteral("section"));
+    pinBoxLayout->addWidget(pinCaption);
+
+    auto* pinRow = new QHBoxLayout;
+    pinRow->setSpacing(6);
+    pin_label_ = valueLabel(formatPinSpaced(pin_), pinBox, "pinDigits");
+    copy_pin_btn_ = new QPushButton(tr("复制"), pinBox);
+    copy_pin_btn_->setProperty("buttonRole", QStringLiteral("soft"));
+    copy_pin_btn_->setCursor(Qt::PointingHandCursor);
+    refresh_pin_ = new QPushButton(tr("刷新"), pinBox);
+    refresh_pin_->setProperty("buttonRole", QStringLiteral("ghost"));
+    refresh_pin_->setCursor(Qt::PointingHandCursor);
+    pinRow->addWidget(pin_label_, 1);
+    pinRow->addWidget(copy_pin_btn_);
+    pinRow->addWidget(refresh_pin_);
+    pinBoxLayout->addLayout(pinRow);
+    hostLayout->addWidget(pinBox);
+
+    // Compact Host Identity Rows
+    const auto addInfoRow = [&](const QString& captionText, QLabel* valLabel, QPushButton* actionBtn) {
+        auto* row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(6);
+        auto* cap = new QLabel(captionText, hostCard);
+        cap->setProperty("textRole", QStringLiteral("muted"));
+        cap->setFixedWidth(56);
+        row->addWidget(cap);
+        row->addWidget(valLabel, 1);
+        if (actionBtn) {
+            actionBtn->setProperty("buttonRole", QStringLiteral("ghost"));
+            actionBtn->setCursor(Qt::PointingHandCursor);
+            row->addWidget(actionBtn);
+        }
+        hostLayout->addLayout(row);
+    };
+
+    auto* nameVal = valueLabel(local_name_, hostCard, "secondary");
+    addInfoRow(tr("设备名"), nameVal, nullptr);
+
+    lan_ipv4_label_ = valueLabel(allLocalIpv4(), hostCard, "monoValue");
+    lan_ipv4_label_->setToolTip(tr("局域网 IPv4 地址"));
+    copy_ip_btn_ = new QPushButton(tr("复制"), hostCard);
+    addInfoRow(tr("局域网"), lan_ipv4_label_, copy_ip_btn_);
+
+    fingerprint_label_ = valueLabel(QStringLiteral("—"), hostCard, "monoValue");
+    show_fingerprint_ = new QPushButton(tr("完整"), hostCard);
+    show_fingerprint_->setAccessibleName(tr("查看完整证书指纹"));
+    addInfoRow(tr("指纹"), fingerprint_label_, show_fingerprint_);
+
+    side->addWidget(hostCard);
+
+    // WAN P2P Card
+    auto* wanCard = new QFrame(sidebarBody);
+    wanCard->setObjectName(QStringLiteral("sidebarCard"));
+    auto* wanLayout = new QVBoxLayout(wanCard);
+    wanLayout->setContentsMargins(14, 14, 14, 14);
+    wanLayout->setSpacing(10);
+
+    auto* wanHead = new QHBoxLayout;
+    wanHead->setSpacing(7);
+    wan_dot_ = new StatusDot(StatusTone::Muted, wanCard);
+    auto* wanTitle = new QLabel(tr("公网 P2P 待机"), wanCard);
+    wanTitle->setProperty("textRole", QStringLiteral("cardTitle"));
+    wan_settings_ = new QPushButton(tr("设置"), wanCard);
+    wan_settings_->setProperty("buttonRole", QStringLiteral("ghost"));
+    wan_settings_->setCursor(Qt::PointingHandCursor);
+    wan_enabled_ = new ToggleSwitch(wanCard);
+    wan_enabled_->setAccessibleName(tr("启用公网 P2P 待机"));
+    wanHead->addWidget(wan_dot_);
+    wanHead->addWidget(wanTitle, 1);
+    wanHead->addWidget(wan_settings_);
+    wanHead->addWidget(wan_enabled_);
+    wanLayout->addLayout(wanHead);
+
+    wan_status_label_ = valueLabel(tr("公网未启用"), wanCard, "muted");
+    wan_status_label_->setWordWrap(true);
+    wanLayout->addWidget(wan_status_label_);
+
+    auto* wanIdRow = new QHBoxLayout;
+    wanIdRow->setSpacing(6);
+    auto* idCap = new QLabel(tr("短 ID"), wanCard);
+    idCap->setProperty("textRole", QStringLiteral("muted"));
+    wan_id_label_ = valueLabel(QStringLiteral("—"), wanCard, "monoValue");
+    copy_card_ = new QPushButton(tr("复制名片"), wanCard);
+    copy_card_->setProperty("buttonRole", QStringLiteral("soft"));
+    copy_card_->setCursor(Qt::PointingHandCursor);
+    copy_card_->setToolTip(tr("复制完整公网设备名片（含 SHA-256 指纹与设备名）"));
+    wanIdRow->addWidget(idCap);
+    wanIdRow->addWidget(wan_id_label_, 1);
+    wanIdRow->addWidget(copy_card_);
+    wanLayout->addLayout(wanIdRow);
+
+    // Segmented WAN Access Policy
+    auto* policyCap = new QLabel(tr("公网接入安全策略"), wanCard);
+    policyCap->setProperty("textRole", QStringLiteral("section"));
+    wanLayout->addWidget(policyCap);
+
+    auto* segBox = new QFrame(wanCard);
+    segBox->setObjectName(QStringLiteral("segmentedBox"));
+    auto* segLayout = new QHBoxLayout(segBox);
+    segLayout->setContentsMargins(3, 3, 3, 3);
+    segLayout->setSpacing(3);
+    policy_trusted_btn_ = new QPushButton(tr("仅已信任设备"), segBox);
+    policy_trusted_btn_->setProperty("buttonRole", QStringLiteral("segment"));
+    policy_trusted_btn_->setCursor(Qt::PointingHandCursor);
+    policy_pin_btn_ = new QPushButton(tr("允许 PIN 接入"), segBox);
+    policy_pin_btn_->setProperty("buttonRole", QStringLiteral("segment"));
+    policy_pin_btn_->setCursor(Qt::PointingHandCursor);
+    setButtonActive(policy_trusted_btn_, true);
+    setButtonActive(policy_pin_btn_, false);
+    segLayout->addWidget(policy_trusted_btn_, 1);
+    segLayout->addWidget(policy_pin_btn_, 1);
+    wanLayout->addWidget(segBox);
+
+#ifdef Q_OS_MACOS
+    auto* sleepRow = new QHBoxLayout;
+    sleepRow->setSpacing(8);
+    auto* sleepLbl = new QLabel(tr("待机防休眠（允许息屏）"), wanCard);
+    sleepLbl->setProperty("textRole", QStringLiteral("secondary"));
+    prevent_sleep_ = new ToggleSwitch(wanCard);
+    sleepRow->addWidget(sleepLbl, 1);
+    sleepRow->addWidget(prevent_sleep_);
+    wanLayout->addLayout(sleepRow);
+    connect(prevent_sleep_, &ToggleSwitch::toggled, this, [this](bool checked) {
+        wan_config_.prevent_sleep_on_wan = checked;
+        if (wan_store_) {
+            try { wan_store_->save(wan_config_); } catch (...) {}
+        }
+        updatePowerAssertion();
+    });
+#endif
+
+    side->addWidget(wanCard);
+
+    // Contextual Host File Sending & Wayland options
+    host_send_files_ = new QPushButton(tr("发送文件（等待控制端连入）"), sidebarBody);
+    host_send_files_->setProperty("buttonRole", QStringLiteral("soft"));
+    host_send_files_->setCursor(Qt::PointingHandCursor);
+    host_send_files_->setEnabled(false);
+    host_send_files_->setToolTip(tr("有控制端连入本机时，可点击发送文件或直接将文件拖入窗口"));
+    side->addWidget(host_send_files_);
+
+    sidebar_extra_layout_ = new QVBoxLayout;
+    sidebar_extra_layout_->setContentsMargins(2, 0, 2, 0);
+    sidebar_extra_layout_->setSpacing(6);
+    side->addLayout(sidebar_extra_layout_);
+
+    side->addStretch(1);
+
+    // Compact Appearance Theme Switcher
+    auto* themeRow = new QHBoxLayout;
+    themeRow->setContentsMargins(2, 0, 2, 0);
+    themeRow->setSpacing(8);
+    auto* themeCap = new QLabel(tr("外观"), sidebarBody);
+    themeCap->setProperty("textRole", QStringLiteral("section"));
+    auto* themeSeg = new QFrame(sidebarBody);
+    themeSeg->setObjectName(QStringLiteral("segmentedBox"));
+    auto* themeSegLayout = new QHBoxLayout(themeSeg);
+    themeSegLayout->setContentsMargins(3, 3, 3, 3);
+    themeSegLayout->setSpacing(2);
+    theme_system_btn_ = new QPushButton(tr("跟随系统"), themeSeg);
+    theme_light_btn_ = new QPushButton(tr("浅色"), themeSeg);
+    theme_dark_btn_ = new QPushButton(tr("深色"), themeSeg);
+    for (auto* btn : {theme_system_btn_, theme_light_btn_, theme_dark_btn_}) {
+        btn->setProperty("buttonRole", QStringLiteral("segment"));
+        btn->setCursor(Qt::PointingHandCursor);
+        themeSegLayout->addWidget(btn, 1);
+    }
+    themeRow->addWidget(themeCap);
+    themeRow->addWidget(themeSeg, 1);
+    side->addLayout(themeRow);
+    refreshThemeButtons();
+
+    sidebarScroll->setWidget(sidebarBody);
+    sidebarOuter->addWidget(sidebarScroll);
+    split->addWidget(sidebar);
+
+    // ==================== RIGHT WORKSPACE: CONNECT & DEVICES ====================
+    auto* workspace = new QWidget(root);
+    auto* work = new QVBoxLayout(workspace);
+    work->setContentsMargins(24, 20, 24, 16);
+    work->setSpacing(16);
+
+    // Permission Warning Banner
+    permission_bar_ = new QFrame(workspace);
+    permission_bar_->setObjectName(QStringLiteral("bannerWarn"));
+    auto* permLayout = new QHBoxLayout(permission_bar_);
+    permLayout->setContentsMargins(12, 9, 12, 9);
+    permLayout->setSpacing(10);
+    permission_text_ = valueLabel({}, permission_bar_);
+    permission_text_->setWordWrap(true);
+    auto* openSettingsBtn = new QPushButton(usesWaylandPortal()
+        ? tr("授权屏幕与输入") : tr("打开权限设置"), permission_bar_);
+    openSettingsBtn->setProperty("buttonRole", QStringLiteral("primary"));
+    openSettingsBtn->setCursor(Qt::PointingHandCursor);
+    auto* recheckBtn = new QPushButton(tr("重新检测"), permission_bar_);
+    recheckBtn->setCursor(Qt::PointingHandCursor);
+    permLayout->addWidget(permission_text_, 1);
+    permLayout->addWidget(openSettingsBtn);
+    permLayout->addWidget(recheckBtn);
+    permission_bar_->hide();
+    work->addWidget(permission_bar_);
+
+    connect(recheckBtn, &QPushButton::clicked, this, [this] { refreshPermission(); });
+    connect(openSettingsBtn, &QPushButton::clicked, this, [this] {
+        if (!permissions_->canCaptureScreen()) {
+            permissions_->requestScreenCapture();
+        } else if (!permissions_->canInjectInput()) {
+            permissions_->requestInputInjection();
+        }
+        refreshPermission();
+    });
+
+    // Proxy Warning Banner
+    proxy_warning_bar_ = new QFrame(workspace);
+    proxy_warning_bar_->setObjectName(QStringLiteral("bannerWarn"));
+    auto* proxyLayout = new QHBoxLayout(proxy_warning_bar_);
+    proxyLayout->setContentsMargins(12, 9, 12, 9);
+    proxyLayout->setSpacing(10);
+    proxy_warning_text_ = valueLabel(
+        tr("检测到代理 TUN（如 Clash）可能干扰公网打洞，建议开启「直绑物理网卡」或在代理分流中放行信令服务器。"),
+        proxy_warning_bar_);
+    proxy_warning_text_->setWordWrap(true);
+    auto* openWanCfgBtn = new QPushButton(tr("公网设置"), proxy_warning_bar_);
+    openWanCfgBtn->setCursor(Qt::PointingHandCursor);
+    proxyLayout->addWidget(proxy_warning_text_, 1);
+    proxyLayout->addWidget(openWanCfgBtn);
+    proxy_warning_bar_->hide();
+    work->addWidget(proxy_warning_bar_);
+    connect(openWanCfgBtn, &QPushButton::clicked, this, [this] { openWanSettingsDialog(); });
+
+    // Quick Connect Hero Card
+    auto* heroCard = new QFrame(workspace);
+    heroCard->setObjectName(QStringLiteral("heroCard"));
+    auto* heroLayout = new QVBoxLayout(heroCard);
+    heroLayout->setContentsMargins(18, 16, 18, 15);
+    heroLayout->setSpacing(10);
+
+    auto* heroTop = new QHBoxLayout;
+    auto* heroTitle = new QLabel(tr("快速连接远程设备"), heroCard);
+    heroTitle->setProperty("textRole", QStringLiteral("cardTitle"));
+    auto* heroHint = new QLabel(tr("支持局域网 IP、公网短 ID 或设备名片，连接后自动保存"), heroCard);
+    heroHint->setProperty("textRole", QStringLiteral("muted"));
+    heroTop->addWidget(heroTitle);
+    heroTop->addStretch(1);
+    heroTop->addWidget(heroHint);
+    heroLayout->addLayout(heroTop);
+
+    auto* connectRow = new QHBoxLayout;
+    connectRow->setSpacing(8);
+    address_ = new QLineEdit(heroCard);
+    address_->setPlaceholderText(tr("输入 192.168.1.20:17890、短 ID（XXX-XXX-XXXX）或粘贴名片…"));
+    address_->setAccessibleName(tr("远程地址或公网设备名片"));
+    address_->setClearButtonEnabled(true);
+
+    remote_pin_ = new QLineEdit(heroCard);
+    configurePinField(*remote_pin_);
+    remote_pin_->setPlaceholderText(tr("PIN（可选）"));
+    remote_pin_->setAccessibleName(tr("远程 PIN"));
+    remote_pin_->setToolTip(tr("首次连接输入被控端 6 位 PIN；已信任的设备可留空直接连"));
+    remote_pin_->setFixedWidth(118);
+
+    connect_manual_ = new QPushButton(tr("连接"), heroCard);
+    connect_manual_->setProperty("buttonRole", QStringLiteral("primary"));
+    connect_manual_->setCursor(Qt::PointingHandCursor);
+    connect_manual_->setMinimumWidth(84);
+
+    cancel_connection_ = new QPushButton(tr("取消连接"), heroCard);
+    cancel_connection_->setProperty("buttonRole", QStringLiteral("danger"));
+    cancel_connection_->setCursor(Qt::PointingHandCursor);
+    cancel_connection_->hide();
+
+    connectRow->addWidget(address_, 1);
+    connectRow->addWidget(remote_pin_);
+    connectRow->addWidget(connect_manual_);
+    connectRow->addWidget(cancel_connection_);
+    heroLayout->addLayout(connectRow);
+    work->addWidget(heroCard);
+
+    // Filter Tabs + Search + Add Device Toolbar
+    auto* listBar = new QHBoxLayout;
+    listBar->setSpacing(6);
+    tab_all_ = new QPushButton(tr("全部"), workspace);
+    tab_all_->setProperty("buttonRole", QStringLiteral("tab"));
+    tab_all_->setCursor(Qt::PointingHandCursor);
+    tab_saved_ = new QPushButton(tr("已保存"), workspace);
+    tab_saved_->setProperty("buttonRole", QStringLiteral("tab"));
+    tab_saved_->setCursor(Qt::PointingHandCursor);
+    tab_lan_ = new QPushButton(tr("局域网在线"), workspace);
+    tab_lan_->setProperty("buttonRole", QStringLiteral("tab"));
+    tab_lan_->setCursor(Qt::PointingHandCursor);
+    setButtonActive(tab_all_, true);
+
+    search_input_ = new QLineEdit(workspace);
+    search_input_->setPlaceholderText(tr("搜索名称、IP 或短 ID…"));
+    search_input_->setClearButtonEnabled(true);
+    search_input_->setMaximumWidth(220);
+
+    add_device_btn_ = new QPushButton(tr("+ 添加设备"), workspace);
+    add_device_btn_->setProperty("buttonRole", QStringLiteral("soft"));
+    add_device_btn_->setCursor(Qt::PointingHandCursor);
+    add_device_btn_->setToolTip(tr("手动保存一台局域网或公网常用设备"));
+
+    listBar->addWidget(tab_all_);
+    listBar->addWidget(tab_saved_);
+    listBar->addWidget(tab_lan_);
+    listBar->addStretch(1);
+    listBar->addWidget(search_input_);
+    listBar->addWidget(add_device_btn_);
+    work->addLayout(listBar);
+
+    // Device Cards Scroll Area
+    auto* scroll = new QScrollArea(workspace);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->viewport()->setAutoFillBackground(false);
+    device_list_container_ = new QWidget(scroll);
+    device_list_container_->setAutoFillBackground(false);
+    device_list_layout_ = new QVBoxLayout(device_list_container_);
+    device_list_layout_->setContentsMargins(0, 2, 4, 8);
+    device_list_layout_->setSpacing(10);
+    scroll->setWidget(device_list_container_);
+    work->addWidget(scroll, 1);
+
+    statusBar()->setContentsMargins(4, 0, 4, 0);
+
+    split->addWidget(workspace, 1);
+
+    // ==================== WIRE SIGNALS ====================
+    connect(host_enabled_, &ToggleSwitch::toggled, this, [this](bool enabled) { toggleHost(enabled); });
+    connect(copy_pin_btn_, &QPushButton::clicked, this, [this] { copyPin(); });
+    connect(refresh_pin_, &QPushButton::clicked, this, [this] { refreshPin(); });
+    connect(copy_ip_btn_, &QPushButton::clicked, this, [this] { copyLanIp(); });
+    connect(show_fingerprint_, &QPushButton::clicked, this, [this] {
+        if (!identity_) return;
+        try {
+            QMessageBox box(QMessageBox::Information, tr("本机证书指纹"),
+                groupFingerprint(text(identity_->getCertFingerprintSha256())), QMessageBox::Ok, this);
+            box.setTextFormat(Qt::PlainText);
+            box.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+            box.exec();
+        } catch (const std::exception& error) {
+            statusBar()->showMessage(tr("读取指纹失败 · %1").arg(text(error.what())), 6000);
+        }
+    });
+    connect(wan_enabled_, &ToggleSwitch::toggled, this, [this](bool enabled) { toggleWanStandby(enabled); });
+    connect(copy_card_, &QPushButton::clicked, this, [this] { copyDeviceCard(); });
+    connect(wan_settings_, &QPushButton::clicked, this, [this] { openWanSettingsDialog(); });
+    connect(policy_trusted_btn_, &QPushButton::clicked, this, [this] { setWanAllowPinPolicy(false); });
+    connect(policy_pin_btn_, &QPushButton::clicked, this, [this] { setWanAllowPinPolicy(true); });
+    connect(theme_system_btn_, &QPushButton::clicked, this, [this] { selectThemeMode(static_cast<int>(ThemeMode::System)); });
+    connect(theme_light_btn_, &QPushButton::clicked, this, [this] { selectThemeMode(static_cast<int>(ThemeMode::Light)); });
+    connect(theme_dark_btn_, &QPushButton::clicked, this, [this] { selectThemeMode(static_cast<int>(ThemeMode::Dark)); });
+    connect(host_send_files_, &QPushButton::clicked, this, [this] {
+        if (!host_ || !host_->hasActiveSession()) return;
+        std::vector<std::filesystem::path> paths;
+        for (const auto& name : QFileDialog::getOpenFileNames(this, tr("发送文件给控制端"))) {
+            paths.emplace_back(QFile::encodeName(name).constData());
+        }
+        sendFilesToViewer(paths);
+    });
+
+    connect(connect_manual_, &QPushButton::clicked, this, [this] { connectManual(); });
+    connect(address_, &QLineEdit::returnPressed, this, [this] { connectManual(); });
+    connect(remote_pin_, &QLineEdit::returnPressed, this, [this] { connectManual(); });
+    connect(cancel_connection_, &QPushButton::clicked, this, [this] { stopViewer(tr("已取消连接")); });
+
+    connect(tab_all_, &QPushButton::clicked, this, [this] { setDeviceFilter(DeviceFilter::All); });
+    connect(tab_saved_, &QPushButton::clicked, this, [this] { setDeviceFilter(DeviceFilter::Saved); });
+    connect(tab_lan_, &QPushButton::clicked, this, [this] { setDeviceFilter(DeviceFilter::Lan); });
+    connect(search_input_, &QLineEdit::textChanged, this, [this] { rebuildDeviceList(); });
+    connect(add_device_btn_, &QPushButton::clicked, this, [this] { openDeviceEditorDialog(); });
+}
+
+void MainWindow::selectThemeMode(int modeValue) {
+    if (!qApp) return;
+    const auto mode = static_cast<ThemeMode>(modeValue);
+    applying_theme_ = true;
+    setThemeMode(*qApp, mode);
+    applying_theme_ = false;
+    refreshThemeButtons();
+}
+
+void MainWindow::refreshThemeButtons() {
+    const auto mode = currentThemeMode();
+    setButtonActive(theme_system_btn_, mode == ThemeMode::System);
+    setButtonActive(theme_light_btn_, mode == ThemeMode::Light);
+    setButtonActive(theme_dark_btn_, mode == ThemeMode::Dark);
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::ApplicationPaletteChange && !applying_theme_ && qApp &&
+        currentThemeMode() == ThemeMode::System) {
+        applying_theme_ = true;
+        applyAppTheme(*qApp);
+        applying_theme_ = false;
+        update();
+    }
+}
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (tray_ && tray_->isVisible() && !closing_) {
@@ -604,31 +943,19 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 }
 
 void MainWindow::shutdown() {
-    if (closing_) {
-        return;
-    }
+    if (closing_) return;
     closing_ = true;
-    if (tray_) {
-        tray_->hide();
-    }
+    if (tray_) tray_->hide();
     stopViewer();
-    if (wan_host_) {
-        wan_host_->stop();
-    }
-    if (power_assertion_) {
-        power_assertion_->setActive(false);
-    }
+    if (wan_host_) wan_host_->stop();
+    if (power_assertion_) power_assertion_->setActive(false);
     discovery_->stop();
-    if (host_) {
-        host_->stop();
-    }
+    if (host_) host_->stop();
 }
 
 void MainWindow::setupTray() {
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
-        return;
-    }
-    tray_ = new QSystemTrayIcon(style()->standardIcon(QStyle::SP_ComputerIcon), this);
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+    tray_ = new QSystemTrayIcon(windowIcon(), this);
     tray_->setToolTip(windowTitle());
     auto* menu = new QMenu(this);
     tray_->setContextMenu(menu);
@@ -648,10 +975,10 @@ void MainWindow::setupTray() {
     auto* viewPin = menu->addAction(tr("查看当前 PIN"));
     connect(viewPin, &QAction::triggered, this, [this, reveal] {
         reveal();
-        QMessageBox::information(this, tr("当前 PIN"), pin_);
+        QMessageBox::information(this, tr("当前 PIN"), formatPinSpaced(pin_));
     });
-    auto* copyPin = menu->addAction(tr("复制当前 PIN"));
-    connect(copyPin, &QAction::triggered, this, [this] { clipboard_->copyLocalText(pin_); });
+    auto* copyPinAct = menu->addAction(tr("复制当前 PIN"));
+    connect(copyPinAct, &QAction::triggered, this, [this] { clipboard_->copyLocalText(pin_); });
     menu->addSeparator();
     auto* quit = menu->addAction(tr("退出 LanRemote"));
     connect(quit, &QAction::triggered, this, [this] {
@@ -698,37 +1025,29 @@ void MainWindow::refreshPermission() {
     const bool input = permissions_->canInjectInput();
     permission_bar_->setVisible(!capture || !input);
     QStringList missing;
-    if (!capture) {
-        missing.append(tr("屏幕录制"));
-    }
-    if (!input) {
-        missing.append(tr("输入控制"));
-    }
-    permission_text_->setText(tr("被控需要授权 · %1").arg(missing.join(tr("、"))));
+    if (!capture) missing.append(tr("屏幕录制"));
+    if (!input) missing.append(tr("输入控制"));
+    permission_text_->setText(tr("本机被控需要系统授权：%1").arg(missing.join(tr("、"))));
 }
 
 void MainWindow::toggleHost(bool enabled) {
-    if (!host_ || closing_) {
-        return;
-    }
+    if (!host_ || closing_) return;
     if (enabled) {
         try {
             host_->start(pin_.toStdString(), "0.0.0.0", defaultPort);
-            host_state_->setText(tr("正在监听"));
-            port_label_->setText(QString::number(host_->port()));
+            host_dot_->setTone(StatusTone::Success);
+            host_state_->setText(tr("正在监听 · 端口 %1").arg(host_->port()));
         } catch (const std::exception& error) {
             const QSignalBlocker blocker(host_enabled_);
             host_enabled_->setChecked(false);
+            host_dot_->setTone(StatusTone::Danger);
             host_state_->setText(tr("监听失败 · %1").arg(text(error.what())));
-            port_label_->setText(QStringLiteral("—"));
         }
     } else {
-        if (wan_host_) {
-            wan_host_->stop();
-        }
+        if (wan_host_) wan_host_->stop();
         host_->stop();
+        host_dot_->setTone(StatusTone::Muted);
         host_state_->setText(tr("已停止"));
-        port_label_->setText(QStringLiteral("—"));
     }
     if (enabled && wan_enabled_->isChecked()) {
         toggleWanStandby(true);
@@ -739,9 +1058,7 @@ void MainWindow::toggleHost(bool enabled) {
 }
 
 void MainWindow::toggleWanStandby(bool enabled) {
-    if (!wan_host_ || closing_) {
-        return;
-    }
+    if (!wan_host_ || closing_) return;
     wan_config_.enabled = enabled;
     if (!enabled) {
         wan_host_->stop();
@@ -753,7 +1070,7 @@ void MainWindow::toggleWanStandby(bool enabled) {
         return;
     }
     if (!host_enabled_->isChecked()) {
-        statusBar()->showMessage(tr("请先启用本机 Host 服务再开启公网 P2P 待机。"), 5000);
+        statusBar()->showMessage(tr("请先开启「本机被控服务」再启用公网 P2P 待机。"), 5000);
         const QSignalBlocker blocker(wan_enabled_);
         wan_enabled_->setChecked(false);
         wan_config_.enabled = false;
@@ -771,25 +1088,31 @@ void MainWindow::toggleWanStandby(bool enabled) {
     }
     try {
         wan_host_->start(wan_config_);
-        if (wan_store_) {
-            wan_store_->save(wan_config_);
-        }
+        if (wan_store_) wan_store_->save(wan_config_);
     } catch (const std::exception& error) {
         const QSignalBlocker blocker(wan_enabled_);
         wan_enabled_->setChecked(false);
         wan_config_.enabled = false;
-        wan_status_label_->setText(tr("公网启动失败 · %1").arg(text(error.what())));
+        wan_dot_->setTone(StatusTone::Danger);
+        wan_status_label_->setText(tr("启动失败 · %1").arg(text(error.what())));
         statusBar()->showMessage(tr("公网待机启动失败 · %1").arg(text(error.what())), 6000);
     }
     updatePowerAssertion();
     refreshWanStatus();
 }
 
+void MainWindow::setWanAllowPinPolicy(bool allowPin) {
+    if (wan_allow_pin_mode_ == allowPin) return;
+    wan_allow_pin_mode_ = allowPin;
+    setButtonActive(policy_trusted_btn_, !allowPin);
+    setButtonActive(policy_pin_btn_, allowPin);
+    applyWanAccessPolicy();
+}
+
 void MainWindow::applyWanAccessPolicy() {
-    const bool allowPin = wan_allow_pin_ && wan_allow_pin_->isChecked();
-    wan_config_.access_policy = allowPin ? "trusted_or_pin" : "trusted_only";
+    wan_config_.access_policy = wan_allow_pin_mode_ ? "trusted_or_pin" : "trusted_only";
     if (host_) {
-        host_->setWanAccessPolicy(allowPin ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
+        host_->setWanAccessPolicy(wan_allow_pin_mode_ ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
     }
     if (wan_store_) {
         try {
@@ -801,9 +1124,7 @@ void MainWindow::applyWanAccessPolicy() {
 }
 
 void MainWindow::updatePowerAssertion() {
-    if (!power_assertion_) {
-        return;
-    }
+    if (!power_assertion_) return;
     const bool active = !closing_ && host_enabled_ && host_enabled_->isChecked() &&
         wan_enabled_ && wan_enabled_->isChecked() && wan_host_ && wan_host_->status().active &&
         wan_config_.prevent_sleep_on_wan;
@@ -811,35 +1132,36 @@ void MainWindow::updatePowerAssertion() {
 }
 
 void MainWindow::refreshWanStatus() {
-    if (!wan_status_label_) {
-        return;
-    }
+    if (!wan_status_label_ || !wan_dot_) return;
     if (!wan_host_ || !wan_enabled_ || !wan_enabled_->isChecked()) {
-        wan_status_label_->setText(tr("公网未启用"));
+        wan_dot_->setTone(StatusTone::Muted);
+        wan_status_label_->setText(tr("未启用公网待机"));
         proxy_warning_bar_->hide();
         return;
     }
     const auto st = wan_host_->status();
     if (!st.active) {
-        wan_status_label_->setText(st.error.empty() ? tr("公网未就绪") : tr("公网异常 · %1").arg(text(st.error)));
+        wan_dot_->setTone(StatusTone::Danger);
+        wan_status_label_->setText(st.error.empty() ? tr("公网未就绪") : tr("异常 · %1").arg(text(st.error)));
         proxy_warning_bar_->hide();
         return;
     }
     QStringList parts;
     if (st.signal.v4_online || st.signal.v6_online) {
+        wan_dot_->setTone(StatusTone::Success);
         parts.append(tr("公网就绪"));
     } else if (st.signal.suspected_proxy_interference) {
-        parts.append(tr("信令受阻（疑似代理 TUN 干扰）"));
+        wan_dot_->setTone(StatusTone::Warning);
+        parts.append(tr("信令受阻（疑似代理）"));
     } else {
+        wan_dot_->setTone(StatusTone::Info);
         parts.append(tr("正在注册信令"));
     }
     parts.append(st.signal.v6_online ? tr("IPv6 ✓") : tr("IPv6 —"));
     parts.append(st.signal.v4_online ? tr("IPv4 ✓") : tr("IPv4 —"));
     parts.append(natTypeLabel(st.signal.nat_type));
     if (!st.bound_interface.empty()) {
-        parts.append(tr("已直绑 %1").arg(text(st.bound_interface)));
-    } else if (wan_config_.bypass_tun_proxy) {
-        parts.append(tr("未直绑（已回退）"));
+        parts.append(tr("直绑 %1").arg(text(st.bound_interface)));
     }
     wan_status_label_->setText(parts.join(QStringLiteral(" · ")));
 
@@ -848,26 +1170,58 @@ void MainWindow::refreshWanStatus() {
     proxy_warning_bar_->setVisible(showProxyWarn);
 }
 
+void MainWindow::copyPin() {
+    if (!clipboard_ || pin_.isEmpty()) return;
+    clipboard_->copyLocalText(pin_);
+    flashButtonCopied(copy_pin_btn_, tr("复制"));
+    statusBar()->showMessage(tr("已复制临时 PIN"), 3000);
+}
+
+void MainWindow::copyLanIp() {
+    if (!clipboard_) return;
+    const auto ip = primaryLocalIpv4();
+    if (ip == QStringLiteral("—")) return;
+    const auto endpoint = host_ && host_->port() ? QStringLiteral("%1:%2").arg(ip).arg(host_->port()) : ip;
+    clipboard_->copyLocalText(endpoint);
+    flashButtonCopied(copy_ip_btn_, tr("复制"));
+    statusBar()->showMessage(tr("已复制局域网地址：%1").arg(endpoint), 3000);
+}
+
 void MainWindow::copyDeviceCard() {
-    if (!identity_ || local_short_id_.isEmpty()) {
-        return;
-    }
+    if (!identity_ || local_short_id_.isEmpty()) return;
     const auto card = WanConfigStore::formatDeviceCard(
         local_short_id_.toStdString(),
         identity_->getCertFingerprintSha256(),
         local_name_.toStdString());
     clipboard_->copyLocalText(text(card));
-    statusBar()->showMessage(tr("已复制设备名片（短 ID：%1，含完整 SHA-256 指纹）").arg(local_short_id_), 5000);
+    flashButtonCopied(copy_card_, tr("复制名片"));
+    statusBar()->showMessage(tr("已复制公网设备名片（短 ID：%1，含完整指纹）").arg(local_short_id_), 5000);
 }
 
 void MainWindow::openWanSettingsDialog() {
     auto* dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(tr("公网信令设置"));
-    auto* layout = new QFormLayout(dialog);
+    dialog->setMinimumWidth(460);
+
+    auto* outer = new QVBoxLayout(dialog);
+    outer->setContentsMargins(20, 18, 20, 16);
+    outer->setSpacing(14);
+
+    auto* heading = new QLabel(tr("配置私有公网信令服务器"), dialog);
+    heading->setProperty("textRole", QStringLiteral("cardTitle"));
+    auto* desc = new QLabel(tr("用于公网 P2P 打洞与加密中继兜底，共享密钥仅保存在本机 0600 配置文件中。"), dialog);
+    desc->setProperty("textRole", QStringLiteral("muted"));
+    desc->setWordWrap(true);
+    outer->addWidget(heading);
+    outer->addWidget(desc);
+
+    auto* form = new QFormLayout;
+    form->setSpacing(10);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
     auto* serverHost = new QLineEdit(text(wan_config_.signal_host), dialog);
-    serverHost->setPlaceholderText(tr("必填：信令服务器公网 IP（如 203.0.113.10）或域名"));
+    serverHost->setPlaceholderText(tr("如 203.0.113.10 或 signal.example.com"));
     auto* serverPort = new QSpinBox(dialog);
     serverPort->setRange(1, 65535);
     serverPort->setValue(wan_config_.signal_port ? wan_config_.signal_port : signal::mainPort);
@@ -876,36 +1230,57 @@ void MainWindow::openWanSettingsDialog() {
     auxPort->setValue(wan_config_.signal_aux_port ? wan_config_.signal_aux_port : signal::auxiliaryPort);
     auto* serverV6 = new QLineEdit(text(wan_config_.signal_ipv6_host), dialog);
     serverV6->setPlaceholderText(tr("可选，原生 IPv6 地址"));
+
+    auto* pskRow = new QHBoxLayout;
+    pskRow->setSpacing(6);
     auto* pskField = new QLineEdit(text(wan_config_.psk_hex), dialog);
     pskField->setEchoMode(QLineEdit::Password);
-    pskField->setPlaceholderText(tr("64 位十六进制 PSK（本地 0600 权限保存）"));
-    auto* bypassTun = new QCheckBox(tr("公网直绑物理网卡绕过代理 TUN（默认开启）"), dialog);
+    pskField->setPlaceholderText(tr("64 位十六进制 PSK"));
+    auto* togglePsk = new QPushButton(tr("显示"), dialog);
+    togglePsk->setProperty("buttonRole", QStringLiteral("ghost"));
+    togglePsk->setCursor(Qt::PointingHandCursor);
+    connect(togglePsk, &QPushButton::clicked, dialog, [pskField, togglePsk] {
+        const bool hidden = pskField->echoMode() == QLineEdit::Password;
+        pskField->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+        togglePsk->setText(hidden ? tr("隐藏") : tr("显示"));
+    });
+    pskRow->addWidget(pskField, 1);
+    pskRow->addWidget(togglePsk);
+
+    auto* bypassTun = new QCheckBox(tr("公网直绑物理网卡绕过代理 TUN（推荐）"), dialog);
     bypassTun->setChecked(wan_config_.bypass_tun_proxy);
 
-    layout->addRow(tr("信令服务器地址"), serverHost);
-    layout->addRow(tr("信令主端口 (UDP)"), serverPort);
-    layout->addRow(tr("NAT 探测辅端口 (UDP)"), auxPort);
-    layout->addRow(tr("信令 IPv6 地址"), serverV6);
-    layout->addRow(tr("共享密钥 PSK"), pskField);
-    layout->addRow(QString(), bypassTun);
+    form->addRow(tr("信令服务器"), serverHost);
+    form->addRow(tr("主端口 (UDP)"), serverPort);
+    form->addRow(tr("辅端口 (UDP)"), auxPort);
+    form->addRow(tr("IPv6 地址"), serverV6);
+    form->addRow(tr("共享密钥 PSK"), pskRow);
+    form->addRow(QString(), bypassTun);
 
 #ifdef Q_OS_MACOS
     auto* preventSleep = new QCheckBox(tr("公网待机防系统休眠（允许息屏）"), dialog);
     preventSleep->setChecked(wan_config_.prevent_sleep_on_wan);
-    layout->addRow(QString(), preventSleep);
+    form->addRow(QString(), preventSleep);
 #endif
 
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
-    buttons->button(QDialogButtonBox::Save)->setText(tr("保存"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
-    layout->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, dialog, [=, this] {
+    outer->addLayout(form);
+
+    auto* actions = new QHBoxLayout;
+    actions->addStretch(1);
+    auto* cancelBtn = new QPushButton(tr("取消"), dialog);
+    auto* saveBtn = new QPushButton(tr("保存设置"), dialog);
+    saveBtn->setProperty("buttonRole", QStringLiteral("primary"));
+    saveBtn->setDefault(true);
+    actions->addWidget(cancelBtn);
+    actions->addWidget(saveBtn);
+    outer->addLayout(actions);
+
+    connect(cancelBtn, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(saveBtn, &QPushButton::clicked, dialog, [=, this] {
         const auto pskText = pskField->text().trimmed().toStdString();
         if (!pskText.empty()) {
             signal::Key key{};
-            const bool valid = WanConfigStore::parsePskHex(pskText, key);
-            if (!valid) {
+            if (!WanConfigStore::parsePskHex(pskText, key)) {
                 QMessageBox::warning(dialog, tr("PSK 格式错误"), tr("PSK 必须为 64 位十六进制字符（32 字节）。"));
                 return;
             }
@@ -941,14 +1316,207 @@ void MainWindow::openWanSettingsDialog() {
     dialog->exec();
 }
 
+void MainWindow::openDeviceEditorDialog(const std::optional<SavedDevice>& existing) {
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(existing ? tr("编辑设备信息") : tr("添加常用设备"));
+    dialog->setMinimumWidth(450);
+
+    auto* outer = new QVBoxLayout(dialog);
+    outer->setContentsMargins(20, 18, 20, 16);
+    outer->setSpacing(14);
+
+    auto* heading = new QLabel(existing ? tr("修改设备备注与连接方式") : tr("保存一台局域网或公网设备"), dialog);
+    heading->setProperty("textRole", QStringLiteral("cardTitle"));
+    auto* sub = new QLabel(tr("可同时填写局域网地址与公网短 ID / 名片，便于在不同网络环境一键重连。"), dialog);
+    sub->setProperty("textRole", QStringLiteral("muted"));
+    sub->setWordWrap(true);
+    outer->addWidget(heading);
+    outer->addWidget(sub);
+
+    auto* form = new QFormLayout;
+    form->setSpacing(10);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+    auto* nameEdit = new QLineEdit(existing ? text(existing->name) : QString{}, dialog);
+    nameEdit->setPlaceholderText(tr("如：公司电脑 / 家里 MacBook（可留空）"));
+
+    QString initialLan;
+    if (existing && !existing->lan_host.empty()) {
+        initialLan = existing->lan_port && existing->lan_port != defaultPort
+            ? QStringLiteral("%1:%2").arg(text(existing->lan_host)).arg(existing->lan_port)
+            : text(existing->lan_host);
+    }
+    auto* lanEdit = new QLineEdit(initialLan, dialog);
+    lanEdit->setPlaceholderText(tr("如 192.168.1.25 或 192.168.1.25:17890"));
+
+    QString initialWan;
+    if (existing) {
+        if (!existing->fingerprint.empty() && !existing->short_id.empty()) {
+            initialWan = text(WanConfigStore::formatDeviceCard(existing->short_id, existing->fingerprint));
+        } else if (!existing->short_id.empty()) {
+            initialWan = text(existing->short_id);
+        } else if (!existing->fingerprint.empty()) {
+            initialWan = text(existing->fingerprint);
+        }
+    }
+    auto* wanEdit = new QLineEdit(initialWan, dialog);
+    wanEdit->setPlaceholderText(tr("公网短 ID（XXX-XXX-XXXX）或完整设备名片"));
+
+    auto* modeCombo = new QComboBox(dialog);
+    modeCombo->addItem(tr("智能优选（优先局域网，自动切换公网）"), static_cast<int>(SavedConnectionMode::Auto));
+    modeCombo->addItem(tr("仅局域网连接"), static_cast<int>(SavedConnectionMode::LanOnly));
+    modeCombo->addItem(tr("仅公网连接"), static_cast<int>(SavedConnectionMode::WanOnly));
+    if (existing) {
+        const int idx = modeCombo->findData(static_cast<int>(existing->mode));
+        if (idx >= 0) modeCombo->setCurrentIndex(idx);
+    }
+
+    auto* pinCheck = new QCheckBox(tr("置顶显示在设备列表顶部"), dialog);
+    if (existing) pinCheck->setChecked(existing->pinned);
+
+    form->addRow(tr("设备备注"), nameEdit);
+    form->addRow(tr("局域网地址"), lanEdit);
+    form->addRow(tr("公网标识"), wanEdit);
+    form->addRow(tr("默认连接方式"), modeCombo);
+    form->addRow(QString(), pinCheck);
+    outer->addLayout(form);
+
+    auto* actions = new QHBoxLayout;
+    actions->addStretch(1);
+    auto* cancelBtn = new QPushButton(tr("取消"), dialog);
+    auto* saveBtn = new QPushButton(tr("保存"), dialog);
+    saveBtn->setProperty("buttonRole", QStringLiteral("primary"));
+    saveBtn->setDefault(true);
+    actions->addWidget(cancelBtn);
+    actions->addWidget(saveBtn);
+    outer->addLayout(actions);
+
+    connect(cancelBtn, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(saveBtn, &QPushButton::clicked, dialog, [=, this] {
+        SavedDevice device = existing.value_or(SavedDevice{});
+        const auto nameText = nameEdit->text().trimmed();
+        device.name = nameText.toStdString();
+        device.custom_name = existing ? (existing->custom_name || (!nameText.isEmpty() && device.name != existing->name))
+                                      : !nameText.isEmpty();
+
+        const auto lanRaw = lanEdit->text().trimmed();
+        if (!lanRaw.isEmpty()) {
+            std::string h;
+            std::uint16_t p = defaultPort;
+            if (!parseHostPortInput(lanRaw, h, p)) {
+                QMessageBox::warning(dialog, tr("局域网地址格式错误"),
+                    tr("请输入有效的 IP 或 IP:端口（例如 192.168.1.25 或 192.168.1.25:17890）。"));
+                return;
+            }
+            device.lan_host = std::move(h);
+            device.lan_port = p;
+        } else {
+            device.lan_host.clear();
+            device.lan_port = defaultPort;
+        }
+
+        const auto wanRaw = wanEdit->text().trimmed();
+        if (!wanRaw.isEmpty()) {
+            const auto card = WanConfigStore::parseDeviceCard(wanRaw.toStdString());
+            if (!card) {
+                QMessageBox::warning(dialog, tr("公网标识格式错误"),
+                    tr("请输入有效的公网短 ID（XXX-XXX-XXXX）、完整指纹或 lanremote://wan/... 设备名片。"));
+                return;
+            }
+            const std::string prevShortId = device.short_id;
+            device.short_id = card->short_id;
+            if (!card->fingerprint.empty()) {
+                device.fingerprint = card->fingerprint;
+            } else if (!prevShortId.empty() && card->short_id != prevShortId) {
+                device.fingerprint.clear();
+            }
+            if (device.name.empty() && !card->name.empty()) {
+                device.name = card->name;
+                device.custom_name = false;
+            }
+        } else {
+            device.short_id.clear();
+            device.fingerprint.clear();
+        }
+
+        if (device.lan_host.empty() && device.short_id.empty() && device.fingerprint.empty()) {
+            QMessageBox::warning(dialog, tr("缺少连接信息"),
+                tr("请至少填写「局域网地址」或「公网标识」中的一项。"));
+            return;
+        }
+
+        device.mode = static_cast<SavedConnectionMode>(modeCombo->currentData().toInt());
+        device.pinned = pinCheck->isChecked();
+
+        SavedDeviceStore::upsertManual(saved_devices_, std::move(device));
+        saveDevicesToDisk();
+        rebuildDeviceList();
+        statusBar()->showMessage(existing ? tr("已更新设备信息") : tr("已添加到常用设备"), 4000);
+        dialog->accept();
+    });
+
+    dialog->exec();
+}
+
+void MainWindow::promptPinAndConnect(const QString& title, const QString& subtitle,
+                                     std::function<void(const QString& pin)> onSubmit) {
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("连接远程设备"));
+    dialog->setMinimumWidth(360);
+
+    auto* outer = new QVBoxLayout(dialog);
+    outer->setContentsMargins(20, 18, 20, 16);
+    outer->setSpacing(12);
+
+    auto* head = new QLabel(title, dialog);
+    head->setProperty("textRole", QStringLiteral("cardTitle"));
+    auto* sub = new QLabel(subtitle, dialog);
+    sub->setProperty("textRole", QStringLiteral("muted"));
+    sub->setWordWrap(true);
+    outer->addWidget(head);
+    outer->addWidget(sub);
+
+    auto* pinEdit = new QLineEdit(dialog);
+    configurePinField(*pinEdit);
+    pinEdit->setPlaceholderText(tr("输入被控端 6 位 PIN（已信任设备可留空）"));
+    outer->addWidget(pinEdit);
+
+    auto* actions = new QHBoxLayout;
+    actions->addStretch(1);
+    auto* cancelBtn = new QPushButton(tr("取消"), dialog);
+    auto* okBtn = new QPushButton(tr("连接"), dialog);
+    okBtn->setProperty("buttonRole", QStringLiteral("primary"));
+    okBtn->setDefault(true);
+    actions->addWidget(cancelBtn);
+    actions->addWidget(okBtn);
+    outer->addLayout(actions);
+
+    connect(pinEdit, &QLineEdit::textChanged, dialog, [pinEdit, okBtn] {
+        okBtn->setEnabled(acceptablePin(*pinEdit));
+    });
+    connect(cancelBtn, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(okBtn, &QPushButton::clicked, dialog, &QDialog::accept);
+    connect(pinEdit, &QLineEdit::returnPressed, dialog, [okBtn, dialog] {
+        if (okBtn->isEnabled()) dialog->accept();
+    });
+    connect(dialog, &QDialog::accepted, this, [pinEdit, submit = std::move(onSubmit)] {
+        if (acceptablePin(*pinEdit) && submit) {
+            submit(pinEdit->text());
+        }
+    });
+    dialog->open();
+    pinEdit->setFocus();
+}
+
 void MainWindow::refreshPin() {
     try {
         const auto new_pin = generatePin6();
-        if (host_) {
-            host_->setPin(new_pin);
-        }
+        if (host_) host_->setPin(new_pin);
         pin_ = text(new_pin);
-        pin_label_->setText(pin_);
+        pin_label_->setText(formatPinSpaced(pin_));
+        statusBar()->showMessage(tr("已刷新本机临时 PIN"), 3000);
     } catch (const std::exception& error) {
         statusBar()->showMessage(tr("刷新 PIN 失败 · %1").arg(text(error.what())), 6000);
     }
@@ -964,12 +1532,10 @@ void MainWindow::restartDiscovery() {
         }
         discovery_->start([this](const DeviceInfo& device) {
             QMetaObject::invokeMethod(this, [this, device] {
-                if (!closing_) {
-                    observeDevice(device);
-                }
+                if (!closing_) observeDevice(device);
             }, Qt::QueuedConnection);
         }, std::move(advertisement));
-        statusBar()->showMessage(tr("正在扫描局域网"));
+        statusBar()->showMessage(tr("正在扫描局域网设备…"), 4000);
     } catch (const std::exception& error) {
         statusBar()->showMessage(tr("局域网扫描不可用 · %1").arg(text(error.what())));
     }
@@ -977,93 +1543,464 @@ void MainWindow::restartDiscovery() {
 
 void MainWindow::observeDevice(const DeviceInfo& device) {
     const auto host = text(device.host);
-    const auto endpoint = QStringLiteral("%1:%2").arg(host).arg(device.port);
     const auto prefix = text(device.fingerprint_prefix);
     if (!prefix.isEmpty() && prefix == fingerprint_prefix_) {
         return;
     }
-    int row = 0;
-    while (row < devices_->rowCount() && devices_->item(row, 2)->text() != endpoint) {
-        ++row;
-    }
-    if (row == devices_->rowCount()) {
-        devices_->insertRow(row);
-        for (int i = 0; i < devices_->columnCount(); ++i) {
-            devices_->setItem(row, i, new QTableWidgetItem);
+    const auto now = monotonicMilliseconds();
+    bool changed = false;
+    auto found = std::ranges::find_if(discovered_peers_, [&](const DiscoveredPeer& p) {
+        return p.host == host && p.port == device.port;
+    });
+    if (found == discovered_peers_.end()) {
+        discovered_peers_.push_back({text(device.device_name), host, device.port, device.os, prefix, now});
+        changed = true;
+    } else {
+        const auto newName = text(device.device_name);
+        if (found->name != newName || found->os != device.os || found->fingerprint_prefix != prefix) {
+            found->name = newName;
+            found->os = device.os;
+            found->fingerprint_prefix = prefix;
+            changed = true;
         }
+        found->last_seen_ms = now;
     }
-    auto* item = devices_->item(row, 0);
-    item->setText(text(device.device_name));
-    item->setData(deviceRole, item->text());
-    item->setData(hostRole, host);
-    item->setData(portRole, device.port);
-    item->setData(lastSeenRole, monotonicMilliseconds());
-    devices_->item(row, 1)->setText(osLabel(device.os));
-    devices_->item(row, 2)->setText(endpoint);
-    devices_->item(row, 3)->setText(prefix.isEmpty() ? QStringLiteral("—") : prefix);
+    if (changed) {
+        rebuildDeviceList();
+    }
 }
 
 void MainWindow::expireDevices() {
-    const auto addresses = localIpv4();
-    if (lan_ipv4_label_->text() != addresses) lan_ipv4_label_->setText(addresses);
+    const auto addresses = allLocalIpv4();
+    if (lan_ipv4_label_->text() != addresses) {
+        lan_ipv4_label_->setText(addresses);
+    }
     const auto now = monotonicMilliseconds();
-    for (int row = devices_->rowCount() - 1; row >= 0; --row) {
-        const auto* item = devices_->item(row, 0);
-        const auto host = item->data(hostRole).toString().toStdString();
+    const auto before = discovered_peers_.size();
+    std::erase_if(discovered_peers_, [&](const DiscoveredPeer& peer) {
+        const auto hostStr = peer.host.toStdString();
         asio::error_code error;
-        const auto address = asio::ip::make_address_v4(host, error);
-        const bool offSubnet = !error && signal::isPrivateV4(toSignalEndpoint({address, 1})) &&
-            !isLocalLanPeer(host);
-        if (now - item->data(lastSeenRole).toLongLong() > 12'000 || offSubnet) {
-            devices_->removeRow(row);
-        }
+        const auto addr = asio::ip::make_address_v4(hostStr, error);
+        const bool offSubnet = !error && signal::isPrivateV4(toSignalEndpoint({addr, 1})) && !isLocalLanPeer(hostStr);
+        return (now - peer.last_seen_ms > 12'000) || offSubnet;
+    });
+    const bool expired = discovered_peers_.size() != before;
+    const bool timeTick = !saved_devices_.empty() && (now - last_relative_refresh_ms_ > 60'000);
+    if (expired || timeTick) {
+        rebuildDeviceList();
     }
 }
 
-void MainWindow::connectSelected() {
-    const auto row = devices_->currentRow();
-    if (viewer_ || !identity_ || !trust_ || row < 0) {
-        return;
-    }
-    const auto* item = devices_->item(row, 0);
-    const auto device = item->data(deviceRole).toString();
-    const auto host = item->data(hostRole).toString();
-    const auto port = static_cast<std::uint16_t>(item->data(portRole).toUInt());
+void MainWindow::setDeviceFilter(DeviceFilter filter) {
+    if (filter_ == filter) return;
+    filter_ = filter;
+    setButtonActive(tab_all_, filter_ == DeviceFilter::All);
+    setButtonActive(tab_saved_, filter_ == DeviceFilter::Saved);
+    setButtonActive(tab_lan_, filter_ == DeviceFilter::Lan);
+    rebuildDeviceList();
+}
 
-    auto* dialog = new QDialog(this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(tr("连接远程设备"));
-    auto* layout = new QFormLayout(dialog);
-    layout->addRow(valueLabel(tr("%1  ·  %2:%3").arg(device, host).arg(port), dialog));
-    auto* pin = new QLineEdit(dialog);
-    configurePinField(*pin);
-    pin->setPlaceholderText(tr("已信任的设备可留空"));
-    layout->addRow(tr("PIN"), pin);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(tr("连接"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
-    layout->addRow(buttons);
-    connect(pin, &QLineEdit::textChanged, dialog, [pin, buttons] {
-        buttons->button(QDialogButtonBox::Ok)->setEnabled(acceptablePin(*pin));
-    });
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
-    connect(dialog, &QDialog::accepted, this, [this, host, port, device, pin] {
-        if (acceptablePin(*pin)) {
-            ConnectionTarget target;
-            target.lan.push_back({host.toStdString(), port, true});
+std::optional<MainWindow::DiscoveredPeer> MainWindow::findLiveLanMatch(const SavedDevice& saved) const {
+    const auto fpPrefix = !saved.fingerprint.empty() ? text(saved.fingerprint).left(12) : QString{};
+    if (!fpPrefix.isEmpty()) {
+        for (const auto& peer : discovered_peers_) {
+            if (!peer.fingerprint_prefix.isEmpty() && peer.fingerprint_prefix == fpPrefix) {
+                return peer;
+            }
+        }
+    }
+    if (!saved.lan_host.empty()) {
+        const auto savedHost = text(saved.lan_host);
+        for (const auto& peer : discovered_peers_) {
+            if (peer.host == savedHost && peer.port == saved.lan_port) {
+                return peer;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void MainWindow::rebuildDeviceList() {
+    last_relative_refresh_ms_ = monotonicMilliseconds();
+
+    // Update tab labels with live counts
+    tab_saved_->setText(tr("已保存 (%1)").arg(saved_devices_.size()));
+    tab_lan_->setText(tr("局域网在线 (%1)").arg(discovered_peers_.size()));
+
+    // Clear existing cards
+    while (auto* item = device_list_layout_->takeAt(0)) {
+        if (auto* w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const QString query = search_input_ ? search_input_->text().trimmed().toLower() : QString{};
+    const bool busy = viewer_ || connect_worker_.joinable() || !identity_ || !trust_;
+
+    const auto matchesQuery = [&](const QString& title, const QString& host, const QString& shortId, OsType os) {
+        if (query.isEmpty()) return true;
+        if (title.toLower().contains(query)) return true;
+        if (host.toLower().contains(query)) return true;
+        if (shortId.toLower().contains(query)) return true;
+        if (os == OsType::MacOS && QStringLiteral("macos").contains(query)) return true;
+        if (os == OsType::Linux && QStringLiteral("linux").contains(query)) return true;
+        return false;
+    };
+
+    auto addSectionHeader = [&](const QString& label) {
+        auto* header = new QLabel(label, device_list_container_);
+        header->setProperty("textRole", QStringLiteral("section"));
+        header->setContentsMargins(4, 4, 0, 0);
+        device_list_layout_->addWidget(header);
+    };
+
+    int renderedCards = 0;
+
+    // 1. Saved Devices Section (in All & Saved views)
+    if (filter_ == DeviceFilter::All || filter_ == DeviceFilter::Saved) {
+        std::vector<const SavedDevice*> visibleSaved;
+        for (const auto& d : saved_devices_) {
+            if (matchesQuery(text(d.name), text(d.lan_host), text(d.short_id), d.os)) {
+                visibleSaved.push_back(&d);
+            }
+        }
+        if (!visibleSaved.empty()) {
+            if (filter_ == DeviceFilter::All) {
+                addSectionHeader(tr("已保存的设备"));
+            }
+            for (const auto* d : visibleSaved) {
+                DeviceCardData card;
+                card.is_saved = true;
+                card.saved_id = text(d->id);
+                card.title = text(d->name);
+                card.os = d->os;
+                card.lan_host = text(d->lan_host);
+                card.lan_port = d->lan_port;
+                card.short_id = text(d->short_id);
+                card.fingerprint = text(d->fingerprint);
+                card.last_transport = text(d->last_transport);
+                card.mode = d->mode;
+                card.pinned = d->pinned;
+                card.trusted = trust_ && !d->fingerprint.empty() && trust_->contains(d->fingerprint);
+                card.last_connected_at = d->last_connected_at;
+                card.busy = busy;
+                if (const auto live = findLiveLanMatch(*d)) {
+                    card.online_lan = true;
+                    card.live_lan_host = live->host;
+                    card.live_lan_port = live->port;
+                    if (card.os == OsType::Unknown) card.os = live->os;
+                }
+
+                auto* widget = new DeviceCard(card, device_list_container_);
+                const std::string id = d->id;
+                const std::string fp = d->fingerprint;
+                widget->onConnect = [this, id] { connectSavedDevice(id); };
+                widget->onConnectWithPin = [this, id] { connectSavedDevice(id, std::nullopt, true); };
+                widget->onConnectModeOverride = [this, id](SavedConnectionMode mode) {
+                    connectSavedDevice(id, mode, false);
+                };
+                widget->onTogglePin = [this, id](bool pinned) {
+                    if (SavedDeviceStore::setPinned(saved_devices_, id, pinned)) {
+                        saveDevicesToDisk();
+                        rebuildDeviceList();
+                    }
+                };
+                widget->onEdit = [this, id] {
+                    if (const auto existing = SavedDeviceStore::findById(saved_devices_, id)) {
+                        openDeviceEditorDialog(existing);
+                    }
+                };
+                widget->onCopyInfo = [this, id] {
+                    const auto found = SavedDeviceStore::findById(saved_devices_, id);
+                    if (!found || !clipboard_) return;
+                    QString copied;
+                    if (!found->fingerprint.empty() && !found->short_id.empty()) {
+                        copied = text(WanConfigStore::formatDeviceCard(found->short_id, found->fingerprint, found->name));
+                    } else if (!found->short_id.empty()) {
+                        copied = text(found->short_id);
+                    } else if (!found->lan_host.empty()) {
+                        copied = QStringLiteral("%1:%2").arg(text(found->lan_host)).arg(found->lan_port);
+                    }
+                    if (!copied.isEmpty()) {
+                        clipboard_->copyLocalText(copied);
+                        statusBar()->showMessage(tr("已复制「%1」的连接信息").arg(text(found->name)), 4000);
+                    }
+                };
+                widget->onForgetTrust = [this, fp, name = card.title] {
+                    if (trust_ && !fp.empty()) {
+                        trust_->forget(fp);
+                        rebuildDeviceList();
+                        statusBar()->showMessage(tr("已取消「%1」的免密信任").arg(name), 4000);
+                    }
+                };
+                widget->onRemove = [this, id, name = card.title] {
+                    if (SavedDeviceStore::removeById(saved_devices_, id)) {
+                        saveDevicesToDisk();
+                        rebuildDeviceList();
+                        statusBar()->showMessage(tr("已移除设备「%1」").arg(name), 4000);
+                    }
+                };
+                device_list_layout_->addWidget(widget);
+                ++renderedCards;
+            }
+        }
+    }
+
+    // 2. Live LAN Discovery Section (in All & Lan views)
+    if (filter_ == DeviceFilter::All || filter_ == DeviceFilter::Lan) {
+        std::vector<const DiscoveredPeer*> visibleLan;
+        for (const auto& peer : discovered_peers_) {
+            if (!matchesQuery(peer.name, peer.host, peer.fingerprint_prefix, peer.os)) {
+                continue;
+            }
+            // In "All" view, avoid duplicating devices already shown in Saved section.
+            if (filter_ == DeviceFilter::All) {
+                const bool alreadySaved = std::ranges::any_of(saved_devices_, [&](const SavedDevice& s) {
+                    const bool fpMatch = !peer.fingerprint_prefix.isEmpty() && !s.fingerprint.empty() &&
+                        text(s.fingerprint).startsWith(peer.fingerprint_prefix);
+                    const bool ipMatch = !s.lan_host.empty() && text(s.lan_host) == peer.host && s.lan_port == peer.port;
+                    return fpMatch || ipMatch;
+                });
+                if (alreadySaved) continue;
+            }
+            visibleLan.push_back(&peer);
+        }
+
+        if (!visibleLan.empty()) {
+            if (filter_ == DeviceFilter::All) {
+                addSectionHeader(tr("局域网发现"));
+            }
+            for (const auto* peer : visibleLan) {
+                DeviceCardData card;
+                card.is_saved = false;
+                card.title = peer->name;
+                card.os = peer->os;
+                card.lan_host = peer->host;
+                card.lan_port = peer->port;
+                card.fingerprint_prefix = peer->fingerprint_prefix;
+                card.online_lan = true;
+                card.live_lan_host = peer->host;
+                card.live_lan_port = peer->port;
+                card.busy = busy;
+
+                // Check if matched with a saved trusted device (in Lan tab)
+                for (const auto& s : saved_devices_) {
+                    const bool fpMatch = !peer->fingerprint_prefix.isEmpty() && !s.fingerprint.empty() &&
+                        text(s.fingerprint).startsWith(peer->fingerprint_prefix);
+                    const bool ipMatch = !s.lan_host.empty() && text(s.lan_host) == peer->host && s.lan_port == peer->port;
+                    if (fpMatch || ipMatch) {
+                        card.trusted = trust_ && !s.fingerprint.empty() && trust_->contains(s.fingerprint);
+                        break;
+                    }
+                }
+
+                auto* widget = new DeviceCard(card, device_list_container_);
+                const DiscoveredPeer peerCopy = *peer;
+                widget->onConnect = [this, peerCopy] { connectDiscoveredPeer(peerCopy, false); };
+                widget->onConnectWithPin = [this, peerCopy] { connectDiscoveredPeer(peerCopy, true); };
+                widget->onSaveDiscovered = [this, peerCopy] {
+                    SavedDevice d;
+                    d.name = peerCopy.name.toStdString();
+                    d.os = peerCopy.os;
+                    d.lan_host = peerCopy.host.toStdString();
+                    d.lan_port = peerCopy.port;
+                    d.mode = SavedConnectionMode::Auto;
+                    SavedDeviceStore::upsertManual(saved_devices_, std::move(d));
+                    saveDevicesToDisk();
+                    rebuildDeviceList();
+                    statusBar()->showMessage(tr("已保存「%1」到常用设备").arg(peerCopy.name), 4000);
+                };
+                widget->onCopyInfo = [this, peerCopy] {
+                    if (!clipboard_) return;
+                    const auto ep = QStringLiteral("%1:%2").arg(peerCopy.host).arg(peerCopy.port);
+                    clipboard_->copyLocalText(ep);
+                    statusBar()->showMessage(tr("已复制局域网地址：%1").arg(ep), 3000);
+                };
+                device_list_layout_->addWidget(widget);
+                ++renderedCards;
+            }
+        }
+    }
+
+    // Empty State
+    if (renderedCards == 0) {
+        auto* empty = new QFrame(device_list_container_);
+        empty->setObjectName(QStringLiteral("emptyStateCard"));
+        auto* emptyLayout = new QVBoxLayout(empty);
+        emptyLayout->setContentsMargins(24, 34, 24, 34);
+        emptyLayout->setSpacing(6);
+        emptyLayout->setAlignment(Qt::AlignCenter);
+
+        QString titleText;
+        QString descText;
+        if (!query.isEmpty()) {
+            titleText = tr("未找到匹配的设备");
+            descText = tr("试试清空搜索关键字，或直接在上方输入框发起连接。");
+        } else if (filter_ == DeviceFilter::Saved) {
+            titleText = tr("还没有已保存的设备");
+            descText = tr("无论通过局域网还是公网，成功连接过的设备都会自动保存在这里，下次一键直连。");
+        } else if (filter_ == DeviceFilter::Lan) {
+            titleText = tr("暂未发现局域网设备");
+            descText = tr("请确保同一局域网内的被控端已运行 LanRemote 并开启主机服务。");
+        } else {
+            titleText = tr("暂无可连接的设备");
+            descText = tr("在上方输入局域网 IP 或公网短 ID 即可连接，连接成功后会自动保存，方便下次一键直连。");
+        }
+
+        auto* titleLbl = new QLabel(titleText, empty);
+        titleLbl->setProperty("textRole", QStringLiteral("cardTitle"));
+        titleLbl->setAlignment(Qt::AlignCenter);
+        auto* descLbl = new QLabel(descText, empty);
+        descLbl->setProperty("textRole", QStringLiteral("muted"));
+        descLbl->setWordWrap(true);
+        descLbl->setAlignment(Qt::AlignCenter);
+        emptyLayout->addWidget(titleLbl);
+        emptyLayout->addWidget(descLbl);
+        device_list_layout_->addWidget(empty);
+    }
+
+    device_list_layout_->addStretch(1);
+}
+
+void MainWindow::connectSavedDevice(const std::string& savedId,
+                                    std::optional<SavedConnectionMode> modeOverride,
+                                    bool forcePinPrompt) {
+    if (viewer_ || connect_worker_.joinable() || !identity_ || !trust_) return;
+    const auto found = SavedDeviceStore::findById(saved_devices_, savedId);
+    if (!found) return;
+    const SavedDevice device = *found;
+
+    const auto effectiveMode = modeOverride.value_or(device.mode);
+    const bool wanConfigured = !wan_config_.signal_host.empty() || !wan_config_.signal_ipv6_host.empty();
+    const bool hasWanId = !device.fingerprint.empty() || !device.short_id.empty();
+    const auto liveLan = findLiveLanMatch(device);
+
+    ConnectionTarget target;
+    target.expectedFingerprint = device.fingerprint;
+    target.shortId = device.short_id;
+
+    if (effectiveMode != SavedConnectionMode::WanOnly) {
+        if (liveLan) {
+            target.lan.push_back({liveLan->host.toStdString(), liveLan->port, true});
+        }
+        if (!device.lan_host.empty()) {
+            const bool duplicate = liveLan && liveLan->host.toStdString() == device.lan_host &&
+                                   liveLan->port == device.lan_port;
+            if (!duplicate) {
+                target.lan.push_back({device.lan_host, device.lan_port ? device.lan_port : defaultPort, false});
+            }
+        }
+    }
+
+    if (effectiveMode == SavedConnectionMode::LanOnly) {
+        if (target.lan.empty()) {
+            statusBar()->showMessage(tr("「%1」暂无局域网地址记录，请使用公网模式连接或编辑地址。").arg(text(device.name)), 6000);
+            return;
+        }
+        target.mode = ConnectionMode::LanOnly;
+        target.allowWan = false;
+    } else if (effectiveMode == SavedConnectionMode::WanOnly) {
+        if (!hasWanId) {
+            statusBar()->showMessage(tr("「%1」缺少公网短 ID 或设备指纹，请先编辑补充。").arg(text(device.name)), 6000);
+            return;
+        }
+        if (!wanConfigured) {
+            statusBar()->showMessage(tr("尚未配置公网信令服务器，请先点击左侧公网「设置」。"), 6000);
+            return;
+        }
+        target.mode = ConnectionMode::WanOnly;
+        target.allowWan = true;
+    } else {
+        // Auto smart mode: prefer LAN when available, fall back to WAN when configured and WAN ID is known.
+        if (hasWanId && wanConfigured) {
+            target.mode = ConnectionMode::PreferLan;
+            target.allowWan = true;
+        } else if (!target.lan.empty()) {
             target.mode = ConnectionMode::LanOnly;
             target.allowWan = false;
-            connectTarget(std::move(target), device, pin->text());
+        } else {
+            statusBar()->showMessage(tr("「%1」仅保存了公网标识，请先在左侧配置公网信令服务器。").arg(text(device.name)), 6000);
+            return;
         }
-    });
-    dialog->open();
+    }
+
+    PendingConnectMeta meta;
+    meta.saved_device_id = device.id;
+    meta.suggested_name = text(device.name);
+    meta.hinted_os = liveLan && device.os == OsType::Unknown ? liveLan->os : device.os;
+    if (!target.lan.empty()) {
+        meta.lan_host = target.lan.front().host;
+        meta.lan_port = target.lan.front().port;
+    }
+    meta.short_id = device.short_id;
+    meta.expected_fingerprint = device.fingerprint;
+
+    const bool isTrusted = !device.fingerprint.empty() && trust_->contains(device.fingerprint);
+    if (isTrusted && !forcePinPrompt) {
+        connectTarget(std::move(target), std::move(meta), QString{});
+        return;
+    }
+
+    QStringList subParts;
+    if (!target.lan.empty()) {
+        subParts.append(QStringLiteral("%1:%2").arg(text(target.lan.front().host)).arg(target.lan.front().port));
+    }
+    if (!device.short_id.empty()) {
+        subParts.append(text(device.short_id));
+    }
+    promptPinAndConnect(text(device.name), subParts.join(QStringLiteral("  ·  ")),
+        [this, target = std::move(target), meta = std::move(meta)](const QString& pin) mutable {
+            connectTarget(std::move(target), std::move(meta), pin);
+        });
+}
+
+void MainWindow::connectDiscoveredPeer(const DiscoveredPeer& peer, bool forcePinPrompt) {
+    if (viewer_ || connect_worker_.joinable() || !identity_ || !trust_) return;
+
+    // Check if this live LAN peer matches an existing saved & trusted device
+    std::string matchedSavedId;
+    std::string matchedFp;
+    for (const auto& s : saved_devices_) {
+        const bool fpMatch = !peer.fingerprint_prefix.isEmpty() && !s.fingerprint.empty() &&
+            text(s.fingerprint).startsWith(peer.fingerprint_prefix);
+        const bool ipMatch = !s.lan_host.empty() && text(s.lan_host) == peer.host && s.lan_port == peer.port;
+        if (fpMatch || ipMatch) {
+            matchedSavedId = s.id;
+            matchedFp = s.fingerprint;
+            break;
+        }
+    }
+
+    ConnectionTarget target;
+    target.lan.push_back({peer.host.toStdString(), peer.port, true});
+    target.expectedFingerprint = matchedFp;
+    target.mode = ConnectionMode::LanOnly;
+    target.allowWan = false;
+
+    PendingConnectMeta meta;
+    meta.saved_device_id = matchedSavedId;
+    meta.suggested_name = peer.name;
+    meta.hinted_os = peer.os;
+    meta.lan_host = peer.host.toStdString();
+    meta.lan_port = peer.port;
+    meta.expected_fingerprint = matchedFp;
+
+    const bool trusted = !matchedFp.empty() && trust_->contains(matchedFp);
+    if (trusted && !forcePinPrompt) {
+        connectTarget(std::move(target), std::move(meta), QString{});
+        return;
+    }
+
+    promptPinAndConnect(peer.name, QStringLiteral("%1:%2").arg(peer.host).arg(peer.port),
+        [this, target = std::move(target), meta = std::move(meta)](const QString& pin) mutable {
+            connectTarget(std::move(target), std::move(meta), pin);
+        });
 }
 
 void MainWindow::connectManual() {
-    if (viewer_ || connect_worker_.joinable() || !identity_ || !trust_) {
-        return;
-    }
+    if (viewer_ || connect_worker_.joinable() || !identity_ || !trust_) return;
     const auto rawInput = address_->text().trimmed();
     if (rawInput.isEmpty()) {
         statusBar()->showMessage(tr("请输入局域网 IP:端口、公网短 ID 或设备名片。"), 5000);
@@ -1077,64 +2014,113 @@ void MainWindow::connectManual() {
     }
 
     ConnectionTarget target;
-    QString displayName;
+    PendingConnectMeta meta;
+
     if (const auto card = WanConfigStore::parseDeviceCard(rawInput.toStdString())) {
         target.shortId = card->short_id;
         target.expectedFingerprint = card->fingerprint;
         target.mode = ConnectionMode::PreferLan;
         target.allowWan = true;
-        displayName = !card->name.empty() ? text(card->name)
+        meta.short_id = card->short_id;
+        meta.expected_fingerprint = card->fingerprint;
+        meta.suggested_name = !card->name.empty() ? text(card->name)
             : (!card->short_id.empty() ? text(card->short_id) : text(card->fingerprint).left(12));
 
-        // Gather eligible LAN candidates from mDNS discovery table & recent WAN peers.
+        // Gather eligible LAN candidates from live mDNS discovery & saved devices.
         const auto fpPrefix = !card->fingerprint.empty() ? text(card->fingerprint).left(12) : QString{};
-        for (int row = 0; row < devices_->rowCount(); ++row) {
-            const auto rowPrefix = devices_->item(row, 3)->text();
-            const auto rowHost = devices_->item(row, 0)->data(hostRole).toString().toStdString();
-            const auto rowPort = static_cast<std::uint16_t>(devices_->item(row, 0)->data(portRole).toUInt());
-            if (!fpPrefix.isEmpty() && rowPrefix == fpPrefix && rowPort &&
+        for (const auto& peer : discovered_peers_) {
+            const auto rowHost = peer.host.toStdString();
+            if (!fpPrefix.isEmpty() && peer.fingerprint_prefix == fpPrefix && peer.port &&
                 (rowHost == "127.0.0.1" || rowHost == "::1" || isLocalLanPeer(rowHost))) {
-                target.lan.push_back({rowHost, rowPort, true});
+                target.lan.push_back({rowHost, peer.port, true});
             }
         }
-        for (const auto& peer : wan_config_.recent_wan_peers) {
-            const bool matchFp = !card->fingerprint.empty() && !peer.fingerprint.empty() &&
-                peer.fingerprint == card->fingerprint;
-            const bool matchShort = !card->short_id.empty() && !peer.short_id.empty() &&
-                peer.short_id == card->short_id;
+        for (const auto& saved : saved_devices_) {
+            const bool matchFp = !card->fingerprint.empty() && !saved.fingerprint.empty() &&
+                saved.fingerprint == card->fingerprint;
+            const bool matchShort = !card->short_id.empty() && !saved.short_id.empty() &&
+                saved.short_id == card->short_id;
             if (matchFp || matchShort) {
-                if (target.expectedFingerprint.empty() && !peer.fingerprint.empty()) {
-                    target.expectedFingerprint = peer.fingerprint;
+                meta.saved_device_id = saved.id;
+                if (target.expectedFingerprint.empty() && !saved.fingerprint.empty()) {
+                    target.expectedFingerprint = saved.fingerprint;
+                    meta.expected_fingerprint = saved.fingerprint;
                 }
-                if (!peer.last_lan_host.empty() && peer.last_lan_port) {
-                    target.lan.push_back({peer.last_lan_host, peer.last_lan_port, false});
+                if (!saved.lan_host.empty() && saved.lan_port) {
+                    target.lan.push_back({saved.lan_host, saved.lan_port, false});
                 }
             }
         }
     } else {
-        const QUrl parsed(QStringLiteral("lanremote://") + rawInput, QUrl::StrictMode);
-        const auto port = parsed.port(defaultPort);
-        if (!parsed.isValid() || parsed.host().isEmpty() || !parsed.userInfo().isEmpty() ||
-            !parsed.path().isEmpty() || parsed.hasQuery() || parsed.hasFragment() || port <= 0 || port > 65535) {
+        std::string host;
+        std::uint16_t port = defaultPort;
+        if (!parseHostPortInput(rawInput, host, port)) {
             statusBar()->showMessage(tr("请输入有效的 IP:端口、公网短 ID（XXX-XXX-XXXX）或设备名片。"), 5000);
             address_->setFocus();
             return;
         }
-        target.lan.push_back({parsed.host().toStdString(), static_cast<std::uint16_t>(port), false});
+        target.lan.push_back({host, port, false});
         target.mode = ConnectionMode::LanOnly;
         target.allowWan = false;
-        displayName = QStringLiteral("%1:%2").arg(parsed.host()).arg(port);
+        meta.lan_host = host;
+        meta.lan_port = port;
+        meta.suggested_name = QStringLiteral("%1:%2").arg(text(host)).arg(port);
+
+        // Enrich name if already spotted via mDNS
+        for (const auto& peer : discovered_peers_) {
+            if (peer.host.toStdString() == host && peer.port == port) {
+                meta.suggested_name = peer.name;
+                meta.hinted_os = peer.os;
+                break;
+            }
+        }
     }
 
     const auto pinText = remote_pin_->text();
     remote_pin_->clear();
-    connectTarget(std::move(target), std::move(displayName), pinText);
+    connectTarget(std::move(target), std::move(meta), pinText);
+}
+
+void MainWindow::saveDevicesToDisk() {
+    if (!saved_store_) return;
+    try {
+        saved_store_->save(saved_devices_);
+    } catch (const std::exception& error) {
+        statusBar()->showMessage(tr("保存设备列表失败 · %1").arg(text(error.what())), 5000);
+    }
+}
+
+void MainWindow::recordConnectedDevice(const PendingConnectMeta& meta,
+                                       const std::string& verifiedFingerprint,
+                                       const std::string& remoteHostName,
+                                       OsType remoteOs,
+                                       TransportKind transportKind,
+                                       const std::string& connectedLanHost,
+                                       std::uint16_t connectedLanPort) {
+    ConnectedPeerRecord rec;
+    rec.device_id = meta.saved_device_id;
+    rec.suggested_name = meta.suggested_name.toStdString();
+    rec.remote_host_name = remoteHostName;
+    rec.os = remoteOs != OsType::Unknown ? remoteOs : meta.hinted_os;
+    rec.fingerprint = !verifiedFingerprint.empty() ? verifiedFingerprint : meta.expected_fingerprint;
+    rec.short_id = meta.short_id;
+    rec.via_wan = transportKind != TransportKind::LanTls;
+    if (!connectedLanHost.empty()) {
+        rec.lan_host = connectedLanHost;
+        rec.lan_port = connectedLanPort ? connectedLanPort : defaultPort;
+    } else if (!rec.via_wan && !meta.lan_host.empty()) {
+        rec.lan_host = meta.lan_host;
+        rec.lan_port = meta.lan_port ? meta.lan_port : defaultPort;
+    }
+
+    if (!SavedDeviceStore::upsertConnected(saved_devices_, rec).empty()) {
+        saveDevicesToDisk();
+        rebuildDeviceList();
+    }
 }
 
 void MainWindow::rememberRecentPeer(const ConnectionTarget& target, const QString& name) {
-    if (!wan_store_ || (target.shortId.empty() && target.expectedFingerprint.empty())) {
-        return;
-    }
+    if (!wan_store_ || (target.shortId.empty() && target.expectedFingerprint.empty())) return;
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto& list = wan_config_.recent_wan_peers;
@@ -1160,21 +2146,21 @@ void MainWindow::rememberRecentPeer(const ConnectionTarget& target, const QStrin
     try { wan_store_->save(wan_config_); } catch (...) {}
 }
 
-void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pin) {
-    if (viewer_ || connect_worker_.joinable() || closing_) {
-        return;
-    }
+void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta, QString pin) {
+    if (viewer_ || connect_worker_.joinable() || closing_) return;
+
+    const QString displayName = meta.suggested_name.isEmpty() ? tr("远程设备") : meta.suggested_name;
     connect_manual_->setEnabled(false);
-    connect_selected_->setEnabled(false);
     cancel_connection_->show();
-    statusBar()->showMessage(tr("正在连接 %1").arg(name));
+    rebuildDeviceList();
+    statusBar()->showMessage(tr("正在连接 %1…").arg(displayName));
 
     auto state = std::make_shared<ViewerUiState>();
     viewer_state_ = state;
     const auto wanCfg = wan_config_;
     const bool wanConfigured = !wanCfg.signal_host.empty() || !wanCfg.signal_ipv6_host.empty();
     if (target.allowWan && !wanConfigured && target.lan.empty()) {
-        stopViewer(tr("尚未配置公网信令服务器，请先点击「公网信令设置…」。"));
+        stopViewer(tr("尚未配置公网信令服务器，请先点击左侧公网「设置」。"));
         return;
     }
 
@@ -1201,18 +2187,13 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     callbacks.onFrame = [this, state](RawVideoFrame frame) {
         {
             std::lock_guard lock(state->mutex);
-            if (state->cancelled) {
-                return;
-            }
+            if (state->cancelled) return;
             state->latest_frame = std::move(frame);
-            if (state->frame_posted) {
-                return;
-            }
+            if (state->frame_posted) return;
             state->frame_posted = true;
         }
         QMetaObject::invokeMethod(this, [this, state] {
             if (viewer_state_ != state || !viewer_window_) {
-                // Keep the newest frame while the connected callback creates the window.
                 std::lock_guard lock(state->mutex);
                 state->frame_posted = false;
                 return;
@@ -1223,21 +2204,45 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
                 frame.swap(state->latest_frame);
                 state->frame_posted = false;
             }
-            if (frame) {
-                viewer_window_->setFrame(std::move(*frame));
-            }
+            if (frame) viewer_window_->setFrame(std::move(*frame));
         }, Qt::QueuedConnection);
     };
-    callbacks.onConnected = [this, state, name, target](std::vector<DisplayInfo> displays) {
-        QMetaObject::invokeMethod(this, [this, state, name, target, displays = std::move(displays)]() mutable {
-            if (viewer_state_ != state || !viewer_) {
-                return;
-            }
+
+    callbacks.onConnected = [this, state, displayName, target, meta](std::vector<DisplayInfo> displays) {
+        QMetaObject::invokeMethod(this, [this, state, displayName, target, meta, displays = std::move(displays)]() mutable {
+            if (viewer_state_ != state || !viewer_) return;
             cancel_connection_->hide();
-            statusBar()->showMessage(tr("已连接 %1").arg(name));
-            rememberRecentPeer(target, name);
+
+            const auto verifiedFp = viewer_->peerFingerprint();
+            const auto remoteHostName = viewer_->remoteHostName();
+            const auto remoteOs = viewer_->remoteOs();
+            const auto transportKind = viewer_->transportKind();
+            std::string lanHost;
+            std::uint16_t lanPort = 0;
+            {
+                std::lock_guard lock(state->mutex);
+                lanHost = state->connected_lan_host;
+                lanPort = state->connected_lan_port;
+            }
+
+            recordConnectedDevice(meta, verifiedFp, remoteHostName, remoteOs, transportKind, lanHost, lanPort);
+            if (!verifiedFp.empty()) {
+                ConnectionTarget enriched = target;
+                enriched.expectedFingerprint = verifiedFp;
+                if (enriched.shortId.empty()) {
+                    enriched.shortId = SavedDeviceStore::deriveShortId(verifiedFp);
+                }
+                rememberRecentPeer(enriched, displayName);
+            } else {
+                rememberRecentPeer(target, displayName);
+            }
+
+            const QString effectiveTitle = !remoteHostName.empty() && meta.saved_device_id.empty()
+                ? text(remoteHostName) : displayName;
+            statusBar()->showMessage(tr("已连接 %1（已自动保存到常用设备）").arg(effectiveTitle), 6000);
+
             if (!viewer_window_) {
-                viewer_window_ = new ViewerWindow(*viewer_, name, std::move(displays), this);
+                viewer_window_ = new ViewerWindow(*viewer_, effectiveTitle, std::move(displays), this);
                 viewer_window_->onClose = [this] {
                     viewer_window_.clear();
                     stopViewer(tr("已断开连接"));
@@ -1253,6 +2258,7 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
             }
             clipboard_->refresh();
             viewer_->clipboardChanged();
+
             std::optional<CursorShape> cursor;
             bool cursorOffload;
             bool cursorEmbedded;
@@ -1267,22 +2273,17 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
                 transfers.swap(state->pending_progress);
             }
             viewer_window_->setCursorOffload(cursorOffload, cursorEmbedded);
-            if (cursor) {
-                viewer_window_->setCursorShape(*cursor);
-            }
-            if (pending) {
-                viewer_window_->setFrame(std::move(*pending));
-            }
+            if (cursor) viewer_window_->setCursorShape(*cursor);
+            if (pending) viewer_window_->setFrame(std::move(*pending));
             for (const auto& [id, progress] : transfers) {
                 viewer_window_->setTransferProgress(progress);
             }
         }, Qt::QueuedConnection);
     };
+
     callbacks.onReconnecting = [this, state](int attempt, std::string status) {
         QMetaObject::invokeMethod(this, [this, state, attempt, status = text(status)] {
-            if (viewer_state_ != state || !viewer_window_) {
-                return;
-            }
+            if (viewer_state_ != state || !viewer_window_) return;
             if (attempt > 0) {
                 viewer_window_->setReconnecting(true, tr("%1（第 %2 次尝试）").arg(status).arg(attempt));
             } else {
@@ -1300,15 +2301,11 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     callbacks.onCursorShape = [this, state](CursorShape shape) {
         {
             std::lock_guard lock(state->mutex);
-            if (state->cancelled) {
-                return;
-            }
+            if (state->cancelled) return;
             state->cursor = shape;
         }
         QMetaObject::invokeMethod(this, [this, state, shape = std::move(shape)] {
-            if (viewer_state_ == state && viewer_window_) {
-                viewer_window_->setCursorShape(shape);
-            }
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setCursorShape(shape);
         }, Qt::QueuedConnection);
     };
     callbacks.onDisconnected = [this, state](std::string reason) {
@@ -1320,9 +2317,7 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     };
     callbacks.onStats = [this, state](ViewerStats stats) {
         QMetaObject::invokeMethod(this, [this, state, stats = std::move(stats)] {
-            if (viewer_state_ == state && viewer_window_) {
-                viewer_window_->setStats(stats);
-            }
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setStats(stats);
         }, Qt::QueuedConnection);
     };
     callbacks.onReverseOffer = [this, state](DragReverseOffer offer) {
@@ -1353,27 +2348,19 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     callbacks.onTransferProgress = [this, state](FileTransferProgress progress) {
         {
             std::lock_guard lock(state->mutex);
-            if (state->cancelled) {
-                return;
-            }
+            if (state->cancelled) return;
             const auto id = progress.transfer_id;
             state->pending_progress.insert_or_assign(id, std::move(progress));
-            if (state->progress_posted) {
-                return;
-            }
+            if (state->progress_posted) return;
             state->progress_posted = true;
         }
         QMetaObject::invokeMethod(this, [this, state] {
-            if (viewer_state_ != state) {
-                return;
-            }
+            if (viewer_state_ != state) return;
             std::map<std::string, FileTransferProgress> updates;
             {
                 std::lock_guard lock(state->mutex);
                 state->progress_posted = false;
-                if (!viewer_window_) {
-                    return;
-                }
+                if (!viewer_window_) return;
                 updates.swap(state->pending_progress);
             }
             for (const auto& [id, progress] : updates) {
@@ -1407,7 +2394,7 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
     ViewerOptions options;
     options.pin = pin.toStdString();
     options.device_name = local_name_.toStdString();
-    options.peer_name = name.toStdString();
+    options.peer_name = displayName.toStdString();
     options.os = localOs;
     options.expected_fingerprint = target.expectedFingerprint;
     if (target.allowWan && wanConfigured) {
@@ -1442,6 +2429,9 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
             if (selected.channels.control->transportKind() == TransportKind::LanTls) {
                 options.host = selected.lan.host;
                 options.port = selected.lan.port;
+                std::lock_guard lock(state->mutex);
+                state->connected_lan_host = selected.lan.host;
+                state->connected_lan_port = selected.lan.port;
             } else if (options.host.empty()) {
                 options.host = selected.channels.control->remoteEndpoint();
             }
@@ -1473,19 +2463,18 @@ void MainWindow::connectTarget(ConnectionTarget target, QString name, QString pi
 
 void MainWindow::promptFingerprint(const std::shared_ptr<ViewerUiState>& state, QString fingerprint,
                                    QString name) {
-    if (viewer_state_ != state || closing_) {
-        return;
-    }
+    if (viewer_state_ != state || closing_) return;
     auto* box = new QMessageBox(QMessageBox::Question, tr("确认设备指纹"),
-        tr("请与 %1 屏幕上显示的证书指纹核对。").arg(name),
+        tr("首次连接「%1」，请核对被控端显示的证书指纹是否一致。").arg(name),
         QMessageBox::Yes | QMessageBox::No, this);
     box->setAttribute(Qt::WA_DeleteOnClose);
     box->setTextFormat(Qt::PlainText);
     box->setInformativeText(groupFingerprint(fingerprint));
-    box->button(QMessageBox::Yes)->setText(tr("指纹一致，连接"));
+    box->button(QMessageBox::Yes)->setText(tr("指纹一致，继续连接"));
     box->button(QMessageBox::No)->setText(tr("取消"));
-    box->setDefaultButton(QMessageBox::No);
-    auto* remember = new QCheckBox(tr("记住此设备免密重连"), box);
+    box->setDefaultButton(QMessageBox::Yes);
+    auto* remember = new QCheckBox(tr("记住此设备，下次连接免输 PIN"), box);
+    remember->setChecked(true);
     box->setCheckBox(remember);
     trust_dialog_ = box;
     connect(box, &QMessageBox::finished, this, [this, state, box, remember](int result) {
@@ -1495,9 +2484,7 @@ void MainWindow::promptFingerprint(const std::shared_ptr<ViewerUiState>& state, 
             state->remember = *state->accepted && remember->isChecked();
         }
         state->decided.notify_all();
-        if (trust_dialog_ == box) {
-            trust_dialog_.clear();
-        }
+        if (trust_dialog_ == box) trust_dialog_.clear();
     });
     box->QDialog::open();
 }
@@ -1517,9 +2504,7 @@ void MainWindow::stopViewer(QString reason) {
         connect_worker_.request_stop();
         connect_worker_.join();
     }
-    if (trust_dialog_) {
-        trust_dialog_->reject();
-    }
+    if (trust_dialog_) trust_dialog_->reject();
     if (viewer_window_) {
         viewer_window_->onClose = {};
         viewer_window_->close();
@@ -1538,8 +2523,10 @@ void MainWindow::stopViewer(QString reason) {
         dial.reset();
     }
     cancel_connection_->hide();
-    connect_selected_->setEnabled(identity_ && trust_ && devices_->currentRow() >= 0 && !closing_);
     connect_manual_->setEnabled(identity_ && trust_ && !closing_);
+    if (!closing_) {
+        rebuildDeviceList();
+    }
     if (!reason.isEmpty()) {
         statusBar()->showMessage(std::move(reason));
     }

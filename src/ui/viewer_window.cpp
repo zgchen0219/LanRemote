@@ -16,6 +16,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
@@ -91,14 +92,16 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     containerLayout->setContentsMargins(0, 0, 0, 0);
     containerLayout->setSpacing(0);
 
-    reconnecting_bar_ = new QWidget(container);
-    reconnecting_bar_->setStyleSheet(QStringLiteral(
-        "background-color: #FFF4CC; color: #5C4300; border-bottom: 1px solid #E5C158;"));
+    auto* reconnFrame = new QFrame(container);
+    reconnFrame->setObjectName(QStringLiteral("bannerWarn"));
+    reconnecting_bar_ = reconnFrame;
     auto* bannerLayout = new QHBoxLayout(reconnecting_bar_);
-    bannerLayout->setContentsMargins(12, 6, 12, 6);
+    bannerLayout->setContentsMargins(14, 7, 14, 7);
     reconnecting_label_ = new QLabel(tr("网络波动，正在重连…"), reconnecting_bar_);
     reconnecting_label_->setTextFormat(Qt::PlainText);
-    auto* cancelReconnect = new QPushButton(tr("取消"), reconnecting_bar_);
+    auto* cancelReconnect = new QPushButton(tr("断开连接"), reconnecting_bar_);
+    cancelReconnect->setProperty("buttonRole", QStringLiteral("danger"));
+    cancelReconnect->setCursor(Qt::PointingHandCursor);
     connect(cancelReconnect, &QPushButton::clicked, this, &QWidget::close);
     bannerLayout->addWidget(reconnecting_label_, 1);
     bannerLayout->addWidget(cancelReconnect);
@@ -166,6 +169,7 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     resolution_->addItem(tr("流畅 1080p"), QSize(1920, 1080));
     resolution_->addItem(tr("原画物理"), QSize(0, 0));
     toolbar->addWidget(resolution_);
+    toolbar->addSeparator();
     connect(resolution_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
     connect(displays_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
     connect(bitrate_, &QComboBox::currentIndexChanged, this, [this] { selectDisplay(); });
@@ -210,6 +214,7 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     });
     systemKeys->setMenu(keyMenu);
     toolbar->addWidget(systemKeys);
+    toolbar->addSeparator();
 
     auto* clipboard = toolbar->addAction(tr("剪贴板同步"));
     clipboard->setCheckable(true);
@@ -247,6 +252,7 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     };
 
     auto* refresh = toolbar->addAction(tr("刷新画面"));
+    toolbar->addSeparator();
     connect(refresh, &QAction::triggered, this, [this] { session_.requestIdr(); });
     auto* fullscreen = toolbar->addAction(tr("全屏"));
     fullscreen->setCheckable(true);
@@ -266,7 +272,8 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
 
     stats_ = new QLabel(tr("LAN-TLS | RTT — ms | 丢包 0.0% | — fps | — Mbps | —"), statusBar());
     stats_->setTextFormat(Qt::PlainText);
-    stats_->setContentsMargins(8, 0, 8, 0);
+    stats_->setProperty("textRole", QStringLiteral("monoValue"));
+    stats_->setContentsMargins(10, 0, 10, 0);
     statusBar()->addPermanentWidget(stats_);
 
     selectDisplay();

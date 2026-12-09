@@ -35,6 +35,7 @@
 #include <vector>
 
 #include <spdlog/spdlog.h>
+#include <unistd.h>
 
 #ifndef LANREMOTE_VERSION
 #define LANREMOTE_VERSION "0.1.0"
@@ -1121,8 +1122,12 @@ struct SessionHost::Impl {
         const auto localCaps = options.local_capabilities;
         auto accepted = std::make_shared<HostSession>(capture, input, connection, std::move(displays),
                                                        std::move(options), idleConfig, backend, std::move(pause));
+        char hostNameBuf[128]{};
+        if (::gethostname(hostNameBuf, sizeof(hostNameBuf) - 1) != 0) {
+            hostNameBuf[0] = '\0';
+        }
         Json result{{"ok", true}, {"session_id", accepted->token}, {"reason", ""}, {"displays", std::move(listing)},
-             {"host_os", osName(nativeOs)}, {"input_backend", input.backendName()},
+             {"host_os", osName(nativeOs)}, {"host_name", std::string(hostNameBuf)}, {"input_backend", input.backendName()},
              {"bulk", !wan || static_cast<bool>(channels.bulk)},
              {"cursor_offload", capture.supportsCursorOffload()}, {"cursor_embedded", capture.embedsCursor()},
              {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}};

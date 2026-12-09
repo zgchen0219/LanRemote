@@ -22,6 +22,7 @@
 #include "core/session_host.hpp"
 #include "platform/factory.hpp"
 #include "ui/main_window.hpp"
+#include "ui/ui_theme.hpp"
 
 #include <QApplication>
 #include <QSurfaceFormat>
@@ -413,6 +414,7 @@ int main(int argc, char** argv) {
             QSurfaceFormat::setDefaultFormat(format);
             QApplication app(argc, argv);
             app.setApplicationName("LanRemote");
+            lanremote::applyAppTheme(app);
             lanremote::MainWindow window;
             window.show();
             return app.exec();
