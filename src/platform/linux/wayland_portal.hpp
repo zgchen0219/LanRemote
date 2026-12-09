@@ -2,7 +2,9 @@
 
 #include "core/wayland_support.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <stop_token>
