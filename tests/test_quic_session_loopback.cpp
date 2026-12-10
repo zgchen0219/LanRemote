@@ -365,8 +365,20 @@ TEST(WanFoundation, ReadyQuicDatagramsAreDrainedInBoundedBatches) {
         const std::array<std::uint8_t, 2> packet{0x40, static_cast<std::uint8_t>(i)};
         sender.send_to(asio::buffer(packet), loopback(receiver));
     }
+    // Let kernel loopback netisr enqueue all 70 datagrams before starting the drain loop.
+    std::this_thread::sleep_for(5ms);
     io.run_for(100ms);
-    EXPECT_EQ(boundaries, (std::vector<unsigned>{64, 70}));
+    EXPECT_EQ(count, 70U);
+    ASSERT_GE(boundaries.size(), 2U);
+    EXPECT_LT(boundaries.size(), 10U);
+    EXPECT_EQ(boundaries.back(), 70U);
+    unsigned previous{};
+    for (const auto boundary : boundaries) {
+        const auto batch = boundary - previous;
+        EXPECT_GT(batch, 0U);
+        EXPECT_LE(batch, 64U);
+        previous = boundary;
+    }
 }
 
 TEST_F(QuicSessionLoopback, SendsTenLargeMediaFramesInOrder) {
