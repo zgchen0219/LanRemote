@@ -460,7 +460,6 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
             first->path[0]->send_mtu = PICOQUIC_ENFORCED_INITIAL_MTU;
             sessions.emplace(first, makeConnection(peer, false));
         }
-        pump();
     }
 
     void start(Endpoint remote, const std::shared_ptr<Attempt>& attempt) {
@@ -733,14 +732,22 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         if (picoquic_get_first_cnx(engine.get())) {
             const auto delay = picoquic_get_next_wake_delay(engine.get(), picoquic_current_time(), maxWake);
             if (sent == packetBudget && delay <= 0) {
+                timerArmed = false;
                 timer.cancel();
                 wake();
                 return;
             }
-            timer.expires_after(std::chrono::microseconds(std::max<std::int64_t>(delay, 0)));
-            timer.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            const auto deadline = Clock::now() + std::chrono::microseconds(std::max<std::int64_t>(delay, 0));
+            if (timerArmed && deadline >= timerDeadline && deadline - timerDeadline <= 1ms) return;
+            timerDeadline = deadline;
+            timerArmed = true;
+            timer.expires_at(deadline);
+            timer.async_wait([weak = weak_from_this(), deadline](const asio::error_code& error) {
                 if (!error) {
-                    if (const auto self = weak.lock()) self->pump();
+                    if (const auto self = weak.lock(); self && self->timerDeadline == deadline) {
+                        self->timerArmed = false;
+                        self->pump();
+                    }
                 }
             });
         }
@@ -749,6 +756,8 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
     asio::io_context& io;
     WanUdpMux& mux;
     asio::steady_timer timer;
+    Clock::time_point timerDeadline{};
+    bool timerArmed{};
     Listener listener;
     std::atomic<bool> scheduled{};
     PinningVerifyCertificate pin;
@@ -761,8 +770,11 @@ QuicEndpoint::QuicEndpoint(asio::io_context& io, WanUdpMux& mux, const TlsContex
 
 QuicEndpoint::QuicEndpoint(asio::io_context& io, WanUdpMux& mux, Identity identity, Listener listener)
     : impl_(std::make_shared<Impl>(io, mux, identity, std::move(listener))) {
-    mux.setQuicHandler([weak = std::weak_ptr(impl_)](const Endpoint& from, auto bytes) {
+    const std::weak_ptr weak = impl_;
+    mux.setQuicHandler([weak](const Endpoint& from, auto bytes) {
         if (const auto self = weak.lock()) self->receive(from, bytes);
+    }, [weak] {
+        if (const auto self = weak.lock()) self->pump();
     });
 }
 

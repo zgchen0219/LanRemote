@@ -1,4 +1,8 @@
 #include "ui/video_widget.hpp"
+#ifdef Q_OS_MACOS
+#include "platform/macos/pixel_buffer.hpp"
+#include "ui/metal_video_surface_macos.hpp"
+#endif
 
 #include "core/file_transfer.hpp"
 #include "ui/file_urls.hpp"
@@ -24,6 +28,7 @@
 #include <QEvent>
 #include <QGuiApplication>
 #include <QKeyEvent>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QOpenGLShaderProgram>
@@ -404,8 +409,12 @@ VideoWidget::~VideoWidget() {
 }
 
 void VideoWidget::setFrame(RawVideoFrame frame) {
+    bool native = false;
+#ifdef Q_OS_MACOS
+    native = static_cast<bool>(frame.macos_pixel_buffer);
+#endif
     if (frame.width <= 0 || frame.height <= 0 ||
-        frame.data.size() != packedSize(frame.width, frame.height, frame.format)) {
+        (!native && frame.data.size() != packedSize(frame.width, frame.height, frame.format))) {
         return;
     }
     const bool geometryChanged = !frame_ || frame_->width != frame.width || frame_->height != frame.height;
@@ -413,6 +422,49 @@ void VideoWidget::setFrame(RawVideoFrame frame) {
     if (drop_hint_ && drop_hint_->isVisible()) positionDropHint();
     pending_upload_ = true;
     if (geometryChanged) updateLocalCursor();
+    presentFrame();
+#ifdef Q_OS_MACOS
+    if (geometryChanged && metal_ && isVisible() && !(window() && window()->isMinimized())) {
+        update();
+    }
+#endif
+}
+
+void VideoWidget::presentFrame() {
+    if (!frame_ || !isVisible() || (window() && window()->isMinimized())) return;
+#ifdef Q_OS_MACOS
+    if (frame_->macos_pixel_buffer) {
+        bool createdMetal = false;
+        if (!metal_ && !metalFailed_ && QGuiApplication::platformName() == QStringLiteral("cocoa") &&
+            qgetenv("LANREMOTE_DISABLE_METAL") != "1" && qgetenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY") != "1") {
+            auto surface = std::make_unique<MetalVideoSurface>(*this);
+            if (surface->isValid()) {
+                metal_ = std::move(surface);
+                createdMetal = true;
+                if (drop_hint_ && drop_hint_->isVisible()) raiseDropHint();
+            } else {
+                metalFailed_ = true;
+            }
+        }
+        if (metal_) {
+            const auto result = metal_->draw(*frame_, videoRect());
+            if (result == MetalDrawResult::Presented) {
+                pending_upload_ = false;
+                if (createdMetal) update();
+                return;
+            }
+            if (result == MetalDrawResult::Skipped) {
+                return;
+            }
+            metal_.reset();
+            metalFailed_ = true;
+        }
+        if (!macos::copyNv12(static_cast<CVPixelBufferRef>(frame_->macos_pixel_buffer.get()), *frame_, fallbackBuffers_)) return;
+        pending_upload_ = true;
+    } else if (metal_) {
+        metal_->hide();
+    }
+#endif
     update();
 }
 
@@ -463,6 +515,9 @@ void VideoWidget::setDisplay(std::uint32_t id) {
         cancelReverseProbe();
         releaseInput();
         display_id_ = id;
+#ifdef Q_OS_MACOS
+        if (metal_) metal_->hide();
+#endif
         frame_.reset();
         pending_upload_ = false;
         updateLocalCursor();
@@ -518,8 +573,27 @@ void VideoWidget::showDropResultOverlay(const QPointF& normPoint, const std::opt
     const auto color = result == DragResult::Delivered || result == DragResult::FallbackPaste
         ? QColor("#2ECC71") : QColor(result == DragResult::Pending ? "#4BB0FF" : "#F5A623");
     static_cast<DropHint*>(drop_hint_)->setScene(label, normPoint, normBounds, color, result);
+#ifdef Q_OS_MACOS
+    if (metal_) {
+        drop_hint_->setAttribute(Qt::WA_NativeWindow);
+        drop_hint_->setAttribute(Qt::WA_TranslucentBackground);
+    }
+#endif
     drop_hint_->show();
+    raiseDropHint();
+}
+
+void VideoWidget::raiseDropHint() {
+#ifdef Q_OS_MACOS
+    if (metal_) {
+        drop_hint_->setAttribute(Qt::WA_NativeWindow);
+        drop_hint_->setAttribute(Qt::WA_TranslucentBackground);
+    }
+#endif
     drop_hint_->raise();
+#ifdef Q_OS_MACOS
+    if (metal_) metal_->raiseOverlay(*drop_hint_);
+#endif
 }
 
 void VideoWidget::hideDropOverlay() {
@@ -609,8 +683,14 @@ void VideoWidget::updateDropHint() {
     showing_drop_result_ = false;
     positionDropHint();
     static_cast<DropHint*>(drop_hint_)->setScene(std::move(label), point, dragTargetBounds(), color);
+#ifdef Q_OS_MACOS
+    if (metal_) {
+        drop_hint_->setAttribute(Qt::WA_NativeWindow);
+        drop_hint_->setAttribute(Qt::WA_TranslucentBackground);
+    }
+#endif
     drop_hint_->show();
-    drop_hint_->raise();
+    raiseDropHint();
 }
 
 void VideoWidget::dragEnterEvent(QDragEnterEvent* event) {
@@ -787,7 +867,13 @@ void VideoWidget::paintGL() {
     glViewport(0, 0, qRound(width() * dpr), qRound(height() * dpr));
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!program_ || !frame_) {
+    if (!program_ || !frame_ || frame_->data.empty() || !isVisible() || (window() && window()->isMinimized())) {
+#ifdef Q_OS_MACOS
+        if (frame_ && frame_->macos_pixel_buffer && pending_upload_ && isVisible() &&
+            !(window() && window()->isMinimized())) {
+            QMetaObject::invokeMethod(this, [this] { presentFrame(); }, Qt::QueuedConnection);
+        }
+#endif
         return;
     }
     if (pending_upload_) {
@@ -1066,6 +1152,7 @@ void VideoWidget::leaveEvent(QEvent* event) {
 
 void VideoWidget::resizeEvent(QResizeEvent* event) {
     QOpenGLWidget::resizeEvent(event);
+    if (frame_ && frame_->macos_pixel_buffer) presentFrame();
     positionDropHint();
     if (cursor_position_) {
         cursor_position_ = mapFromGlobal(QCursor::pos());
@@ -1073,7 +1160,15 @@ void VideoWidget::resizeEvent(QResizeEvent* event) {
     }
 }
 
+void VideoWidget::showEvent(QShowEvent* event) {
+    QOpenGLWidget::showEvent(event);
+    if (pending_upload_ || (frame_ && frame_->macos_pixel_buffer)) presentFrame();
+}
+
 void VideoWidget::hideEvent(QHideEvent* event) {
+#ifdef Q_OS_MACOS
+    if (metal_) metal_->hide();
+#endif
     cancelReverseProbe();
     clearDrag(true);
     cursor_position_.reset();

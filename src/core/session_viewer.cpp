@@ -551,7 +551,7 @@ private:
     }
 
     void decodeLoop(std::stop_token stop) {
-        Decoder decoder(std::nullopt);
+        Decoder decoder(std::nullopt, callbacks_.nativeVideoOutput);
         std::string_view loggedDecoder;
         auto intervalStart = Clock::now();
         auto nextPing = intervalStart;

@@ -150,22 +150,30 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void receive(Lane& lane) {
-        lane.socket.async_receive_from(asio::buffer(lane.buffer), lane.source,
-            [self = shared_from_this(), &lane](const asio::error_code& error, std::size_t size) {
-                if (!lane.socket.is_open()) return;
-                if (!error && size) {
+        lane.socket.async_wait(udp::socket::wait_read,
+            [self = shared_from_this(), &lane](asio::error_code error) {
+                if (error == asio::error::operation_aborted || !lane.socket.is_open()) return;
+                bool receivedQuic = false;
+                for (unsigned i = 0; i < 64 && !error && lane.socket.is_open(); ++i) {
+                    const auto size = lane.socket.receive_from(asio::buffer(lane.buffer), lane.source, 0, error);
+                    if (error) break;
+                    if (!size) continue;
                     const auto bytes = std::span(lane.buffer).first(size);
                     const auto magic = bytes.front();
                     if (magic == signal::relayMagic) {
-                        self->receiveRelay(lane.source, bytes);
+                        receivedQuic |= self->receiveRelay(lane.source, bytes);
                     } else {
                         Handler handler;
                         if (magic == signal::signalMagic) handler = self->signalHandler;
                         else if (magic == signal::pingMagic || magic == signal::pongMagic) handler = self->punchHandler;
-                        else if (magic >= 0x40) handler = self->quicHandler;
+                        else if (magic >= 0x40) {
+                            handler = self->quicHandler;
+                            receivedQuic |= static_cast<bool>(handler);
+                        }
                         if (handler) handler(lane.source, bytes);
                     }
                 }
+                if (receivedQuic && self->batchComplete) self->batchComplete();
                 if (lane.socket.is_open()) self->receive(lane);
             });
     }
@@ -228,10 +236,10 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
         return virtualPeer;
     }
 
-    void receiveRelay(const Endpoint& source, std::span<const std::uint8_t> bytes) {
+    bool receiveRelay(const Endpoint& source, std::span<const std::uint8_t> bytes) {
         if (!quicHandler || bytes.size() <= signal::relayHeaderSize ||
             bytes.size() > signal::maxRelayDatagram || bytes[signal::relayHeaderSize] < 0x40) {
-            return;
+            return false;
         }
         const auto id = bytes.subspan(1, 8);
         const auto token = bytes.subspan(9, 8);
@@ -241,9 +249,10 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
                 CRYPTO_memcmp(route.token.data(), token.data(), route.token.size()) == 0) {
                 route.lastUsed = std::chrono::steady_clock::now();
                 quicHandler(route.virtualPeer, bytes.subspan(signal::relayHeaderSize));
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     bool sendViaRelay(RelayRoute& route, std::span<const std::uint8_t> payload) {
@@ -278,6 +287,7 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
     Handler signalHandler;
     Handler punchHandler;
     Handler quicHandler;
+    std::function<void()> batchComplete;
     std::vector<RelayRoute> relayRoutes;
     std::uint16_t nextRelaySlot{1};
 };
@@ -347,6 +357,9 @@ bool WanUdpMux::sendRelayBind(const Endpoint& virtualEndpoint) {
 
 void WanUdpMux::setSignalHandler(Handler handler) { impl_->signalHandler = std::move(handler); }
 void WanUdpMux::setPunchHandler(Handler handler) { impl_->punchHandler = std::move(handler); }
-void WanUdpMux::setQuicHandler(Handler handler) { impl_->quicHandler = std::move(handler); }
+void WanUdpMux::setQuicHandler(Handler handler, std::function<void()> batchComplete) {
+    impl_->quicHandler = std::move(handler);
+    impl_->batchComplete = std::move(batchComplete);
+}
 
 } // namespace lanremote

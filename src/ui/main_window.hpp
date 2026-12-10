@@ -25,6 +25,7 @@ class QLineEdit;
 class QMessageBox;
 class QPushButton;
 class QSystemTrayIcon;
+class QTimer;
 class QVBoxLayout;
 class QWidget;
 
@@ -205,6 +206,10 @@ private:
     QWidget* device_list_container_{};
     QVBoxLayout* device_list_layout_{};
 
+    void updateHostSendButton();
+    void updateClipboardSessionState();
+    QTimer* portal_status_{};
+    bool host_session_active_{};
     bool closing_{};
     bool applying_theme_{};
 };

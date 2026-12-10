@@ -41,6 +41,7 @@ function(lanremote_add_platform target)
         set_target_properties(${target} PROPERTIES
             OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
         target_sources(${target} PRIVATE
+            src/ui/metal_video_surface_macos.mm
             src/platform/macos/capture_sck.mm
             src/platform/macos/clipboard_macos.mm
             src/platform/macos/input_macos.mm
@@ -48,7 +49,7 @@ function(lanremote_add_platform target)
             src/platform/macos/permission_macos.mm
             src/platform/macos/power_macos.mm)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-        foreach(framework ScreenCaptureKit CoreFoundation CoreGraphics CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit UniformTypeIdentifiers)
+        foreach(framework Metal QuartzCore ScreenCaptureKit CoreFoundation CoreGraphics CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit UniformTypeIdentifiers)
             find_library(LANREMOTE_${framework}_FRAMEWORK ${framework} REQUIRED)
             target_link_libraries(${target} PRIVATE "${LANREMOTE_${framework}_FRAMEWORK}")
         endforeach()

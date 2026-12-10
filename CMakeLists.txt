@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LanRemote VERSION 0.5.2 LANGUAGES C CXX)
+project(LanRemote VERSION 0.5.3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -76,6 +76,9 @@ target_link_libraries(lanremote_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads
     PRIVATE PkgConfig::FFMPEG spdlog::spdlog PUBLIC lanremote_signal_protocol)
 target_include_directories(lanremote_core SYSTEM PRIVATE "${LANREMOTE_PICOQUIC_INCLUDE}" "${LANREMOTE_PICOTLS_INCLUDE}")
 target_link_libraries(lanremote_core PRIVATE picoquic-core picotls-core picotls-openssl)
+if(APPLE)
+    target_link_libraries(lanremote_core PRIVATE "-framework CoreVideo" "-framework CoreFoundation")
+endif()
 lanremote_warnings(lanremote_core)
 
 if(LANREMOTE_BUILD_GUI)

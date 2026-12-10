@@ -12,6 +12,9 @@
 #include "platform/factory.hpp"
 #include "platform/interfaces.hpp"
 #include "ui/clipboard_qt.hpp"
+#ifdef LANREMOTE_HAS_WAYLAND
+#include "platform/linux/wayland_portal.hpp"
+#endif
 #include "ui/device_card.hpp"
 #include "ui/file_transfer_ui.hpp"
 #include "ui/file_urls.hpp"
@@ -77,7 +80,7 @@
 #include <vector>
 
 #ifndef LANREMOTE_VERSION
-#define LANREMOTE_VERSION "0.5.2"
+#define LANREMOTE_VERSION "0.5.3"
 #endif
 
 namespace lanremote {
@@ -311,19 +314,18 @@ MainWindow::MainWindow(QWidget* parent)
     });
 
     if (usesWaylandPortal()) {
-        auto* portal_status = new QTimer(this);
-        portal_status->setInterval(750);
-        connect(portal_status, &QTimer::timeout, this, [this] { refreshPermission(); });
-        portal_status->start();
+#ifdef LANREMOTE_HAS_WAYLAND
+        if (auto portal = waylandClipboardPortal()) {
+            portal->setPermissionLostCallback([this] {
+                QMetaObject::invokeMethod(this, [this] { if (!closing_) refreshPermission(); }, Qt::QueuedConnection);
+            });
+        }
+#endif
+        portal_status_ = new QTimer(this);
+        portal_status_->setInterval(750);
+        connect(portal_status_, &QTimer::timeout, this, [this] { refreshPermission(); });
+        refreshPermission();
     }
-
-    auto* hostSessionTimer = new QTimer(this);
-    connect(hostSessionTimer, &QTimer::timeout, this, [this] {
-        const bool active = !closing_ && host_ && host_->hasActiveSession();
-        host_send_files_->setEnabled(active);
-        host_send_files_->setText(active ? tr("发送文件给当前控制端…") : tr("发送文件（等待控制端连入）"));
-    });
-    hostSessionTimer->start(350);
 
     auto* expiry = new QTimer(this);
     connect(expiry, &QTimer::timeout, this, [this] {
@@ -371,6 +373,15 @@ MainWindow::MainWindow(QWidget* parent)
             wan_enabled_->setChecked(wan_config_.enabled);
         }
 
+        host_->setSessionStateCallback([this](bool active) {
+            QMetaObject::invokeMethod(this, [this, active] {
+                host_session_active_ = active && !closing_;
+                updateHostSendButton();
+                updateClipboardSessionState();
+            }, Qt::QueuedConnection);
+        }, [this] {
+            QMetaObject::invokeMethod(this, [this] { updateHostSendButton(); }, Qt::QueuedConnection);
+        });
         host_->setPinRotatedCallback([this](std::string) {
             QMetaObject::invokeMethod(this, [this] {
                 if (!closing_) {
@@ -945,12 +956,21 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 void MainWindow::shutdown() {
     if (closing_) return;
     closing_ = true;
+#ifdef LANREMOTE_HAS_WAYLAND
+    if (portal_status_) {
+        if (auto portal = waylandClipboardPortal()) portal->setPermissionLostCallback({});
+    }
+#endif
+    updateClipboardSessionState();
     if (tray_) tray_->hide();
     stopViewer();
     if (wan_host_) wan_host_->stop();
     if (power_assertion_) power_assertion_->setActive(false);
     discovery_->stop();
-    if (host_) host_->stop();
+    if (host_) {
+        host_->setSessionStateCallback({}, {});
+        host_->stop();
+    }
 }
 
 void MainWindow::setupTray() {
@@ -1020,9 +1040,23 @@ void MainWindow::sendFilesToViewer(const std::vector<std::filesystem::path>& pat
     statusBar()->showMessage(tr("已排队发送 %1 / %2 个文件给控制端，请查看传输进度").arg(queued).arg(paths.size()), 6000);
 }
 
+void MainWindow::updateHostSendButton() {
+    const bool ready = host_session_active_ && !closing_ && host_ && host_->hasActiveSession();
+    host_send_files_->setEnabled(ready);
+    host_send_files_->setText(ready ? tr("发送文件给当前控制端…") : tr("发送文件（等待控制端连入）"));
+}
+
+void MainWindow::updateClipboardSessionState() {
+    clipboard_->setActiveSession(!closing_ && (viewer_ || host_session_active_));
+}
+
 void MainWindow::refreshPermission() {
     const bool capture = permissions_->canCaptureScreen();
     const bool input = permissions_->canInjectInput();
+    if (portal_status_) {
+        if (capture && input) portal_status_->stop();
+        else if (!portal_status_->isActive()) portal_status_->start();
+    }
     permission_bar_->setVisible(!capture || !input);
     QStringList missing;
     if (!capture) missing.append(tr("屏幕录制"));
@@ -2184,6 +2218,10 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
     };
 
     ViewerCallbacks callbacks;
+#ifdef Q_OS_MACOS
+    callbacks.nativeVideoOutput = QGuiApplication::platformName() == QStringLiteral("cocoa") &&
+        qgetenv("LANREMOTE_DISABLE_METAL") != "1" && qgetenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY") != "1";
+#endif
     callbacks.onFrame = [this, state](RawVideoFrame frame) {
         {
             std::lock_guard lock(state->mutex);
@@ -2256,6 +2294,7 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
             } else {
                 viewer_window_->setReconnecting(false, tr("网络已恢复连接"));
             }
+            updateClipboardSessionState();
             clipboard_->refresh();
             viewer_->clipboardChanged();
 
@@ -2513,6 +2552,7 @@ void MainWindow::stopViewer(QString reason) {
     if (viewer_) {
         viewer_->disconnect();
         viewer_.reset();
+        updateClipboardSessionState();
     }
     if (state) {
         std::shared_ptr<WanDialContext> dial;

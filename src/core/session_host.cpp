@@ -9,6 +9,11 @@
 #include "net/trust_store.hpp"
 #include "platform/interfaces.hpp"
 
+#ifdef __APPLE__
+#include "platform/macos/pixel_buffer.hpp"
+#endif
+#include <asio/post.hpp>
+#include <asio/thread_pool.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -79,12 +84,15 @@ public:
     }
 
     static HostIdleConfig adjustIdleForTransport(HostIdleConfig idle, TransportKind transport) {
-        if (transport != TransportKind::LanTls && idle.static_threshold_ms == HostIdleConfig{}.static_threshold_ms) {
-            idle.static_threshold_ms = 900ms;
+        if (idle.min_refresh_interval_ms.count() == 0) idle.min_refresh_interval_ms = 2500ms;
+        if (idle.static_threshold_ms == HostIdleConfig{}.static_threshold_ms) {
+            idle.static_threshold_ms = transport == TransportKind::LanTls ? 500ms : 900ms;
         }
         if (idle.static_refine_frames == 0) idle.static_refine_frames = 2;
         return idle;
     }
+
+    std::function<void()> onEnded;
 
     void startControl() {
         inputThread_ = std::jthread([this] { inputLoop(); });
@@ -137,6 +145,7 @@ public:
         if (stopped_.exchange(true)) {
             return;
         }
+        if (onEnded) onEnded();
         if (abort) {
             control_->cancel();
         }
@@ -551,6 +560,19 @@ private:
         auto nextDynamicFrame = HostIdleScheduler::Clock::time_point{};
         bool pendingFrame{};
         std::optional<RawVideoFrame> retained;
+        const auto fallbackFrame = [&] {
+#ifdef __APPLE__
+            if (retained && retained->macos_pixel_buffer) {
+                FrameBufferPool pool;
+                if (macos::copyNv12(static_cast<CVPixelBufferRef>(retained->macos_pixel_buffer.get()), *retained, pool)) {
+                    pendingFrame = true;
+                    needIdr_ = true;
+                    return;
+                }
+            }
+#endif
+            retained.reset();
+        };
         std::optional<std::int64_t> lastPts;
         std::unique_ptr<Encoder> encoder;
         std::optional<StreamSettings> current;
@@ -696,7 +718,7 @@ private:
                     continue;
                 }
                 auto& frame = *retained;
-                const bool native = static_cast<bool>(frame.vaapi_nv12);
+                const bool native = frame.vaapi_nv12 || frame.macos_pixel_buffer;
                 const bool preferSpeed = current->quality == VideoQualityMode::Smooth;
                 if (!encoder || hardware != native || width != frame.width || height != frame.height ||
                     format != frame.format || matrix != frame.color_matrix || encoderFps != effectiveFps ||
@@ -723,8 +745,8 @@ private:
                         if (!native || !capture_.disableHardwareCapture()) {
                             throw;
                         }
-                        spdlog::warn("Falling back to CPU capture after VAAPI encoder setup failed: {}", error.what());
-                        retained.reset();
+                        spdlog::warn("Falling back to CPU capture after native encoder setup failed: {}", error.what());
+                        fallbackFrame();
                         encoder.reset();
                         continue;
                     }
@@ -762,8 +784,8 @@ private:
                     if (!native || !capture_.disableHardwareCapture()) {
                         throw;
                     }
-                    spdlog::warn("Falling back to CPU capture after VAAPI encoding failed: {}", error.what());
-                    retained.reset();
+                    spdlog::warn("Falling back to CPU capture after native encoding failed: {}", error.what());
+                    fallbackFrame();
                     encoder.reset();
                     continue;
                 }
@@ -786,7 +808,7 @@ private:
                         const double sendWaitMs = sent ? std::chrono::duration<double, std::milli>(sendTime).count() / sent : 0;
                         spdlog::info("Video {}x{} {} quality={} effectiveFps={} capture {:.1f} fps encode {:.1f} fps "
                                      "avg encode {:.2f} ms send {:.1f} fps sendWaitMs={:.2f} bitrate {} kbps TLS drops 0 force-IDR {}",
-                                     frame.width, frame.height, native ? "DMA-BUF/VAAPI" : (frame.format == PixelFormat::NV12 ? "NV12" : "BGRA"),
+                                     frame.width, frame.height, frame.macos_pixel_buffer ? "CVPixelBuffer/VT" : native ? "DMA-BUF/VAAPI" : (frame.format == PixelFormat::NV12 ? "NV12" : "BGRA"),
                                      preferSpeed ? "smooth" : "clarity", effectiveFps, capturedFrames_.exchange(0) / seconds,
                                      encodeCount / seconds, elapsed / encodeCount, sent / seconds, sendWaitMs, current->bitrate, forcedIdrs);
                         metricsStart = finish;
@@ -915,6 +937,21 @@ struct SessionHost::Impl {
         return activeOffice.lock();
     }
 
+    void notifyBulkReady() {
+        std::lock_guard lock(stateMutex);
+        if (onBulkReady) asio::post(notifications, onBulkReady);
+    }
+
+    void notifySession(bool activeNow) {
+        std::lock_guard lock(stateMutex);
+        if (onSessionState) {
+            asio::post(notifications, [cb = onSessionState, activeNow] {
+                try { cb(activeNow); }
+                catch (...) { spdlog::warn("Host session state callback failed"); }
+            });
+        }
+    }
+
     using Clock = std::chrono::steady_clock;
 
     struct PreAuthSlot {
@@ -1024,6 +1061,7 @@ struct SessionHost::Impl {
             const bool attached = channel == "media" ? active->attach(connection)
                 : channel == "bulk" && active->attachBulk(connection);
             if (attached) {
+                if (channel == "bulk") notifyBulkReady();
                 return;
             }
         }
@@ -1157,6 +1195,12 @@ struct SessionHost::Impl {
              {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}};
         writeOfficeCapabilities(result, localCaps);
         connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0, result));
+        {
+            std::lock_guard lock(stateMutex);
+            activeOffice = accepted->office();
+        }
+        accepted->onEnded = [this] { notifySession(false); };
+        notifySession(true);
         try {
             accepted->startControl();
             if ((channels.media && !accepted->attach(channels.media)) ||
@@ -1164,14 +1208,15 @@ struct SessionHost::Impl {
                 throw std::runtime_error("Could not attach prebound streams");
             }
         } catch (...) {
+            {
+                std::lock_guard lock(stateMutex);
+                activeOffice.reset();
+            }
             accepted->stop();
             throw;
         }
-        {
-            std::lock_guard lock(stateMutex);
-            activeOffice = accepted->office();
-        }
         active = std::move(accepted);
+        if (channels.bulk) notifyBulkReady();
     }
 
     std::string_view authenticatePeer(bool wan, bool reconnect, std::string_view remote, std::string_view ip,
@@ -1248,12 +1293,18 @@ struct SessionHost::Impl {
     std::function<void(std::string)> onPinRotated;
     std::shared_ptr<HostSession> active;
     std::jthread worker;
+    std::function<void(bool)> onSessionState;
+    std::function<void()> onBulkReady;
+    asio::thread_pool notifications{1};
 };
 
 SessionHost::SessionHost(IScreenCapturer& capture, IInputInjector& input, const TlsContext& identity,
                          TrustStore& trust, HostIdleConfig idle, PinRateLimiter::Now pinClock)
     : impl_(std::make_unique<Impl>(capture, input, identity, trust, idle, std::move(pinClock))) {}
-SessionHost::~SessionHost() { stop(); }
+SessionHost::~SessionHost() {
+    stop();
+    impl_->notifications.join();
+}
 
 void SessionHost::start(std::string pin, std::string_view address, std::uint16_t port) {
     std::lock_guard lock(impl_->lifecycle);
@@ -1303,6 +1354,12 @@ std::string SessionHost::currentPin() const {
 
 void SessionHost::setWanAccessPolicy(WanAccessPolicy policy) {
     impl_->wanPolicy = policy;
+}
+
+void SessionHost::setSessionStateCallback(std::function<void(bool)> callback, std::function<void()> bulkReady) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->onSessionState = std::move(callback);
+    impl_->onBulkReady = std::move(bulkReady);
 }
 
 void SessionHost::setPinRotatedCallback(std::function<void(std::string)> callback) {

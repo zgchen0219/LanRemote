@@ -71,6 +71,7 @@ struct ViewerCallbacks {
     std::function<void(DragTargetHint)> onDragTargetHint{};
     std::function<void(FileListResponse)> onRemoteFileList{};
     std::function<void()> onClipboardFilesTooLarge{};
+    bool nativeVideoOutput{};
 };
 
 class SessionViewer {

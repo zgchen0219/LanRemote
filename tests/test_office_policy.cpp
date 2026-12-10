@@ -47,6 +47,25 @@ RawVideoFrame colorFrame(int width, int height) {
     return frame;
 }
 
+TEST(HostIdlePolicy, NativeMacFramesRespectRefreshCooldownAndRefine) {
+    HostIdleScheduler idle({300ms, 0ms, 1, 80ms, 2500ms});
+    RawVideoFrame frame{0, 64, 64, PixelFormat::NV12, {}, ColorMatrix::Bt601, {}, std::make_shared<int>()};
+    const HostIdleScheduler::Clock::time_point start{};
+    auto action = [&](auto time, bool captured) { return idle.consider(frame, false, start + time, captured); };
+    EXPECT_EQ(action(0ms, true), Action::Encode);
+    EXPECT_EQ(action(300ms, true), Action::Encode);
+    EXPECT_EQ(action(600ms, false), Action::Refresh);
+    EXPECT_EQ(action(680ms, false), Action::Encode);
+    EXPECT_EQ(action(681ms, false), Action::Skip);
+    EXPECT_EQ(action(700ms, true), Action::Encode);
+    EXPECT_EQ(action(1000ms, false), Action::Encode);
+    EXPECT_TRUE(idle.isIdle());
+    EXPECT_EQ(action(1080ms, false), Action::Encode);
+    EXPECT_EQ(action(1081ms, false), Action::Skip);
+    EXPECT_EQ(action(2800ms, true), Action::Encode);
+    EXPECT_EQ(action(3100ms, false), Action::Refresh);
+}
+
 TEST(CursorVisibility, OnlyHidesOverAnActiveVideoFrame) {
     EXPECT_TRUE(shouldHideLocalCursor(true, true, true, true));
     EXPECT_FALSE(shouldHideLocalCursor(true, true, false, true)); // Black bars or pointer left.
@@ -357,7 +376,7 @@ TEST(HostIdlePolicy, RealMediaSendsStaticIdrAndWakesOnDamageOrControlInput) {
     TrustStore trust(temp.path / "host");
     IdleCapture capture;
     IdleInput input;
-    SessionHost host(capture, input, hostIdentity, trust, {60ms, 2s});
+    SessionHost host(capture, input, hostIdentity, trust, {60ms, 2s, 2, 80ms, 1ms});
     host.start("452892", "127.0.0.1", 0);
 
     std::mutex mutex;

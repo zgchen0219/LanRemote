@@ -2,6 +2,10 @@
 
 #include "codec/ffmpeg_utils.hpp"
 
+#ifdef __APPLE__
+#include "platform/macos/pixel_buffer.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -40,8 +44,8 @@ constexpr std::array<HardwareBackend, 0> hardwareBackends{};
 } // namespace
 
 struct Decoder::Impl {
-    explicit Impl(std::optional<PixelFormat> format)
-        : forced_format(format),
+    explicit Impl(std::optional<PixelFormat> format, bool nativeOutput)
+        : allow_zero_copy_output(nativeOutput), forced_format(format),
           frame(allocated(ffmpeg::Frame(av_frame_alloc()))),
           downloaded(allocated(ffmpeg::Frame(av_frame_alloc()))),
           packet(allocated(ffmpeg::Packet(av_packet_alloc()))) {
@@ -120,12 +124,29 @@ struct Decoder::Impl {
         int result;
         while ((result = avcodec_receive_frame(context.get(), frame.get())) == 0) {
             const auto* source = frame.get();
-            const bool hardware = frame->hw_frames_ctx != nullptr;
+            const bool hardware = frame->hw_frames_ctx != nullptr || frame->format == AV_PIX_FMT_VIDEOTOOLBOX;
             if (hardware) {
+#ifdef __APPLE__
+                auto pb = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
+                if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX && forced_format.value_or(PixelFormat::NV12) == PixelFormat::NV12 &&
+                    macos::isNv12(pb, frame->width, frame->height)) {
+                    const auto pts = frame->best_effort_timestamp;
+                    RawVideoFrame raw{pts == AV_NOPTS_VALUE ? 0 : pts, frame->width, frame->height,
+                                      PixelFormat::NV12, {}, colorMatrix(frame->colorspace)};
+                    if (allow_zero_copy_output) raw.macos_pixel_buffer = macos::retainPixelBuffer(pb);
+                    if (raw.macos_pixel_buffer || macos::copyNv12(pb, raw, buffers)) {
+                        output.push_back(std::move(raw));
+                        backend_name = hardware_backend;
+                        av_frame_unref(frame.get());
+                        continue;
+                    }
+                }
+#endif
                 av_frame_unref(downloaded.get());
                 // Where supported, copy the mapped planes straight into the packed output.
                 // CUDA and older drivers may require a transfer through a software AVFrame.
-                if (av_hwframe_map(downloaded.get(), frame.get(), AV_HWFRAME_MAP_READ) < 0) {
+                if (hw_map_unsupported || av_hwframe_map(downloaded.get(), frame.get(), AV_HWFRAME_MAP_READ) < 0) {
+                    hw_map_unsupported = true;
                     av_frame_unref(downloaded.get());
                     check(av_hwframe_transfer_data(downloaded.get(), frame.get(), 0), "Download H.264 hardware frame");
                 }
@@ -169,6 +190,9 @@ struct Decoder::Impl {
         return receive();
     }
 
+    bool hw_map_unsupported{};
+    unsigned consecutive_hw_empty{};
+    [[maybe_unused]] bool allow_zero_copy_output;
     FrameBufferPool buffers;
     std::optional<PixelFormat> forced_format;
     const AVCodec* codec{avcodec_find_decoder(AV_CODEC_ID_H264)};
@@ -185,7 +209,7 @@ struct Decoder::Impl {
 };
 
 Decoder::Decoder(PixelFormat format) : Decoder(std::optional{format}) {}
-Decoder::Decoder(std::optional<PixelFormat> format) : impl_(std::make_unique<Impl>(format)) {}
+Decoder::Decoder(std::optional<PixelFormat> format, bool zero_copy_output) : impl_(std::make_unique<Impl>(format, zero_copy_output)) {}
 Decoder::~Decoder() = default;
 
 std::string_view Decoder::backendName() const noexcept { return impl_->backend_name; }
@@ -204,7 +228,7 @@ std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
     packet->pts = encoded.pts_us;
     try {
         auto frames = impl_->submit(packet);
-        if (frames.empty() && impl_->hardware_backend) {
+        if (impl_->hardware_backend && detail::hardwareDecodeStalled(impl_->consecutive_hw_empty, frames.empty())) {
             throw std::runtime_error("Hardware decoder buffered a low-delay H.264 packet");
         }
         return frames;
@@ -212,7 +236,7 @@ std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
         if (!impl_->hardware_backend) {
             throw;
         }
-        spdlog::debug("H.264 decoder falling back from {}: {}", impl_->hardware_backend, error.what());
+        spdlog::info("H.264 decoder falling back from {}: {}", impl_->hardware_backend, error.what());
         av_frame_unref(impl_->frame.get());
         av_frame_unref(impl_->downloaded.get());
         impl_->openSoftware();

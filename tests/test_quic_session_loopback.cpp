@@ -5,6 +5,7 @@
 #include "core/session_viewer.hpp"
 #include "net/connection_arbiter.hpp"
 #include "net/quic_transport.hpp"
+#include "net/wan_udp_mux.hpp"
 #include "net/tls_context.hpp"
 #include "net/trust_store.hpp"
 #include "platform/interfaces.hpp"
@@ -349,6 +350,24 @@ protected:
         return options;
     }
 };
+
+TEST(WanFoundation, ReadyQuicDatagramsAreDrainedInBoundedBatches) {
+    asio::io_context io;
+    WanUdpMux receiver(io, 0, asio::ip::address_v4::loopback(), asio::ip::address_v6::loopback());
+    udp::socket sender(io, udp::v4());
+    unsigned count{};
+    std::vector<unsigned> boundaries;
+    receiver.setQuicHandler([&](const auto&, auto bytes) {
+        ASSERT_EQ(bytes.size(), 2U);
+        EXPECT_EQ(bytes[1], count++);
+    }, [&] { boundaries.push_back(count); });
+    for (unsigned i = 0; i < 70; ++i) {
+        const std::array<std::uint8_t, 2> packet{0x40, static_cast<std::uint8_t>(i)};
+        sender.send_to(asio::buffer(packet), loopback(receiver));
+    }
+    io.run_for(100ms);
+    EXPECT_EQ(boundaries, (std::vector<unsigned>{64, 70}));
+}
 
 TEST_F(QuicSessionLoopback, SendsTenLargeMediaFramesInOrder) {
     constexpr std::uint32_t frameCount = 10;

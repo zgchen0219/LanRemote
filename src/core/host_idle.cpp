@@ -49,9 +49,10 @@ HostIdleScheduler::HostIdleScheduler(HostIdleConfig config) : config_(config) {
 }
 
 IdleFrameAction HostIdleScheduler::consider(const RawVideoFrame& frame, bool user_activity, Clock::time_point now, bool captured) {
+    const bool hardware = frame.vaapi_nv12 || frame.macos_pixel_buffer;
     const Signature current{frame.width, frame.height, frame.format, frame.color_matrix,
-                            frame.data.size(), frame.vaapi_nv12 ? 0 : sampledDigest(frame.data)};
-    if (user_activity || (captured && frame.vaapi_nv12) || current != previous_) {
+                            frame.data.size(), hardware ? 0 : sampledDigest(frame.data)};
+    if (user_activity || (captured && hardware) || current != previous_) {
         previous_ = current;
         changed_ = now;
         sent_ = now;
@@ -65,6 +66,10 @@ IdleFrameAction HostIdleScheduler::consider(const RawVideoFrame& frame, bool use
         if (now - changed_ >= config_.static_threshold_ms) {
             idle_ = true;
             refine_remaining_ = config_.static_refine_frames;
+            if (last_refresh_ && now - *last_refresh_ < config_.min_refresh_interval_ms) {
+                return IdleFrameAction::Encode;
+            }
+            last_refresh_ = now;
             return IdleFrameAction::Refresh;
         }
         return IdleFrameAction::Encode;
@@ -106,6 +111,7 @@ std::optional<HostIdleScheduler::Clock::time_point> HostIdleScheduler::nextDeadl
 
 void HostIdleScheduler::reset() noexcept {
     previous_.reset();
+    last_refresh_.reset();
     idle_ = false;
     refine_remaining_ = 0;
 }

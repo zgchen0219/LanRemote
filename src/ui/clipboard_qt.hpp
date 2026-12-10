@@ -19,6 +19,7 @@
 #include <vector>
 
 class QClipboard;
+class QTimer;
 
 namespace lanremote {
 
@@ -31,6 +32,7 @@ public:
     explicit QtClipboard(QObject* parent = nullptr);
     ~QtClipboard() override;
     void refresh();
+    void setActiveSession(bool active);
     std::optional<ClipboardContent> read() const override;
     void write(const ClipboardContent& content) override;
     bool supportsFileClipboard() const override { return true; }
@@ -79,6 +81,7 @@ private:
     void applyPending();
     bool applyFileUrls(const ClipboardFiles& files);
 
+    QTimer* pollTimer_{};
     QClipboard* clipboard_;
     mutable std::mutex mutex_;
     std::optional<ClipboardContent> snapshot_;

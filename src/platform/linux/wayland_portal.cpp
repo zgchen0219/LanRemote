@@ -707,6 +707,7 @@ struct WaylandPortal::Impl {
     WaylandFileCapture reverseCapture;
     std::mutex observerMutex;
     ClipboardObserver clipboardObserver;
+    std::function<void()> permissionLost;
     std::function<void(std::size_t)> clipboardFilesWrittenObserver;
     bool authorizing{};
     std::atomic<bool> inputOverloaded{};
@@ -747,8 +748,10 @@ struct WaylandPortal::Impl {
 
     void setUnavailable() {
         std::deque<std::promise<Descriptor>> pending;
+        std::function<void()> onLost;
         {
             std::lock_guard lock(stateMutex);
+            if (active && permissionLost) onLost = permissionLost;
             active.reset();
             authorizing = false;
             pending.swap(openRequests);
@@ -757,6 +760,7 @@ struct WaylandPortal::Impl {
             }
             selections.clear();
         }
+        if (onLost) onLost();
         reverseCapture.end();
         fileSelectionChanged.notify_all();
         readyChanged.notify_all();
@@ -1197,6 +1201,11 @@ struct WaylandPortal::Impl {
 
 WaylandPortal::WaylandPortal() : impl_(std::make_unique<Impl>()) {}
 WaylandPortal::~WaylandPortal() { close(); }
+
+void WaylandPortal::setPermissionLostCallback(std::function<void()> callback) {
+    std::lock_guard lock(impl_->stateMutex);
+    impl_->permissionLost = std::move(callback);
+}
 
 void WaylandPortal::requestAuthorization() { impl_->requestAuthorization(); }
 

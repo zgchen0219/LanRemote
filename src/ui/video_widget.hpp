@@ -35,6 +35,10 @@ class QMimeData;
 
 namespace lanremote {
 
+#ifdef Q_OS_MACOS
+class MetalVideoSurface;
+#endif
+
 class VideoWidget final : public QOpenGLWidget, protected QOpenGLFunctions {
 public:
     explicit VideoWidget(QWidget* parent = nullptr);
@@ -81,6 +85,7 @@ protected:
     void enterEvent(QEnterEvent* event) override;
     void leaveEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
     void focusInEvent(QFocusEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
@@ -90,6 +95,13 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 private:
+    void presentFrame();
+    void raiseDropHint();
+#ifdef Q_OS_MACOS
+    std::unique_ptr<MetalVideoSurface> metal_;
+    FrameBufferPool fallbackBuffers_;
+    bool metalFailed_{};
+#endif
     QRectF videoRect() const;
     void updateLocalCursor(bool shapeChanged = false);
     void cleanup();

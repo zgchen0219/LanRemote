@@ -40,6 +40,7 @@ public:
     WaylandPortal& operator=(const WaylandPortal&) = delete;
 
     void requestAuthorization();
+    void setPermissionLostCallback(std::function<void()> callback);
     bool canCaptureScreen() const;
     bool canInjectInput() const;
     std::string_view inputBackend() const;

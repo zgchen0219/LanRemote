@@ -3,6 +3,7 @@
 #include "core/frame_buffer.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,8 @@ struct RawVideoFrame {
     ColorMatrix color_matrix{ColorMatrix::Unknown};
     // An internal FFmpeg VAAPI NV12 surface. Valid only with empty CPU data.
     std::shared_ptr<void> vaapi_nv12{};
+    // Retained macOS NV12 CVPixelBuffer. The CPU planes may be empty.
+    std::shared_ptr<void> macos_pixel_buffer{};
 };
 
 struct EncodedVideoPacket {

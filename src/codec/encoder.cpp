@@ -2,6 +2,10 @@
 
 #include "codec/ffmpeg_utils.hpp"
 
+#ifdef __APPLE__
+#include "platform/macos/pixel_buffer.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -68,7 +72,7 @@ bool backendSupportsLiveBitrate(std::string_view backendName) noexcept {
     return backendName == "libx264" || backendName == "h264_nvenc";
 }
 
-Context openBackend(const Backend& backend, const EncoderConfig& config, const AVFrame* native, bool quality_options = true) {
+Context openBackend(const Backend& backend, const EncoderConfig& config, const AVFrame* native, bool quality_options = true, bool tryLowPower = true) {
     const auto* codec = avcodec_find_encoder_by_name(backend.name);
     if (!codec) {
         throw std::runtime_error("Encoder is unavailable in this FFmpeg build");
@@ -108,6 +112,7 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
         }
     }
     const std::string_view name = backend.name;
+    bool lowPower = false;
     if (name == "libx264") {
         setPrivateOption(*context, "preset", config.prefer_speed ? "ultrafast" : "veryfast");
         setPrivateOption(*context, "tune", "zerolatency");
@@ -136,12 +141,13 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
         if (!setPrivateOption(*context, "spatial_aq", "1")) setPrivateOption(*context, "spatial-aq", "1");
     } else if (name == "h264_vaapi") {
         // Older FFmpeg versions already retrieve each picture synchronously.
-        setPrivateOption(*context, "async_depth", "1");
+        if (!native) setPrivateOption(*context, "async_depth", "1");
         if (quality_options) {
+            lowPower = tryLowPower && setPrivateOption(*context, "low_power", "1");
             setPrivateOption(*context, "profile", "high");
             setPrivateOption(*context, "rc_mode", "VBR");
-            const int compressionLevel = config.prefer_speed ? 7 : 4;
-            if (!setPrivateOption(*context, "compression_level", config.prefer_speed ? "7" : "4") &&
+            const int compressionLevel = config.prefer_speed ? 7 : 6;
+            if (!setPrivateOption(*context, "compression_level", config.prefer_speed ? "7" : "6") &&
                 av_opt_find(context.get(), "compression_level", nullptr, 0, 0)) {
                 av_opt_set_int(context.get(), "compression_level", compressionLevel, 0);
             }
@@ -153,9 +159,10 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
         (name == "h264_vaapi" || (name == "h264_nvenc" && !config.prefer_speed))) {
         // The AVOptions can exist even when the driver rejects this combination.
         context.reset();
-        return openBackend(backend, config, native, false);
+        return openBackend(backend, config, native, lowPower, false);
     }
     check(opened, "Open H.264 encoder");
+    if (name == "h264_vaapi") spdlog::info("VAAPI encoder low_power={}", lowPower);
     return context;
 }
 
@@ -176,7 +183,7 @@ BitstreamFilter annexB(const AVCodecContext& context) {
 } // namespace
 
 struct Encoder::Impl {
-    explicit Impl(const EncoderConfig& value, const AVFrame* native)
+    explicit Impl(const EncoderConfig& value, const RawVideoFrame* first)
         : config(value), packet(allocated(ffmpeg::Packet(av_packet_alloc()))) {
         if (config.width <= 0 || config.height <= 0 || config.width % 2 != 0 || config.height % 2 != 0 ||
             config.fps <= 0 || config.fps > INT_MAX / 2 || config.bitrate_kbps <= 0 ||
@@ -188,9 +195,18 @@ struct Encoder::Impl {
         const auto inputFormat = pixelFormat(config.input_format);
         input_size = av_image_get_buffer_size(inputFormat, input_width, input_height, 1);
         check(input_size, "Validate encoder image geometry");
+        const auto* native = first ? static_cast<const AVFrame*>(first->vaapi_nv12.get()) : nullptr;
         nativeInput = native != nullptr;
         std::string failures;
-        for (const auto& candidate : backends) {
+        for (auto candidate : backends) {
+#ifdef __APPLE__
+            if (first && first->macos_pixel_buffer) {
+                if (std::string_view(candidate.name) != "h264_videotoolbox") continue;
+                if (config.width != input_width || config.height != input_height)
+                    throw std::runtime_error("Native VideoToolbox input requires capture-side scaling");
+                candidate.format = AV_PIX_FMT_VIDEOTOOLBOX;
+            }
+#endif
             if (native && candidate.format != AV_PIX_FMT_VAAPI) {
                 continue;
             }
@@ -202,7 +218,8 @@ struct Encoder::Impl {
                 auto filter = annexB(*selected);
                 const auto softwareFormat = candidate.format == AV_PIX_FMT_VAAPI
                                                 ? AV_PIX_FMT_NV12 : candidate.format;
-                if (inputFormat != softwareFormat || input_width != config.width || input_height != config.height) {
+                if (candidate.format != AV_PIX_FMT_VIDEOTOOLBOX &&
+                    (inputFormat != softwareFormat || input_width != config.width || input_height != config.height)) {
                     converted = image(softwareFormat, config.width, config.height);
                 }
                 context = std::move(selected);
@@ -222,6 +239,26 @@ struct Encoder::Impl {
         if (flushed) {
             throw std::logic_error("Encoder has already been flushed");
         }
+#ifdef __APPLE__
+        if (context->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX) {
+            auto pb = static_cast<CVPixelBufferRef>(frame.macos_pixel_buffer.get());
+            if (!macos::isNv12(pb, config.width, config.height)) throw std::invalid_argument("Invalid VideoToolbox surface");
+            auto surface = allocated(ffmpeg::Frame(av_frame_alloc()));
+            surface->format = context->pix_fmt;
+            surface->width = config.width;
+            surface->height = config.height;
+            surface->data[3] = reinterpret_cast<uint8_t*>(pb);
+            CVPixelBufferRetain(pb);
+            surface->buf[0] = av_buffer_create(surface->data[3], sizeof(void*), [](void* opaque, uint8_t*) {
+                CVPixelBufferRelease(static_cast<CVPixelBufferRef>(opaque));
+            }, pb, AV_BUFFER_FLAG_READONLY);
+            if (!surface->buf[0]) {
+                CVPixelBufferRelease(pb);
+                throw std::bad_alloc();
+            }
+            return submit(*surface, frame.pts_us, force_idr);
+        }
+#endif
         if (nativeInput) {
             const auto* surface = static_cast<const AVFrame*>(frame.vaapi_nv12.get());
             if (!surface || surface->format != AV_PIX_FMT_VAAPI || surface->width != config.width ||
@@ -338,7 +375,7 @@ struct Encoder::Impl {
 };
 
 Encoder::Encoder(const EncoderConfig& config, const RawVideoFrame* native)
-    : impl_(std::make_unique<Impl>(config, native ? static_cast<const AVFrame*>(native->vaapi_nv12.get()) : nullptr)) {}
+    : impl_(std::make_unique<Impl>(config, native)) {}
 Encoder::~Encoder() = default;
 
 std::string_view Encoder::backendName() const noexcept { return impl_->backend; }

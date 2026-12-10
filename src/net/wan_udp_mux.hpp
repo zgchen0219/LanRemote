@@ -5,6 +5,8 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
 
+#include <cstdint>
+#include <span>
 #include <functional>
 #include <memory>
 #include <string>
@@ -58,7 +60,7 @@ public:
     bool sendRelayBind(const Endpoint& virtualEndpoint);
     void setSignalHandler(Handler handler);
     void setPunchHandler(Handler handler);
-    void setQuicHandler(Handler handler);
+    void setQuicHandler(Handler handler, std::function<void()> batchComplete = {});
 
 private:
     struct Impl;

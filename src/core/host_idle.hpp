@@ -15,6 +15,7 @@ struct HostIdleConfig {
     std::chrono::milliseconds idle_keepalive_ms{1000};
     unsigned static_refine_frames{0};
     std::chrono::milliseconds static_refine_interval_ms{80};
+    std::chrono::milliseconds min_refresh_interval_ms{0};
 };
 
 enum class IdleFrameAction { Encode, Refresh, Skip };
@@ -46,6 +47,7 @@ private:
     std::optional<Signature> previous_;
     Clock::time_point changed_{};
     Clock::time_point sent_{};
+    std::optional<Clock::time_point> last_refresh_;
     bool idle_{};
     unsigned refine_remaining_{};
 };

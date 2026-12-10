@@ -1,6 +1,11 @@
 #include "codec/decoder.hpp"
 #include "codec/encoder.hpp"
 
+#ifdef __APPLE__
+#include "platform/macos/pixel_buffer.hpp"
+#include <cstring>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +47,62 @@ RawVideoFrame colorBars(PixelFormat format, int frame_number) {
         }
     }
     return frame;
+}
+
+#ifdef __APPLE__
+TEST(CodecLoopback, VideoToolboxSurfaceRoundTripMatchesPackedOutput) {
+    const void* key = kCVPixelBufferIOSurfacePropertiesKey;
+    auto empty = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const void* value = empty;
+    auto attributes = CFDictionaryCreate(nullptr, &key, &value, 1,
+                                         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CVPixelBufferRef pb{};
+    const auto status = CVPixelBufferCreate(nullptr, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                            attributes, &pb);
+    CFRelease(attributes);
+    CFRelease(empty);
+    ASSERT_EQ(status, kCVReturnSuccess);
+    RawVideoFrame source{123456, width, height, PixelFormat::NV12, {}, ColorMatrix::Bt601, {},
+                         macos::retainPixelBuffer(pb)};
+    CVPixelBufferRelease(pb);
+    ASSERT_NE(CVPixelBufferGetIOSurface(pb), nullptr);
+    ASSERT_EQ(CVPixelBufferLockBaseAddress(pb, 0), kCVReturnSuccess);
+    for (unsigned plane = 0; plane < 2; ++plane) {
+        std::memset(CVPixelBufferGetBaseAddressOfPlane(pb, plane), plane ? 128 : 96,
+                    CVPixelBufferGetBytesPerRowOfPlane(pb, plane) * CVPixelBufferGetHeightOfPlane(pb, plane));
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    Encoder encoder({width, height, 60, 4000, PixelFormat::NV12, ColorMatrix::Bt601}, &source);
+    ASSERT_EQ(encoder.backendName(), "h264_videotoolbox");
+    auto packets = encoder.encode(source, true);
+    source.macos_pixel_buffer.reset();
+    auto delayed = encoder.flush();
+    std::ranges::move(delayed, std::back_inserter(packets));
+    ASSERT_EQ(packets.size(), 1U);
+    Decoder native(std::nullopt, true), packed(std::nullopt);
+    auto surfaces = native.decode(packets.front());
+    auto frames = packed.decode(packets.front());
+    ASSERT_EQ(surfaces.size(), 1U);
+    ASSERT_EQ(frames.size(), 1U);
+    auto& result = surfaces.front();
+    ASSERT_TRUE(result.macos_pixel_buffer);
+    EXPECT_TRUE(result.data.empty());
+    EXPECT_EQ(result.width, width);
+    EXPECT_EQ(result.height, height);
+    EXPECT_EQ(result.pts_us, source.pts_us);
+    FrameBufferPool pool;
+    ASSERT_TRUE(macos::copyNv12(static_cast<CVPixelBufferRef>(result.macos_pixel_buffer.get()), result, pool));
+    ASSERT_EQ(result.data, frames.front().data);
+    EXPECT_EQ(result.data.at(width * height / 2), 96);
+}
+#endif
+
+TEST(CodecLoopback, HardwarePrimingAllowsOneEmptyPacketAndResetsAfterOutput) {
+    unsigned empty{};
+    EXPECT_FALSE(detail::hardwareDecodeStalled(empty, true));
+    EXPECT_FALSE(detail::hardwareDecodeStalled(empty, false));
+    EXPECT_FALSE(detail::hardwareDecodeStalled(empty, true));
+    EXPECT_TRUE(detail::hardwareDecodeStalled(empty, true));
 }
 
 bool containsIdr(const std::vector<std::uint8_t>& data) {

@@ -248,6 +248,29 @@ protected:
     SessionHost host{capture, input, hostIdentity, hostTrust};
 };
 
+TEST_F(SessionLoopback, ReportsSessionStartAndStop) {
+    struct State {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::vector<bool> transitions;
+    };
+    auto state = std::make_shared<State>();
+    host.setSessionStateCallback([state](bool active) {
+        std::lock_guard lock(state->mutex);
+        state->transitions.push_back(active);
+        state->ready.notify_all();
+    });
+    Observations result;
+    SessionViewer viewer(viewerIdentity, viewerTrust, result.callbacks());
+    viewer.connect(options("318529"));
+    ASSERT_TRUE(result.awaitFrames());
+    viewer.disconnect();
+    host.stop();
+    std::unique_lock lock(state->mutex);
+    ASSERT_TRUE(state->ready.wait_for(lock, 2s, [&] { return state->transitions.size() >= 2; }));
+    EXPECT_EQ(state->transitions, (std::vector<bool>{true, false}));
+}
+
 TEST_F(SessionLoopback, DeliversCursorShapeAndOffloadCapability) {
     capture.offload = true;
     Observations result;

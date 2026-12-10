@@ -4,13 +4,22 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace lanremote {
+
+namespace detail {
+inline bool hardwareDecodeStalled(unsigned& consecutiveEmpty, bool empty) noexcept {
+    if (empty) return ++consecutiveEmpty >= 2;
+    consecutiveEmpty = 0;
+    return false;
+}
+} // namespace detail
 
 class Decoder {
 public:
     explicit Decoder(PixelFormat output_format = PixelFormat::YUV420P);
-    explicit Decoder(std::optional<PixelFormat> output_format);
+    explicit Decoder(std::optional<PixelFormat> output_format, bool zero_copy_output = false);
     ~Decoder();
 
     std::string_view backendName() const noexcept;

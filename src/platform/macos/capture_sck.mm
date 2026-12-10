@@ -12,6 +12,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include "platform/macos/pixel_buffer.hpp"
+#include <cstdlib>
+#include <memory>
+#include <string_view>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -33,29 +37,28 @@ constexpr auto startTimeout = 4;
 constexpr auto stopTimeout = 1;
 char captureQueueKey;
 
-CursorShape readCursor() {
+NSCursor* currentCursor() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSCursor* cursor = NSCursor.currentSystemCursor;
+    return NSCursor.currentSystemCursor;
 #pragma clang diagnostic pop
+}
+
+CGFloat cursorScale() {
+    const auto pointer = NSEvent.mouseLocation;
+    for (NSScreen* screen in NSScreen.screens) {
+        if (NSPointInRect(pointer, screen.frame)) return screen.backingScaleFactor;
+    }
+    return 1;
+}
+
+CursorShape readCursor(NSCursor* cursor, NSImage* image, NSSize logicalSize, CGFloat scale) {
     if (!cursor) {
         CursorShape hidden;
         hidden.visible = false;
         return hidden;
     }
-    NSImage* image = cursor.image;
-    const auto logicalSize = image.size;
-    if (logicalSize.width <= 0 || logicalSize.height <= 0) {
-        return {};
-    }
-    CGFloat scale = 1;
-    const auto pointer = NSEvent.mouseLocation;
-    for (NSScreen* screen in NSScreen.screens) {
-        if (NSPointInRect(pointer, screen.frame)) {
-            scale = screen.backingScaleFactor;
-            break;
-        }
-    }
+    if (logicalSize.width <= 0 || logicalSize.height <= 0) return {};
     const auto width = static_cast<std::size_t>(std::round(logicalSize.width * scale));
     const auto height = static_cast<std::size_t>(std::round(logicalSize.height * scale));
     if (!width || !height || width > maxCursorDimension || height > maxCursorDimension) {
@@ -112,21 +115,21 @@ public:
         callback_ = std::move(callback);
         ++generation_;
         if (callback_) {
-            schedule(generation_, std::nullopt, 0);
+            schedule(generation_, 0);
         }
     }
 
 private:
-    void schedule(unsigned generation, std::optional<CursorShape> last, std::int64_t delay) {
+    void schedule(unsigned generation, std::int64_t delay) {
         const auto weak = weak_from_this();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
             if (const auto monitor = weak.lock()) {
-                monitor->poll(generation, last);
+                monitor->poll(generation);
             }
         });
     }
 
-    void poll(unsigned generation, std::optional<CursorShape> last) {
+    void poll(unsigned generation) {
         IScreenCapturer::CursorCallback callback;
         {
             std::lock_guard lock(mutex_);
@@ -138,7 +141,27 @@ private:
         @autoreleasepool {
             try {
                 [NSApplication sharedApplication];
-                auto shape = readCursor();
+                auto cursor = currentCursor();
+                auto image = cursor.image;
+                const auto size = image.size;
+                const auto hotspot = cursor.hotSpot;
+                const auto scale = cursorScale();
+                const auto now = std::chrono::steady_clock::now();
+                if (generation == sampledGeneration_ && cursor == cursor_ && image == image_ &&
+                    NSEqualSizes(size, size_) && NSEqualPoints(hotspot, hotspot_) && scale == scale_ &&
+                    now - sampledAt_ < std::chrono::seconds(1)) {
+                    schedule(generation, 33 * NSEC_PER_MSEC);
+                    return;
+                }
+                if (generation != sampledGeneration_) last.reset();
+                auto shape = readCursor(cursor, image, size, scale);
+                sampledGeneration_ = generation;
+                cursor_ = cursor;
+                image_ = image;
+                size_ = size;
+                hotspot_ = hotspot;
+                scale_ = scale;
+                sampledAt_ = now;
                 if (!last || shape.visible != last->visible || shape.width != last->width ||
                     shape.height != last->height || shape.hotspot_x != last->hotspot_x ||
                     shape.hotspot_y != last->hotspot_y || shape.scale_factor != last->scale_factor ||
@@ -151,11 +174,20 @@ private:
                 NSLog(@"LanRemote cursor capture: %s", error.what());
             }
         }
-        schedule(generation, std::move(last), 33 * NSEC_PER_MSEC);
+        schedule(generation, 33 * NSEC_PER_MSEC);
     }
 
     std::mutex mutex_;
     unsigned generation_{};
+    // Sampled only on the main queue.
+    unsigned sampledGeneration_{};
+    NSCursor* cursor_{};
+    NSImage* image_{};
+    NSSize size_{};
+    NSPoint hotspot_{};
+    CGFloat scale_{};
+    std::chrono::steady_clock::time_point sampledAt_{};
+    std::optional<CursorShape> last;
     IScreenCapturer::CursorCallback callback_;
 };
 
@@ -237,6 +269,7 @@ API_AVAILABLE(macos(12.3))
     lanremote::IScreenCapturer::FrameCallback callback;
     lanremote::FrameBufferPool buffers;
     std::atomic_bool enabled;
+    std::shared_ptr<std::atomic_bool> native;
 }
 @end
 
@@ -279,6 +312,12 @@ API_AVAILABLE(macos(12.3))
     }
 
     try {
+        if (native->load() && width == CVPixelBufferGetWidth(buffer) && height == CVPixelBufferGetHeight(buffer)) {
+            callback({presentationTime(sample), static_cast<int>(width), static_cast<int>(height),
+                      lanremote::PixelFormat::NV12, {}, colorMatrix(buffer, height), {},
+                      lanremote::macos::retainPixelBuffer(buffer)});
+            return;
+        }
         const auto lumaSize = width * height;
         lanremote::RawVideoFrame frame{presentationTime(sample), static_cast<int>(width),
                                       static_cast<int>(height), lanremote::PixelFormat::NV12,
@@ -342,6 +381,14 @@ DisplayInfo displayInfo(SCDisplay* screen) {
 
 class ScreenCapturer final : public IScreenCapturer {
 public:
+    ScreenCapturer() {
+        const auto flag = std::getenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY");
+        native_->store(!flag || std::string_view(flag) != "1");
+    }
+    bool disableHardwareCapture() override {
+        native_->store(false);
+        return true;
+    }
     ~ScreenCapturer() override { stop(); }
     bool supportsCursorOffload() const override { return true; }
     void setCursorCallback(CursorCallback callback) override { cursor_->set(std::move(callback)); }
@@ -439,12 +486,13 @@ private:
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         configuration.colorMatrix = configuration.height >= 720
             ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
-        configuration.queueDepth = 3;
+        configuration.queueDepth = native_->load() ? 6 : 3;
         configuration.showsCursor = NO;
 
         auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [[LRScreenStreamOutput alloc] init];
         output->callback = std::move(callback);
+        output->native = native_;
         output->enabled.store(true);
         auto queue = dispatch_queue_create("lanremote.screen-capture", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &captureQueueKey, &captureQueueKey, nullptr);
@@ -476,6 +524,7 @@ private:
     }
 
     SCStream* stream_{};
+    std::shared_ptr<std::atomic_bool> native_ = std::make_shared<std::atomic_bool>();
     std::shared_ptr<CursorMonitor> cursor_ = std::make_shared<CursorMonitor>();
     LRScreenStreamOutput* output_{};
     dispatch_queue_t queue_{};

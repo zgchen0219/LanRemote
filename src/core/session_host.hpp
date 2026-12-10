@@ -48,6 +48,8 @@ public:
     void setDragDropBackend(IDragDropBackend* backend, std::function<void(bool)> on_input_paused = {});
     void setWaylandPasteFallback(bool enabled);
     void setWaylandReverseCapture(bool enabled);
+    void setSessionStateCallback(std::function<void(bool)> callback,
+                                 std::function<void()> bulkReady = {});
     bool hasActiveSession() const;
     void setOpenDropDirectory(std::function<void(std::filesystem::path)> open);
     void setDownloadDirectory(std::filesystem::path directory);

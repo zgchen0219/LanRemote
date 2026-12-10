@@ -126,11 +126,10 @@ std::optional<ClipboardContent> readClipboard(const QClipboard& clipboard, bool 
 
 QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiApplication::clipboard()) {
 #ifdef Q_OS_MACOS
-    noAppNapActivity_ = macosBeginNoAppNapActivity("LanRemote clipboard sync");
     lastChangeCount_ = macosPasteboardChangeCount();
-    auto* timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, &QtClipboard::refresh);
-    timer->start(80);
+    pollTimer_ = new QTimer(this);
+    connect(pollTimer_, &QTimer::timeout, this, &QtClipboard::refresh);
+    pollTimer_->setInterval(80);
 #endif
 #ifdef Q_OS_LINUX
     isWayland_ = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
@@ -142,8 +141,8 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
             if (state == Qt::ApplicationActive && QGuiApplication::focusWindow()) handleFocusGained();
         });
     }
-    auto* linuxTimer = new QTimer(this);
-    connect(linuxTimer, &QTimer::timeout, this, [this] {
+    pollTimer_ = new QTimer(this);
+    connect(pollTimer_, &QTimer::timeout, this, [this] {
         if (!QGuiApplication::focusWindow()) return;
 #ifdef LANREMOTE_HAS_WAYLAND
         if (portalClipboardAvailable()) {
@@ -158,7 +157,7 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
 #endif
         updateSnapshot(false);
     });
-    linuxTimer->start(250);
+    pollTimer_->setInterval(250);
 #endif
 #ifdef LANREMOTE_HAS_WAYLAND
     portal_ = waylandClipboardPortal();
@@ -188,6 +187,24 @@ QtClipboard::QtClipboard(QObject* parent) : QObject(parent), clipboard_(QGuiAppl
 #endif
     updateSnapshot(false);
     connect(clipboard_, &QClipboard::dataChanged, this, [this] { refresh(); });
+}
+
+void QtClipboard::setActiveSession(bool active) {
+    if (!pollTimer_ || active == pollTimer_->isActive()) return;
+    if (active) {
+#ifdef Q_OS_MACOS
+        noAppNapActivity_ = macosBeginNoAppNapActivity("LanRemote active session clipboard sync");
+        lastChangeCount_ = -1;
+#endif
+        pollTimer_->start();
+        refresh();
+    } else {
+        pollTimer_->stop();
+#ifdef Q_OS_MACOS
+        macosEndNoAppNapActivity(noAppNapActivity_);
+        noAppNapActivity_ = nullptr;
+#endif
+    }
 }
 
 QtClipboard::~QtClipboard() {
