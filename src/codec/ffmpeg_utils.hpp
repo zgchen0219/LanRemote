@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -84,7 +85,7 @@ inline void convert(Scaler& scaler, const AVFrame& source, AVFrame& destination,
     if (!scaler) {
         throw std::runtime_error("Create FFmpeg pixel converter");
     }
-    const bool rgbIn = source.format == AV_PIX_FMT_BGRA;
+    const bool rgbIn = source.format == AV_PIX_FMT_BGRA || source.format == AV_PIX_FMT_BGR0;
     const bool rgbOut = destination.format == AV_PIX_FMT_BGRA;
     if (space != AVCOL_SPC_UNSPECIFIED && rgbIn != rgbOut) {
         const int* coefficients = sws_getCoefficients(space == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601);

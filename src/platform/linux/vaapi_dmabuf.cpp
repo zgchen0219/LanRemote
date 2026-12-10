@@ -11,7 +11,22 @@ extern "C" {
 #include <xf86drm.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
+#include <memory>
+#include <ranges>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <spdlog/spdlog.h>
 
 namespace lanremote::wayland {
 namespace {
@@ -78,19 +93,61 @@ struct VaapiDmabuf::Impl {
     }
 
     void open() {
-        constexpr char renderNode[] = "/dev/dri/renderD128";
-        const Descriptor render(::open(renderNode, O_RDWR | O_CLOEXEC));
-        if (drmGetNodeTypeFromFd(render.get()) != DRM_NODE_RENDER) {
-            throw std::runtime_error("VAAPI device is not a DRM render node");
+        namespace fs = std::filesystem;
+        std::vector<fs::path> nodes;
+        if (const char* preferred = std::getenv("LANREMOTE_VAAPI_DEVICE"); preferred && *preferred) {
+            nodes.emplace_back(preferred);
+        } else {
+            std::error_code error;
+            for (fs::directory_iterator it("/dev/dri", error), end; !error && it != end; it.increment(error)) {
+                if (it->path().filename().native().starts_with("renderD")) nodes.push_back(it->path());
+            }
+            std::ranges::sort(nodes);
         }
-        AVBufferRef* ref{};
-        ffmpeg::check(av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_VAAPI, renderNode, nullptr, 0),
-                      "Open DMA-BUF VAAPI device");
-        device.reset(ref);
-        auto* properties = reinterpret_cast<AVHWDeviceContext*>(device->data);
-        display = static_cast<AVVAAPIDeviceContext*>(properties->hwctx)->display;
+        fs::path selectedNode;
+        for (const auto& node : nodes) {
+            const int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) continue;
+            const Descriptor render(fd);
+            if (drmGetNodeTypeFromFd(render.get()) != DRM_NODE_RENDER) continue;
+
+            AVBufferRef* ref{};
+            const int status = av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0);
+            ffmpeg::Buffer candidate(ref);
+            if (status < 0) continue;
+            auto* properties = reinterpret_cast<AVHWDeviceContext*>(candidate->data);
+            const auto candidateDisplay = static_cast<AVVAAPIDeviceContext*>(properties->hwctx)->display;
+            const int maxEntrypoints = vaMaxNumEntrypoints(candidateDisplay);
+            if (maxEntrypoints <= 0) continue;
+            std::vector<VAEntrypoint> entrypoints(static_cast<std::size_t>(maxEntrypoints));
+            const auto supports = [&](VAProfile profile, const auto& matches) {
+                int count{};
+                return vaQueryConfigEntrypoints(candidateDisplay, profile, entrypoints.data(), &count) == VA_STATUS_SUCCESS &&
+                       count > 0 && count <= maxEntrypoints &&
+                       std::any_of(entrypoints.begin(), entrypoints.begin() + count, matches);
+            };
+            if (!supports(VAProfileNone, [](auto entry) { return entry == VAEntrypointVideoProc; })) {
+                continue;
+            }
+            constexpr std::array profiles{VAProfileH264High, VAProfileH264Main, VAProfileH264ConstrainedBaseline};
+            const bool encodesH264 = std::ranges::any_of(profiles, [&](auto profile) {
+                return supports(profile, [](auto entry) {
+                    return entry == VAEntrypointEncSlice || entry == VAEntrypointEncSliceLP;
+                });
+            });
+            if (encodesH264 || !device) {
+                device = std::move(candidate);
+                display = candidateDisplay;
+                selectedNode = node;
+            }
+            if (encodesH264) break;
+        }
+        if (!device) {
+            throw std::runtime_error("No DRM render node supports VAAPI video processing");
+        }
         checkVa(vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &config),
                 "Create VAAPI VPP configuration");
+        spdlog::info("Wayland VAAPI DMA-BUF device: {}", selectedNode.string());
     }
 
     void configure(int w, int h) {
@@ -107,6 +164,7 @@ struct VaapiDmabuf::Impl {
         params->sw_format = AV_PIX_FMT_NV12;
         params->width = w;
         params->height = h;
+        params->initial_pool_size = 8;
         ffmpeg::check(av_hwframe_ctx_init(frames.get()), "Initialize VAAPI VPP output surfaces");
         checkVa(vaCreateContext(display, config, w, h, VA_PROGRESSIVE, nullptr, 0, &context),
                 "Create VAAPI VPP context");

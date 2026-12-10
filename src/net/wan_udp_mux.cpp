@@ -4,9 +4,15 @@
 
 #include <asio/ip/v6_only.hpp>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <span>
+#include <string>
 #include <net/if.h>
 #include <openssl/crypto.h>
 #include <sys/socket.h>
@@ -19,6 +25,13 @@ namespace lanremote {
 using asio::ip::udp;
 
 namespace {
+
+void setUdpBufferSizes(udp::socket& socket) {
+    constexpr int bytes = 2 * 1024 * 1024;
+    asio::error_code ignored;
+    socket.set_option(asio::socket_base::receive_buffer_size(bytes), ignored);
+    socket.set_option(asio::socket_base::send_buffer_size(bytes), ignored);
+}
 
 bool bindSocketToInterface(int fd, bool ipv6, const std::string& ifname) {
     if (ifname.empty()) return false;
@@ -107,6 +120,7 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
         }
 
         v4.socket.open(udp::v4());
+        setUdpBufferSizes(v4.socket);
         if (!targetIf.empty() && bindSocketToInterface(v4.socket.native_handle(), false, targetIf)) {
             boundIfV4 = targetIf;
         }
@@ -116,6 +130,7 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
 
         asio::error_code error;
         v6.socket.open(udp::v6(), error);
+        if (!error) setUdpBufferSizes(v6.socket);
         if (!error) v6.socket.set_option(asio::ip::v6_only(true), error);
         if (!error && !targetIf.empty() && bindSocketToInterface(v6.socket.native_handle(), true, targetIf)) {
             boundIfV6 = targetIf;

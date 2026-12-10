@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <ratio>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -528,11 +530,14 @@ private:
         HostIdleScheduler idle(idleConfig_);
         const bool relay = kind == TransportKind::WanQuicRelay;
         WanAbrConfig abrConfig;
-        abrConfig.initial_bitrate_kbps = relay ? 6000 : 10000;
+        abrConfig.initial_bitrate_kbps = relay ? 8000 : 10000;
         abrConfig.min_bitrate_kbps = relay ? 1200 : 1500;
         abrConfig.max_bitrate_kbps = 15000;
         abrConfig.downscale_threshold_kbps = 2000;
-        if (relay) abrConfig.upscale_threshold_kbps = 4000;
+        if (relay) {
+            abrConfig.upscale_threshold_kbps = 4000;
+            abrConfig.ramp_hold = 4000ms;
+        }
         WanAbrController abr(abrConfig);
         std::shared_ptr<IChannel> mediaChannel;
         {
@@ -553,6 +558,7 @@ private:
         int width{};
         int height{};
         int encoderFps{};
+        bool encoderPreferSpeed{};
         auto format = PixelFormat::BGRA;
         auto matrix = ColorMatrix::Unknown;
         auto metricsStart = HostIdleScheduler::Clock::now();
@@ -691,19 +697,24 @@ private:
                 }
                 auto& frame = *retained;
                 const bool native = static_cast<bool>(frame.vaapi_nv12);
-                if (!encoder || hardware != native || width != frame.width || height != frame.height || format != frame.format || matrix != frame.color_matrix || encoderFps != effectiveFps) {
+                const bool preferSpeed = current->quality == VideoQualityMode::Smooth;
+                if (!encoder || hardware != native || width != frame.width || height != frame.height ||
+                    format != frame.format || matrix != frame.color_matrix || encoderFps != effectiveFps ||
+                    encoderPreferSpeed != preferSpeed) {
                     hardware = native;
                     width = frame.width;
                     height = frame.height;
                     format = frame.format;
                     matrix = frame.color_matrix;
                     encoderFps = effectiveFps;
+                    encoderPreferSpeed = preferSpeed;
                     idle.reset();
                     const auto [streamWidth, streamHeight] =
                         computeStreamResolution(width, height, current->maxWidth, current->maxHeight);
                     try {
                         encoder = std::make_unique<Encoder>(EncoderConfig{
-                            streamWidth, streamHeight, effectiveFps, current->bitrate, format, matrix, width, height, wanMode},
+                            streamWidth, streamHeight, effectiveFps, current->bitrate, format, matrix, width, height,
+                            wanMode, {}, preferSpeed},
                             native ? &frame : nullptr);
                         if (wanMode) {
                             abr.setCoarseMode(!encoder->supportsLiveBitrateUpdate());
@@ -765,11 +776,19 @@ private:
                     if (finish - metricsStart >= 1s) {
                         const auto seconds = std::chrono::duration<double>(finish - metricsStart).count();
                         const auto elapsed = std::chrono::duration<double, std::milli>(encodeTime).count();
-                        spdlog::info("Video {}x{} {} capture {:.1f} fps encode {:.1f} fps ({:.2f} ms) "
-                                     "send {:.1f} fps bitrate {} kbps TLS drops 0 force-IDR {}",
+                        unsigned sent;
+                        std::chrono::nanoseconds sendTime;
+                        {
+                            std::lock_guard lock(stateMutex_);
+                            sent = std::exchange(sentFrames_, 0);
+                            sendTime = std::exchange(sendWait_, std::chrono::nanoseconds{});
+                        }
+                        const double sendWaitMs = sent ? std::chrono::duration<double, std::milli>(sendTime).count() / sent : 0;
+                        spdlog::info("Video {}x{} {} quality={} effectiveFps={} capture {:.1f} fps encode {:.1f} fps "
+                                     "avg encode {:.2f} ms send {:.1f} fps sendWaitMs={:.2f} bitrate {} kbps TLS drops 0 force-IDR {}",
                                      frame.width, frame.height, native ? "DMA-BUF/VAAPI" : (frame.format == PixelFormat::NV12 ? "NV12" : "BGRA"),
-                                     capturedFrames_.exchange(0) / seconds, encodeCount / seconds, elapsed / encodeCount,
-                                     sentFrames_.exchange(0) / seconds, current->bitrate, forcedIdrs);
+                                     preferSpeed ? "smooth" : "clarity", effectiveFps, capturedFrames_.exchange(0) / seconds,
+                                     encodeCount / seconds, elapsed / encodeCount, sent / seconds, sendWaitMs, current->bitrate, forcedIdrs);
                         metricsStart = finish;
                         encodeCount = 0;
                         forcedIdrs = 0;
@@ -814,13 +833,17 @@ private:
                     output = std::move(outgoingVideo_.front());
                     outgoingVideo_.pop_front();
                 }
-                // The reservation stays counted until the TLS write completes.
-                media.sendPacket(makePacket(MsgType::VideoFrame, sequence++, encodeVideoFrame(output)));
-                if (diagnostics_) {
-                    sentFrames_.fetch_add(1, std::memory_order_relaxed);
-                }
+                // Keep the reservation until the transport accepts the frame.
+                const auto packet = makePacket(MsgType::VideoFrame, sequence++, encodeVideoFrame(output));
+                const auto start = diagnostics_ ? HostIdleScheduler::Clock::now() : HostIdleScheduler::Clock::time_point{};
+                media.sendPacket(packet);
+                const auto elapsed = diagnostics_ ? HostIdleScheduler::Clock::now() - start : HostIdleScheduler::Clock::duration{};
                 {
                     std::lock_guard lock(stateMutex_);
+                    if (diagnostics_) {
+                        ++sentFrames_;
+                        sendWait_ += elapsed;
+                    }
                     --mediaOutstanding_;
                 }
                 ready_.notify_one();
@@ -859,7 +882,8 @@ private:
     std::atomic<bool> needIdr_{};
     const bool diagnostics_ = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
     std::atomic<unsigned> capturedFrames_{};
-    std::atomic<unsigned> sentFrames_{};
+    unsigned sentFrames_{};
+    std::chrono::nanoseconds sendWait_{};
     std::mutex deliveryMutex_;
     std::mutex inputDispatchMutex_;
     std::atomic<bool> inputPaused_{};

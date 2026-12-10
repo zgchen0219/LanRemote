@@ -102,6 +102,24 @@ TEST(MouseMoveCoalescer, KeepsFinalPositionAndFlushesBeforeOrderingBoundaries) {
     EXPECT_EQ(sent.back(), move(.4f, 2));
 }
 
+TEST(MouseMoveCoalescer, UsesFourMillisecondDeadlineWhenConfigured) {
+    MouseMoveCoalescer coalescer(4ms);
+    const MouseMoveCoalescer::Clock::time_point start{};
+    std::vector<MouseEvent> sent;
+    const auto send = [&](const MouseEvent& event) { sent.push_back(event); };
+    MouseEvent move{1, MouseEventKind::Move, .1f, .5f, MouseButton::None, 0, 0, false};
+    coalescer.submit(move, start, send);
+    move.norm_x = .2f;
+    coalescer.submit(move, start + 3ms, send);
+    ASSERT_EQ(sent.size(), 1U);
+    EXPECT_EQ(coalescer.deadline(), start + 4ms);
+    move.norm_x = .3f;
+    coalescer.submit(move, start + 4ms, send);
+    ASSERT_EQ(sent.size(), 2U);
+    EXPECT_EQ(sent.back(), move);
+    EXPECT_FALSE(coalescer.deadline());
+}
+
 TEST(MousePositionDelta, MeasuresDragDisplacementsAndResetsAtDisplayChanges) {
     MousePositionDelta tracker;
     EXPECT_EQ(tracker.update(7, 100, 200), std::make_pair(0LL, 0LL));

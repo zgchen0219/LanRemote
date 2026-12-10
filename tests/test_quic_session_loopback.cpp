@@ -21,13 +21,29 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <memory>
+#include <optional>
 #include <random>
+#include <span>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace lanremote {
 namespace {
@@ -333,6 +349,60 @@ protected:
         return options;
     }
 };
+
+TEST_F(QuicSessionLoopback, SendsTenLargeMediaFramesInOrder) {
+    constexpr std::uint32_t frameCount = 10;
+    constexpr std::size_t frameBytes = 150 * 1024;
+    asio::io_context io;
+    WanUdpMux hostMux(io), viewerMux(io);
+    std::promise<PreboundChannels> acceptedChannels;
+    auto acceptedFuture = acceptedChannels.get_future();
+    QuicEndpoint server(io, hostMux, hostIdentity, {
+        [&](PreboundChannels channels) { acceptedChannels.set_value(std::move(channels)); },
+        [&](const auto&) { return std::optional{viewerIdentity.getCertFingerprintSha256()}; }
+    });
+    QuicEndpoint client(io, viewerMux, viewerIdentity);
+    LoopThread loop(io);
+    auto connection = connectQuic(client, loopback(hostMux), hostIdentity.getCertFingerprintSha256());
+    ASSERT_TRUE(connection.channels.media) << connection.error;
+    ASSERT_EQ(acceptedFuture.wait_for(2s), std::future_status::ready);
+    auto sender = acceptedFuture.get();
+    ASSERT_TRUE(sender.media);
+    EXPECT_GE(sender.media->metrics().max_queued_bytes, 256U * 1024);
+    EXPECT_LE(sender.media->metrics().max_queued_bytes, 2U * 1024 * 1024);
+
+    const auto deadline = Clock::now() + 5s;
+    auto sent = std::async(std::launch::async, [&] {
+        for (std::uint32_t i = 0; i < frameCount; ++i) {
+            const EncodedVideoPacket frame{i * 16'667LL, i == 0, 2560, 1440, "h264",
+                                           std::vector<std::uint8_t>(frameBytes, static_cast<std::uint8_t>(i))};
+            sender.media->sendPacket(makePacket(MsgType::VideoFrame, i, encodeVideoFrame(frame)));
+        }
+    });
+    std::vector<Packet> packets;
+    packets.reserve(frameCount);
+    while (packets.size() < frameCount && Clock::now() < deadline) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        auto packet = connection.channels.media->recvPacket(remaining);
+        if (!packet) break;
+        packets.push_back(std::move(*packet));
+    }
+    const auto status = sent.wait_until(deadline);
+    sender.cancel(); // Unblock the producer before asserting if stream flow control stalls.
+    connection.channels.cancel();
+    ASSERT_EQ(status, std::future_status::ready);
+    ASSERT_NO_THROW(sent.get());
+    ASSERT_EQ(packets.size(), frameCount);
+    for (std::uint32_t i = 0; i < frameCount; ++i) {
+        EXPECT_EQ(packets[i].header.type, MsgType::VideoFrame);
+        EXPECT_EQ(packets[i].header.seq_or_ts, i);
+        const auto frame = decodeVideoFrame(packets[i].payload);
+        EXPECT_EQ(frame.pts_us, i * 16'667LL);
+        EXPECT_EQ(frame.is_keyframe, i == 0);
+        EXPECT_EQ(frame.data.size(), frameBytes);
+        EXPECT_TRUE(std::ranges::all_of(frame.data, [i](std::uint8_t byte) { return byte == i; }));
+    }
+}
 
 TEST_F(QuicSessionLoopback, ThreeStreamsUnderLossyLinkNoControlBlocking) {
     asio::io_context io;

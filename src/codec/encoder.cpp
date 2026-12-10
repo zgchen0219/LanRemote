@@ -105,40 +105,52 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
             properties->initial_pool_size = 12;
             check(av_hwframe_ctx_init(frames.get()), "Initialize VAAPI frame pool");
             context->hw_frames_ctx = frames.release();
-            // Older FFmpeg VAAPI encoders already issue and retrieve each picture synchronously.
-            setPrivateOption(*context, "async_depth", "1");
         }
     }
     const std::string_view name = backend.name;
     if (name == "libx264") {
-        setPrivateOption(*context, "preset", "veryfast");
+        setPrivateOption(*context, "preset", config.prefer_speed ? "ultrafast" : "veryfast");
         setPrivateOption(*context, "tune", "zerolatency");
         setPrivateOption(*context, "forced-idr", "1");
         setPrivateOption(*context, "profile", "high");
-        setPrivateOption(*context, "aq-mode", "2");
+        if (!setPrivateOption(*context, "sliced-threads", "1")) {
+            setPrivateOption(*context, "x264-params", "sliced-threads=1");
+        }
+        if (!config.prefer_speed) {
+            setPrivateOption(*context, "aq-mode", "2");
+        }
     } else if (name == "h264_videotoolbox") {
         setPrivateOption(*context, "realtime", "1");
+        setPrivateOption(*context, "prioritize_encoding_speed", "1");
         setPrivateOption(*context, "allow_sw", "0");
         setPrivateOption(*context, "profile", "high");
     } else if (name == "h264_nvenc") {
-        if (!setPrivateOption(*context, "preset", "p4")) setPrivateOption(*context, "preset", "p1");
+        if (!setPrivateOption(*context, "preset", config.prefer_speed || !quality_options ? "p1" : "p2")) {
+            setPrivateOption(*context, "preset", "p1");
+        }
         setPrivateOption(*context, "tune", "ull");
         setPrivateOption(*context, "zerolatency", "1");
         setPrivateOption(*context, "forced-idr", "1");
         setPrivateOption(*context, "delay", "0");
         setPrivateOption(*context, "profile", "high");
         if (!setPrivateOption(*context, "spatial_aq", "1")) setPrivateOption(*context, "spatial-aq", "1");
-    } else if (name == "h264_vaapi" && quality_options) {
-        setPrivateOption(*context, "profile", "high");
-        setPrivateOption(*context, "rc_mode", "VBR");
-        if (!setPrivateOption(*context, "compression_level", "2") &&
-            av_opt_find(context.get(), "compression_level", nullptr, 0, 0)) {
-            av_opt_set_int(context.get(), "compression_level", 2, 0);
+    } else if (name == "h264_vaapi") {
+        // Older FFmpeg versions already retrieve each picture synchronously.
+        setPrivateOption(*context, "async_depth", "1");
+        if (quality_options) {
+            setPrivateOption(*context, "profile", "high");
+            setPrivateOption(*context, "rc_mode", "VBR");
+            const int compressionLevel = config.prefer_speed ? 7 : 4;
+            if (!setPrivateOption(*context, "compression_level", config.prefer_speed ? "7" : "4") &&
+                av_opt_find(context.get(), "compression_level", nullptr, 0, 0)) {
+                av_opt_set_int(context.get(), "compression_level", compressionLevel, 0);
+            }
         }
     }
 
     const int opened = avcodec_open2(context.get(), codec, nullptr);
-    if (opened < 0 && name == "h264_vaapi" && quality_options) {
+    if (opened < 0 && quality_options &&
+        (name == "h264_vaapi" || (name == "h264_nvenc" && !config.prefer_speed))) {
         // The AVOptions can exist even when the driver rejects this combination.
         context.reset();
         return openBackend(backend, config, native, false);
@@ -227,6 +239,10 @@ struct Encoder::Impl {
 
         AVFrame input{};
         input.format = pixelFormat(frame.format);
+        if (frame.format == PixelFormat::BGRA && converted &&
+            (converted->format == AV_PIX_FMT_NV12 || converted->format == AV_PIX_FMT_YUV420P)) {
+            input.format = AV_PIX_FMT_BGR0;
+        }
         input.width = input_width;
         input.height = input_height;
         check(av_image_fill_arrays(input.data, input.linesize, frame.data.data(),
@@ -243,7 +259,7 @@ struct Encoder::Impl {
                 source = paddedInput.get();
             }
             const bool scaling = input_width != config.width || input_height != config.height;
-            const int flags = (scaling ? SWS_BICUBIC : SWS_BILINEAR) | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND;
+            const int flags = scaling && !config.prefer_speed ? SWS_BILINEAR : SWS_FAST_BILINEAR;
             convert(scaler, *source, *converted, context->colorspace, flags);
             source = converted.get();
         }

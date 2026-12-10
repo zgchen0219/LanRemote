@@ -1191,6 +1191,7 @@ struct WaylandPortal::Impl {
         appendInput(output);
         dbus_message_set_no_reply(message.get(), true);
         checkMemory(dbus_connection_send(active->connection.get(), message.get(), nullptr));
+        dbus_connection_flush(active->connection.get());
     }
 };
 

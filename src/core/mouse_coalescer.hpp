@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -13,6 +14,9 @@ class MouseMoveCoalescer {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto interval = std::chrono::milliseconds(8);
+
+    explicit MouseMoveCoalescer(std::chrono::milliseconds coalesce_interval = interval) noexcept
+        : interval_(coalesce_interval) {}
 
     void submit(MouseEvent event, Clock::time_point now, const auto& send) {
         if (event.event_kind != MouseEventKind::Move) {
@@ -31,7 +35,7 @@ public:
 
     std::optional<Clock::time_point> deadline() const {
         if (pending_ && lastSent_) {
-            return *lastSent_ + interval;
+            return *lastSent_ + interval_;
         }
         return std::nullopt;
     }
@@ -44,6 +48,7 @@ public:
     }
 
 private:
+    std::chrono::milliseconds interval_;
     std::optional<Clock::time_point> lastSent_;
     std::optional<MouseEvent> pending_;
 };

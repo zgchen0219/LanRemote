@@ -19,16 +19,26 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
-#include <thread>
 #include <cstring>
+#include <ctime>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ratio>
 #include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -219,12 +229,9 @@ std::optional<RawVideoFrame> copyFrame(const spa_buffer& buffer, const spa_video
     if (!first.copyRows(0, first.pitch(sourceDefaultPitch), format.size.height, height, rowBytes, frame.data.data(), x * 4, y)) {
         return std::nullopt;
     }
-    if (format.format != SPA_VIDEO_FORMAT_BGRA) {
+    if (format.format == SPA_VIDEO_FORMAT_RGBx) {
         for (std::size_t pixel = 0; pixel < frame.data.size(); pixel += 4) {
-            if (format.format == SPA_VIDEO_FORMAT_RGBx) {
-                std::swap(frame.data[pixel], frame.data[pixel + 2]);
-            }
-            frame.data[pixel + 3] = 255;
+            std::swap(frame.data[pixel], frame.data[pixel + 2]);
         }
     }
     return frame;
@@ -261,8 +268,18 @@ public:
     ~CaptureStream() {
 #ifdef LANREMOTE_HAS_VAAPI_DMABUF
         if (gpuWorker_.joinable()) {
+            {
+                const LoopLock loopLock(loop_);
+                std::lock_guard lock(gpuMutex_);
+                gpuStopping_ = true;
+                recycleGpuBuffer(gpuPending_);
+            }
             gpuWorker_.request_stop();
             gpuWorker_.join();
+            const LoopLock loopLock(loop_);
+            std::lock_guard lock(gpuMutex_);
+            recycleGpuBuffer(gpuOwned_);
+            gpuWork_.reset();
         }
 #endif
         if (loopStarted_) {
@@ -314,6 +331,7 @@ public:
         const spa_rectangle maximumSize{maximumDimension, maximumDimension};
         const spa_fraction preferredRate{fps_, 1};
         const spa_fraction unknownRate{0, 1};
+        const spa_fraction minRate{1, 1};
         std::array<const spa_pod*, 3> formats{};
         unsigned count{};
 #ifdef LANREMOTE_HAS_VAAPI_DMABUF
@@ -327,7 +345,8 @@ public:
                     SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
                     SPA_FORMAT_VIDEO_format, SPA_POD_Id(pixelFormat),
                     SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferredSize, &minimumSize, &maximumSize),
-                    SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&preferredRate, &unknownRate, &preferredRate), 0),
+                    SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&unknownRate, &unknownRate, &preferredRate),
+                    SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&preferredRate, &minRate, &preferredRate), 0),
                       "Build PipeWire DMA-BUF format");
                 check(spa_pod_builder_prop(&builder, SPA_FORMAT_VIDEO_modifier,
                           SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE), "Add DRM modifier property");
@@ -340,6 +359,7 @@ public:
                     I915_FORMAT_MOD_4_TILED,
 #endif
                     DRM_FORMAT_MOD_LINEAR,
+                    DRM_FORMAT_MOD_INVALID,
                 };
                 for (auto modifier : modifierList) {
                     check(spa_pod_builder_long(&builder, static_cast<std::int64_t>(modifier)), "Add DRM modifier");
@@ -358,7 +378,8 @@ public:
             SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_NV12, SPA_VIDEO_FORMAT_NV12,
                                                             SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx),
             SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferredSize, &minimumSize, &maximumSize),
-            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&preferredRate, &unknownRate, &preferredRate), 0),
+            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&unknownRate, &unknownRate, &preferredRate),
+            SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&preferredRate, &minRate, &preferredRate), 0),
               "Build PipeWire video format");
         const spa_pod* format = static_cast<spa_pod*>(spa_pod_builder_pop(&builder, &formatFrame));
         if (!format) {
@@ -390,6 +411,8 @@ private:
 #ifdef LANREMOTE_HAS_VAAPI_DMABUF
             result.remove_buffer = [](void* data, pw_buffer* removed) {
                 auto& self = *static_cast<CaptureStream*>(data);
+                std::lock_guard lock(self.gpuMutex_);
+                if (self.gpuPending_ == removed) self.gpuPending_ = nullptr;
                 if (self.gpuOwned_ == removed) {
                     self.gpuOwned_ = nullptr;
                 }
@@ -441,7 +464,13 @@ private:
             return;
         }
         self.format_ = {};
-        self.nextFrame_ = {};
+        self.lastAccepted_ = {};
+#ifdef LANREMOTE_HAS_VAAPI_DMABUF
+        {
+            std::lock_guard lock(self.gpuMutex_);
+            self.recycleGpuBuffer(self.gpuPending_);
+        }
+#endif
         if (!pod) {
             self.portal_.updateStreamGeometry(self.node_, 0, 0);
             return;
@@ -468,7 +497,8 @@ private:
                                 ((self.useGpu_ && modifier) ? (1 << SPA_DATA_DmaBuf) : 0);
         spa_pod_frame bufferFrame{};
         if (spa_pod_builder_push_object(&builder, &bufferFrame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers) < 0 ||
-            spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(memoryTypes), 0) < 0) {
+            spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+                                SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(memoryTypes), 0) < 0) {
             pw_stream_set_error(self.stream_, -EINVAL, "%s", "Cannot construct PipeWire buffer format");
             return;
         }
@@ -612,7 +642,9 @@ private:
 
         std::optional<RawVideoFrame> frame;
         try {
-            if (now + std::chrono::milliseconds(1) < self.nextFrame_) {
+            const auto interval = std::chrono::nanoseconds(1'000'000'000 / self.fps_);
+            const auto minGap = interval * 3 / 4;
+            if (self.lastAccepted_ != Clock::time_point{} && now < self.lastAccepted_ + minGap) {
                 ++self.limitedBuffers_;
             } else if (self.format_.size.width != 0) {
                 const auto crop = frameCrop(*latest->buffer, self.format_);
@@ -620,16 +652,21 @@ private:
                 const auto& buffer = *latest->buffer;
                 if (self.gpu_ && buffer.n_datas && buffer.datas && buffer.datas[0].type == SPA_DATA_DmaBuf) {
                     std::lock_guard lock(self.gpuMutex_);
-                    if (!self.gpuBusy_ && !self.gpuFailed_) {
+                    if (!self.gpuFailed_ && !self.gpuStopping_) {
+                        if (self.gpuBusy_) {
+                            ++self.busyBuffers_;
+                            self.recycleGpuBuffer(self.gpuPending_);
+                            self.gpuPending_ = latest;
+                            self.gpuPendingTime_ = now;
+                            self.lastAccepted_ = now;
+                            return;
+                        }
                         if (self.enqueueGpu(*latest, crop, now)) {
-                            const auto interval = std::chrono::nanoseconds(1'000'000'000 / self.fps_);
-                            self.nextFrame_ = std::max(self.nextFrame_ + interval, now);
-                            return; // GPU worker requeues this single outstanding PipeWire buffer.
+                            self.lastAccepted_ = now;
+                            return; // The GPU worker requeues the buffer after VPP.
                         }
                         self.gpuFailed_ = true;
                         self.fallback_();
-                    } else {
-                        ++self.busyBuffers_;
                     }
                 } else
 #endif
@@ -650,8 +687,7 @@ private:
         }
         pw_stream_queue_buffer(self.stream_, latest);
         if (frame) {
-            const auto interval = std::chrono::nanoseconds(1'000'000'000 / self.fps_);
-            self.nextFrame_ = std::max(self.nextFrame_ + interval, now);
+            self.lastAccepted_ = now;
             try {
                 self.callback_(std::move(*frame));
             } catch (...) {
@@ -683,6 +719,25 @@ private:
         Clock::time_point captured;
     };
 
+    // The PipeWire loop lock is always acquired before gpuMutex_ when both are needed.
+    void recycleGpuBuffer(pw_buffer*& buffer) {
+        if (buffer) pw_stream_queue_buffer(stream_, std::exchange(buffer, nullptr));
+    }
+
+    void promotePendingGpuBuffer() noexcept {
+        gpuBusy_ = false;
+        if (!gpuPending_) return;
+        auto* pending = std::exchange(gpuPending_, nullptr);
+        try {
+            if (enqueueGpu(*pending, frameCrop(*pending->buffer, format_), gpuPendingTime_)) return;
+        } catch (...) {
+            warnFrameFailure();
+        }
+        recycleGpuBuffer(pending);
+        gpuFailed_ = true;
+        fallback_();
+    }
+
     bool enqueueGpu(pw_buffer& buffer, WaylandCrop crop, Clock::time_point now) {
         const auto& data = *buffer.buffer;
         const auto& plane = data.datas[0];
@@ -713,27 +768,32 @@ private:
     void processGpu(std::stop_token stop) {
         while (true) {
             GpuWork work{};
+            bool stillOwned{};
             {
                 std::unique_lock lock(gpuMutex_);
-                if (!gpuReady_.wait(lock, stop, [this] { return gpuWork_.has_value(); })) {
+                if (!gpuReady_.wait(lock, stop, [this] { return gpuWork_.has_value(); }) || stop.stop_requested()) {
                     return;
                 }
                 work = std::move(*gpuWork_);
                 gpuWork_.reset();
+                stillOwned = gpuOwned_ == work.buffer;
             }
-            auto frame = convertGpu(work);
+            auto frame = stillOwned ? convertGpu(work) : std::nullopt;
             {
-                const LoopLock lock(loop_);
+                const LoopLock loopLock(loop_);
+                std::lock_guard lock(gpuMutex_);
                 if (gpuOwned_ == work.buffer) {
-                    pw_stream_queue_buffer(stream_, work.buffer);
-                    gpuOwned_ = nullptr;
+                    recycleGpuBuffer(gpuOwned_);
                 } else {
                     frame.reset();
                 }
-            }
-            {
-                std::lock_guard lock(gpuMutex_);
-                gpuBusy_ = false;
+                if (gpuFailed_ || gpuStopping_) {
+                    recycleGpuBuffer(gpuPending_);
+                    gpuBusy_ = false;
+                    frame.reset();
+                } else {
+                    promotePendingGpuBuffer();
+                }
             }
             if (frame && !stop.stop_requested()) {
                 try {
@@ -813,7 +873,7 @@ private:
     spa_hook listener_{};
     spa_video_info_raw format_{};
     FrameBufferPool buffers_;
-    Clock::time_point nextFrame_{};
+    Clock::time_point lastAccepted_{};
     const bool diagnostics_ = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
     Clock::time_point cadenceStart_{};
     unsigned videoBuffers_{}, metadataBuffers_{}, supersededBuffers_{}, limitedBuffers_{}, busyBuffers_{};
@@ -828,7 +888,10 @@ private:
     std::mutex gpuMutex_;
     std::condition_variable_any gpuReady_;
     std::optional<GpuWork> gpuWork_;
-    pw_buffer* gpuOwned_{}; // Accessed only on the locked PipeWire loop.
+    pw_buffer* gpuOwned_{};
+    pw_buffer* gpuPending_{};
+    Clock::time_point gpuPendingTime_{};
+    bool gpuStopping_{};
     bool gpuBusy_{};
     std::jthread gpuWorker_;
     bool gpuFailed_{};

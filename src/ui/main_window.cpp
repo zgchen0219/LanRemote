@@ -77,7 +77,7 @@
 #include <vector>
 
 #ifndef LANREMOTE_VERSION
-#define LANREMOTE_VERSION "0.5.1"
+#define LANREMOTE_VERSION "0.5.2"
 #endif
 
 namespace lanremote {

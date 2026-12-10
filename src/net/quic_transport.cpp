@@ -9,13 +9,23 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <utility>
 
 #include <openssl/x509.h>
@@ -38,7 +48,7 @@ constexpr char alpn[] = "lanremote-quic-v1";
 constexpr std::array<std::uint64_t, 3> streamIds{0, 4, 8};
 constexpr unsigned mediaLane = 1;
 constexpr unsigned bulkLane = 2;
-constexpr std::size_t mediaFloor = 64 * 1024;
+constexpr std::size_t mediaFloor = 256 * 1024;
 constexpr std::size_t queueLimit = 32 * 1024 * 1024;
 constexpr std::size_t receiveLimit = 32 * 1024 * 1024;
 constexpr std::size_t controlAndBulkLimit = 512 * 1024;
@@ -157,8 +167,9 @@ struct Connection {
     }
 
     std::size_t mediaWatermark() const {
-        return std::min(queueLimit, std::max(mediaFloor,
-            static_cast<std::size_t>(quality.pacing_rate_bps / 160)));
+        const double rttSec = std::clamp(quality.smoothed_rtt_ms, 20.0, 200.0) / 1000.0;
+        const auto bdpBytes = static_cast<std::size_t>((static_cast<double>(quality.pacing_rate_bps) / 8.0) * rttSec * 2.0);
+        return std::clamp(bdpBytes, mediaFloor, std::size_t{2 * 1024 * 1024});
     }
 
     std::size_t watermark(unsigned lane) const {
@@ -687,7 +698,9 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         }
 
         std::array<std::uint8_t, PICOQUIC_MAX_PACKET_SIZE> wire{};
-        for (unsigned i = 0; i < 32; ++i) {
+        constexpr unsigned packetBudget = 128;
+        unsigned sent = 0;
+        for (; sent < packetBudget; ++sent) {
             sockaddr_storage destination{}, source{};
             int iface = 0;
             std::size_t length = 0;
@@ -719,6 +732,11 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         }
         if (picoquic_get_first_cnx(engine.get())) {
             const auto delay = picoquic_get_next_wake_delay(engine.get(), picoquic_current_time(), maxWake);
+            if (sent == packetBudget && delay <= 0) {
+                timer.cancel();
+                wake();
+                return;
+            }
             timer.expires_after(std::chrono::microseconds(std::max<std::int64_t>(delay, 0)));
             timer.async_wait([weak = weak_from_this()](const asio::error_code& error) {
                 if (!error) {

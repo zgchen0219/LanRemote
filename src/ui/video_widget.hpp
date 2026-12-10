@@ -15,6 +15,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -109,6 +110,9 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> program_;
     QOpenGLBuffer vertices_{QOpenGLBuffer::VertexBuffer};
     QOpenGLVertexArrayObject vertex_array_;
+    std::array<QOpenGLBuffer, 2> pbos_{QOpenGLBuffer(QOpenGLBuffer::PixelUnpackBuffer),
+                                      QOpenGLBuffer(QOpenGLBuffer::PixelUnpackBuffer)};
+    std::size_t next_pbo_{};
     std::array<GLuint, 3> textures_{};
     int texture_width_{};
     int texture_height_{};

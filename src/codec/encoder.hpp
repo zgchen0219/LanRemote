@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lanremote {
 
@@ -19,6 +20,7 @@ struct EncoderConfig {
     int input_height{};
     bool wan_mode{false};
     std::string preferred_backend{};
+    bool prefer_speed{false};
 };
 
 class Encoder {

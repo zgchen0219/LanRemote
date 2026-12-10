@@ -5,11 +5,23 @@
 #include "core/protocol.hpp"
 #include "platform/macos/display_coordinates.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#include <filesystem>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 namespace lanremote::macos {
 
@@ -335,12 +347,17 @@ public:
     }
 
     void recordDragStart() override {
-        pressChange_ = readOnMain([] { return readDragPasteboard(-1); }, 35ms).change;
+        // A delayed read from an earlier press must not replace this press's baseline.
+        const auto change = std::make_shared<std::atomic<NSInteger>>(-1);
+        pressChange_ = change;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            change->store(readDragPasteboard(-1).change);
+        });
     }
 
     std::vector<DraggedFileMeta> captureActiveDrag(std::uint32_t display, double x, double y) override {
         const auto point = displayPoint(display, x, y);
-        const auto baseline = std::exchange(pressChange_, -1);
+        const auto baseline = pressChange_->exchange(-1);
         if (!point || baseline < 0 || !CGPreflightPostEventAccess() ||
             !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) return {};
         auto snapshot = readOnMain([baseline] { return readDragPasteboard(baseline); }, 125ms);
@@ -401,7 +418,7 @@ public:
 
 private:
     LRDropProxy* proxy_;
-    NSInteger pressChange_{-1};
+    std::shared_ptr<std::atomic<NSInteger>> pressChange_{std::make_shared<std::atomic<NSInteger>>(-1)};
 };
 
 } // namespace

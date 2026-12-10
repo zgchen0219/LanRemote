@@ -4,8 +4,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include <spdlog/spdlog.h>
 
 namespace lanremote {
@@ -41,7 +49,7 @@ struct Decoder::Impl {
             throw std::runtime_error("FFmpeg H.264 decoder is unavailable");
         }
         const char* hardware = std::getenv("LANREMOTE_HW_DECODE");
-        if (!hardware || std::string_view(hardware) != "1") {
+        if (hardware && std::string_view(hardware) == "0") {
             openSoftware();
             return;
         }
@@ -75,6 +83,9 @@ struct Decoder::Impl {
         auto candidate = newContext();
         hardware_format = pixelFormat;
         candidate->hw_device_ctx = owned.release();
+#ifdef AV_CODEC_FLAG2_FAST
+        candidate->flags2 |= AV_CODEC_FLAG2_FAST;
+#endif
         candidate->thread_count = 1;
         candidate->opaque = this;
         candidate->get_format = [](AVCodecContext* context, const AVPixelFormat* formats) {
@@ -192,7 +203,11 @@ std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
     std::ranges::copy(encoded.data, packet->data);
     packet->pts = encoded.pts_us;
     try {
-        return impl_->submit(packet);
+        auto frames = impl_->submit(packet);
+        if (frames.empty() && impl_->hardware_backend) {
+            throw std::runtime_error("Hardware decoder buffered a low-delay H.264 packet");
+        }
+        return frames;
     } catch (const std::runtime_error& error) {
         if (!impl_->hardware_backend) {
             throw;

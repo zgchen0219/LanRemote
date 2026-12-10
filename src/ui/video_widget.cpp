@@ -37,7 +37,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -367,7 +369,8 @@ private:
 
 } // namespace
 
-VideoWidget::VideoWidget(QWidget* parent) : QOpenGLWidget(parent) {
+VideoWidget::VideoWidget(QWidget* parent)
+    : QOpenGLWidget(parent), mouse_moves_(std::chrono::milliseconds(4)) {
     setAcceptDrops(true);
     reverse_probe_timer_.setSingleShot(true);
     reverse_probe_timer_.setTimerType(Qt::PreciseTimer);
@@ -405,10 +408,11 @@ void VideoWidget::setFrame(RawVideoFrame frame) {
         frame.data.size() != packedSize(frame.width, frame.height, frame.format)) {
         return;
     }
+    const bool geometryChanged = !frame_ || frame_->width != frame.width || frame_->height != frame.height;
     frame_ = std::move(frame);
     if (drop_hint_ && drop_hint_->isVisible()) positionDropHint();
     pending_upload_ = true;
-    updateLocalCursor();
+    if (geometryChanged) updateLocalCursor();
     update();
 }
 
@@ -708,6 +712,10 @@ void VideoWidget::cleanup() {
         glDeleteTextures(static_cast<GLsizei>(textures_.size()), textures_.data());
         textures_.fill(0);
     }
+    for (auto& pbo : pbos_) {
+        pbo.destroy();
+    }
+    next_pbo_ = 0;
     vertices_.destroy();
     vertex_array_.destroy();
     program_.reset();
@@ -722,11 +730,26 @@ void VideoWidget::uploadFrame() {
     const bool resize = texture_width_ != frame.width || texture_height_ != frame.height ||
                         texture_format_ != frame.format;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    auto& pbo = pbos_[next_pbo_];
+    next_pbo_ = (next_pbo_ + 1) % pbos_.size();
+    bool staged = false;
+    if (frame.data.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+        (pbo.isCreated() || pbo.create()) && pbo.bind()) {
+        const auto bytes = static_cast<int>(frame.data.size());
+        pbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
+        pbo.allocate(bytes);
+        if (auto* mapped = pbo.mapRange(0, bytes, QOpenGLBuffer::RangeWrite | QOpenGLBuffer::RangeInvalidateBuffer)) {
+            std::memcpy(mapped, frame.data.data(), frame.data.size());
+            staged = pbo.unmap();
+        }
+        if (!staged) pbo.release();
+    }
     const auto upload = [&](int index, GLint internal, GLenum external, int width, int height,
                             std::size_t offset) {
         glActiveTexture(GL_TEXTURE0 + index);
         glBindTexture(GL_TEXTURE_2D, textures_[index]);
-        const auto* data = frame.data.data() + offset;
+        const auto* data = staged ? reinterpret_cast<const void*>(static_cast<std::uintptr_t>(offset))
+                                  : frame.data.data() + offset;
         if (resize) {
             glTexImage2D(GL_TEXTURE_2D, 0, internal, width, height, 0, external, GL_UNSIGNED_BYTE, data);
         } else {
@@ -747,6 +770,7 @@ void VideoWidget::uploadFrame() {
             upload(2, GL_R8, GL_RED, cw, ch, luma + static_cast<std::size_t>(cw) * ch);
         }
     }
+    if (staged) pbo.release();
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glActiveTexture(GL_TEXTURE0);
     texture_width_ = frame.width;

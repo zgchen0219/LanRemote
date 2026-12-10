@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <string>
-#include <vector>
-#include <gtest/gtest.h>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 namespace lanremote {
 namespace {
@@ -50,15 +53,35 @@ bool containsIdr(const std::vector<std::uint8_t>& data) {
     return false;
 }
 
-void verifyLoopback(PixelFormat input, std::optional<PixelFormat> output) {
-    Encoder encoder({width, height, 30, 4000, input});
+void recordDecoderBackend(const Decoder& decoder) {
+    std::cout << "Selected decoder backend: " << decoder.backendName() << '\n';
+    ::testing::Test::RecordProperty("decoder_backend", std::string(decoder.backendName()));
+}
+
+void verifyLoopback(PixelFormat input, std::optional<PixelFormat> output, bool preferSpeed = false,
+                    std::string_view backend = {}, bool requireSoftwareDecode = false) {
+    const int fps = preferSpeed ? 60 : 30;
+    const auto frameInterval = 1'000'000 / fps;
+    Encoder encoder({width, height, fps, 4000, input, ColorMatrix::Unknown, 0, 0, false,
+                     std::string(backend), preferSpeed});
     ASSERT_FALSE(encoder.backendName().empty());
+    if (!backend.empty()) {
+        EXPECT_EQ(encoder.backendName(), backend);
+    }
     std::cout << "Selected encoder backend: " << encoder.backendName() << '\n';
     ::testing::Test::RecordProperty("encoder_backend", std::string(encoder.backendName()));
     Decoder decoder(output);
     std::vector<EncodedVideoPacket> packets;
     for (int i = 0; i < 4; ++i) {
-        auto encoded = encoder.encode(colorBars(input, i), i == 0 || i == 2);
+        auto source = colorBars(input, i);
+        source.pts_us = i * frameInterval;
+        if (input == PixelFormat::BGRA && preferSpeed) {
+            // BGRx capture can leave the fourth byte undefined.
+            for (std::size_t pixel = 3; pixel < source.data.size(); pixel += 4) {
+                source.data[pixel] = 0;
+            }
+        }
+        auto encoded = encoder.encode(source, i == 0 || i == 2);
         std::ranges::move(encoded, std::back_inserter(packets));
     }
     auto delayed = encoder.flush();
@@ -72,19 +95,23 @@ void verifyLoopback(PixelFormat input, std::optional<PixelFormat> output) {
 
     std::vector<RawVideoFrame> frames;
     for (std::size_t i = 0; i < packets.size(); ++i) {
-        EXPECT_EQ(packets[i].pts_us, static_cast<std::int64_t>(i) * 33'333);
+        EXPECT_EQ(packets[i].pts_us, static_cast<std::int64_t>(i) * frameInterval);
         EXPECT_EQ(packets[i].width, width);
         EXPECT_EQ(packets[i].height, height);
         auto decoded = decoder.decode(packets[i]);
+        ASSERT_EQ(decoded.size(), 1U);
         std::ranges::move(decoded, std::back_inserter(frames));
     }
     auto tail = decoder.flush();
+    EXPECT_TRUE(tail.empty());
     std::ranges::move(tail, std::back_inserter(frames));
     ASSERT_EQ(frames.size(), packets.size());
     EXPECT_TRUE(decoder.backendName() == "h264_sw" || decoder.backendName() == "h264_videotoolbox" ||
                 decoder.backendName() == "h264_vaapi" || decoder.backendName() == "h264_cuda");
-    std::cout << "Selected decoder backend: " << decoder.backendName() << '\n';
-    ::testing::Test::RecordProperty("decoder_backend", std::string(decoder.backendName()));
+    if (requireSoftwareDecode) {
+        EXPECT_EQ(decoder.backendName(), "h264_sw");
+    }
+    recordDecoderBackend(decoder);
     const auto expectedSize = output == PixelFormat::BGRA ? width * height * 4 : width * height * 3 / 2;
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const auto& frame = frames[i];
@@ -141,6 +168,7 @@ TEST(CodecLoopback, ScalesPackedBgraAndContinuesAfterStaticIdr) {
         ASSERT_GE(output[0].data.size(), 640U * 360U);
         EXPECT_GT(output[0].data[600] - output[0].data[40], 100);
     }
+    recordDecoderBackend(decoder);
 }
 
 TEST(CodecLoopback, FineStripesStayDistinctAfterStaticIdrAndRefinementFrames) {
@@ -183,7 +211,9 @@ TEST(CodecLoopback, FineStripesStayDistinctAfterStaticIdrAndRefinementFrames) {
                 ++count;
             }
         }
-        EXPECT_GT(static_cast<double>(contrast) / count, 115);
+        const auto mean = static_cast<double>(contrast) / count;
+        std::cout << "Fine stripes luma contrast: " << mean << '\n';
+        EXPECT_GT(mean, 115);
     };
     checkContrast(refresh.front());
     for (int i = 1; i <= 2; ++i) {
@@ -194,6 +224,7 @@ TEST(CodecLoopback, FineStripesStayDistinctAfterStaticIdrAndRefinementFrames) {
         EXPECT_FALSE(containsIdr(refinement.front().data));
         checkContrast(refinement.front());
     }
+    recordDecoderBackend(decoder);
 }
 
 TEST(FrameBufferPool, ReusesReleasedFramesButNeverOverwritesLiveFrames) {
@@ -209,6 +240,43 @@ TEST(FrameBufferPool, ReusesReleasedFramesButNeverOverwritesLiveFrames) {
     auto second = pool.acquire(4096);
     EXPECT_TRUE(first.data() == released || second.data() == released);
     EXPECT_NE(first.data(), second.data());
+}
+
+class ScopedDecoderSetting {
+public:
+    ScopedDecoderSetting() {
+        if (const char* current = std::getenv("LANREMOTE_HW_DECODE")) previous_ = current;
+    }
+    ~ScopedDecoderSetting() {
+        if (previous_) {
+            ::setenv("LANREMOTE_HW_DECODE", previous_->c_str(), 1);
+        } else {
+            ::unsetenv("LANREMOTE_HW_DECODE");
+        }
+    }
+
+private:
+    std::optional<std::string> previous_;
+};
+
+TEST(CodecLoopback, DefaultDecoderHasNoFrameDelay) {
+    const ScopedDecoderSetting restore;
+    ASSERT_EQ(::unsetenv("LANREMOTE_HW_DECODE"), 0);
+    verifyLoopback(PixelFormat::BGRA, std::nullopt);
+}
+
+TEST(CodecLoopback, ForcedSoftwareDecoderHasNoFrameDelay) {
+    const ScopedDecoderSetting restore;
+    ASSERT_EQ(::setenv("LANREMOTE_HW_DECODE", "0", 1), 0);
+    verifyLoopback(PixelFormat::BGRA, std::nullopt, false, {}, true);
+}
+
+TEST(CodecLoopback, SmoothPlatformEncoderHasNoDecodeDelay) {
+    verifyLoopback(PixelFormat::BGRA, std::nullopt, true);
+}
+
+TEST(CodecLoopback, SmoothLibx264EncoderHasNoDecodeDelay) {
+    verifyLoopback(PixelFormat::BGRA, std::nullopt, true, "libx264");
 }
 
 TEST(CodecLoopback, BgraToYuv420p) { verifyLoopback(PixelFormat::BGRA, PixelFormat::YUV420P); }

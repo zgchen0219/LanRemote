@@ -517,18 +517,20 @@ private:
                 return;
             }
             bytesReceived_ += packet.payload.size();
-            constexpr std::size_t queueLimit = 8;
-            if (mediaQueue_.size() >= queueLimit ||
+            constexpr std::size_t queueLimit = 12;
+            const bool key = packet.payload.size() >= 18 && packet.payload[16] == 1;
+            if (key || mediaQueue_.size() >= queueLimit ||
                 (nextVideoSequence_ && *nextVideoSequence_ != packet.header.seq_or_ts)) {
+                queueDrops_ += mediaQueue_.size();
                 mediaQueue_.clear();
-                awaitingKey_ = true;
+                awaitingKey_ = !key;
             }
             nextVideoSequence_ = packet.header.seq_or_ts + 1;
-            const bool key = packet.payload.size() >= 18 && packet.payload[16] == 1;
-            if (!awaitingKey_ || key) {
-                awaitingKey_ = false;
+            if (!awaitingKey_) {
                 mediaQueue_.push_back(std::move(packet));
+                maxQueueDepth_ = std::max(maxQueueDepth_, mediaQueue_.size());
             } else {
+                ++queueDrops_;
                 needKey = shouldRequestKey();
             }
         }
@@ -541,7 +543,7 @@ private:
     // Called with mutex_ held so queue drops and decode failures share one retry limit.
     bool shouldRequestKey() {
         const auto now = Clock::now();
-        if (lastKeyRequest_ && now - *lastKeyRequest_ < 500ms) {
+        if (lastKeyRequest_ && now - *lastKeyRequest_ < 250ms) {
             return false;
         }
         lastKeyRequest_ = now;
@@ -559,10 +561,13 @@ private:
         const bool diagnostics = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
         std::optional<Clock::time_point> previousFrame;
         std::vector<double> frameIntervals;
+        Clock::duration decodeTime{};
+        std::size_t decodeCount{};
         while (!stop.stop_requested()) {
             std::optional<Packet> packet;
             std::optional<ViewerStats> stats;
             bool ping{};
+            std::size_t queueDrops{}, maxQueueDepth{};
             {
                 std::unique_lock lock(mutex_);
                 ready_.wait_until(lock, nextPing, [&] { return finished_ || !mediaQueue_.empty(); });
@@ -579,6 +584,8 @@ private:
                             loggedDecoder.empty() ? std::string{} : std::string(loggedDecoder),
                             transport_kind_, 0.0, remote_app_version_, videoWidth, videoHeight};
                         bytesReceived_ = 0;
+                        queueDrops = std::exchange(queueDrops_, 0);
+                        maxQueueDepth = std::exchange(maxQueueDepth_, mediaQueue_.size());
                         rendered = 0;
                         intervalStart = now;
                     }
@@ -600,18 +607,29 @@ private:
                     stats->rtt_ms = transportRtt;
                 }
             }
-            if (stats && diagnostics && !frameIntervals.empty()) {
+            if (stats && diagnostics) {
                 const auto [p50, p95, p99, maximum] = summarizeFrameIntervals(frameIntervals);
-                spdlog::info("Receiver {:.1f} fps RTT {:.2f} ms frame intervals P50 {:.2f} P95 {:.2f} P99 {:.2f} Max {:.2f} ms",
-                             stats->fps, stats->rtt_ms, p50, p95, p99, maximum);
+                const double avgDecodeMs = decodeCount ? std::chrono::duration<double, std::milli>(decodeTime).count() / decodeCount : 0;
+                spdlog::info("Receiver {:.1f} fps RTT {:.2f} ms frame intervals P50 {:.2f} P95 {:.2f} P99 {:.2f} Max {:.2f} ms "
+                             "avg decode ms {:.2f} queue drops {} max queue depth {}",
+                             stats->fps, stats->rtt_ms, p50, p95, p99, maximum, avgDecodeMs, queueDrops, maxQueueDepth);
                 frameIntervals.clear();
+                decodeTime = {};
+                decodeCount = 0;
             }
             if (stats && callbacks_.onStats) {
                 callbacks_.onStats(std::move(*stats));
             }
             if (packet) {
                 try {
-                    for (auto& frame : decoder.decode(decodeVideoFrame(packet->payload))) {
+                    const auto encoded = decodeVideoFrame(packet->payload);
+                    const auto start = diagnostics ? Clock::now() : Clock::time_point{};
+                    auto frames = decoder.decode(encoded);
+                    if (diagnostics) {
+                        decodeTime += Clock::now() - start;
+                        ++decodeCount;
+                    }
+                    for (auto& frame : frames) {
                         if (loggedDecoder != decoder.backendName()) {
                             loggedDecoder = decoder.backendName();
                             spdlog::info("H.264 decoder backend: {}", loggedDecoder);
@@ -638,6 +656,7 @@ private:
                         while (!mediaQueue_.empty() && (mediaQueue_.front().payload.size() < 18 ||
                                                         mediaQueue_.front().payload[16] != 1)) {
                             mediaQueue_.pop_front();
+                            ++queueDrops_;
                         }
                         awaitingKey_ = mediaQueue_.empty();
                         request = awaitingKey_ && shouldRequestKey();
@@ -680,6 +699,8 @@ private:
     Connection control_;
     Connection media_;
     std::deque<Packet> mediaQueue_;
+    std::size_t queueDrops_{};
+    std::size_t maxQueueDepth_{};
     std::optional<std::uint32_t> nextVideoSequence_;
     std::optional<Clock::time_point> lastKeyRequest_;
     std::optional<DisplaySelection> lastDisplaySelection_;
