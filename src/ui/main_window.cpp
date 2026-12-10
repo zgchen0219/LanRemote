@@ -65,6 +65,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -80,7 +81,7 @@
 #include <vector>
 
 #ifndef LANREMOTE_VERSION
-#define LANREMOTE_VERSION "0.5.3"
+#define LANREMOTE_VERSION "0.5.4"
 #endif
 
 namespace lanremote {
@@ -276,7 +277,7 @@ struct MainWindow::ViewerUiState {
     std::optional<bool> accepted;
     bool remember{};
     bool cancelled{};
-    std::optional<RawVideoFrame> latest_frame;
+    std::deque<RawVideoFrame> pending_frames;
     std::optional<CursorShape> cursor;
     bool cursor_offload{};
     bool cursor_embedded{true};
@@ -2226,7 +2227,8 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
         {
             std::lock_guard lock(state->mutex);
             if (state->cancelled) return;
-            state->latest_frame = std::move(frame);
+            while (state->pending_frames.size() >= 2) state->pending_frames.pop_front();
+            state->pending_frames.push_back(std::move(frame));
             if (state->frame_posted) return;
             state->frame_posted = true;
         }
@@ -2236,13 +2238,15 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
                 state->frame_posted = false;
                 return;
             }
-            std::optional<RawVideoFrame> frame;
+            std::deque<RawVideoFrame> batch;
             {
                 std::lock_guard lock(state->mutex);
-                frame.swap(state->latest_frame);
+                batch.swap(state->pending_frames);
                 state->frame_posted = false;
             }
-            if (frame) viewer_window_->setFrame(std::move(*frame));
+            for (auto& frame : batch) {
+                viewer_window_->setFrame(std::move(frame));
+            }
         }, Qt::QueuedConnection);
     };
 
@@ -2301,19 +2305,21 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
             std::optional<CursorShape> cursor;
             bool cursorOffload;
             bool cursorEmbedded;
-            std::optional<RawVideoFrame> pending;
+            std::deque<RawVideoFrame> pending;
             std::map<std::string, FileTransferProgress> transfers;
             {
                 std::lock_guard lock(state->mutex);
                 cursor = state->cursor;
                 cursorOffload = state->cursor_offload;
                 cursorEmbedded = state->cursor_embedded;
-                pending.swap(state->latest_frame);
+                pending.swap(state->pending_frames);
                 transfers.swap(state->pending_progress);
             }
             viewer_window_->setCursorOffload(cursorOffload, cursorEmbedded);
             if (cursor) viewer_window_->setCursorShape(*cursor);
-            if (pending) viewer_window_->setFrame(std::move(*pending));
+            for (auto& frame : pending) {
+                viewer_window_->setFrame(std::move(frame));
+            }
             for (const auto& [id, progress] : transfers) {
                 viewer_window_->setTransferProgress(progress);
             }
@@ -2534,7 +2540,7 @@ void MainWindow::stopViewer(QString reason) {
         {
             std::lock_guard lock(state->mutex);
             state->cancelled = true;
-            state->latest_frame.reset();
+            state->pending_frames.clear();
             state->pending_progress.clear();
         }
         state->decided.notify_all();

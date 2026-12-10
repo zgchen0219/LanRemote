@@ -82,7 +82,8 @@ struct MetalVideoSurface::Impl {
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = YES;
         layer.maximumDrawableCount = 3;
-        layer.displaySyncEnabled = NO;
+        layer.displaySyncEnabled = YES;
+        layer.allowsNextDrawableTimeout = NO;
         view.layer = layer;
         view.wantsLayer = YES;
         [parent addSubview:view positioned:NSWindowBelow relativeTo:nil];

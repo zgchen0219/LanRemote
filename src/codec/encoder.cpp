@@ -140,8 +140,8 @@ Context openBackend(const Backend& backend, const EncoderConfig& config, const A
         setPrivateOption(*context, "profile", "high");
         if (!setPrivateOption(*context, "spatial_aq", "1")) setPrivateOption(*context, "spatial-aq", "1");
     } else if (name == "h264_vaapi") {
-        // Older FFmpeg versions already retrieve each picture synchronously.
-        if (!native) setPrivateOption(*context, "async_depth", "1");
+        // Always enforce single-frame async depth so interactive drag/click stops never stall in FFmpeg's VAAPI queue.
+        setPrivateOption(*context, "async_depth", "1");
         if (quality_options) {
             lowPower = tryLowPower && setPrivateOption(*context, "low_power", "1");
             setPrivateOption(*context, "profile", "high");

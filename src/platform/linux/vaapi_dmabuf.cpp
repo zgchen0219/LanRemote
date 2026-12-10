@@ -228,6 +228,9 @@ RawVideoFrame VaapiDmabuf::convert(int fd, unsigned offset, unsigned pitch, std:
     params.output_color_standard = VAProcColorStandardBT709;
     params.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
     params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+#ifdef VA_FILTER_SCALING_FAST
+    params.filter_flags = VA_FILTER_SCALING_FAST;
+#endif
     PipelineBuffer pipeline{display};
     checkVa(vaCreateBuffer(display, impl_->context, VAProcPipelineParameterBufferType,
                            sizeof(params), 1, &params, &pipeline.id), "Build VAAPI VPP parameters");

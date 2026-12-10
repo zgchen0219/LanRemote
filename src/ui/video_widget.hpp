@@ -2,6 +2,7 @@
 
 #include "core/office_keys.hpp"
 #include "core/cursor_visibility.hpp"
+#include "core/frame_pacer.hpp"
 #include <QCursor>
 #include "core/mouse_coalescer.hpp"
 #include <QTimer>
@@ -95,7 +96,11 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 private:
-    void presentFrame();
+    bool presentFrame();
+    void applyFrame(RawVideoFrame frame, VideoFramePacer::Clock::time_point now);
+    void drainPacedFrames();
+    void schedulePacedPresent(VideoFramePacer::Clock::time_point now);
+    std::chrono::microseconds displayRefreshInterval() const;
     void raiseDropHint();
 #ifdef Q_OS_MACOS
     std::unique_ptr<MetalVideoSurface> metal_;
@@ -119,6 +124,8 @@ private:
     void cancelReverseProbe();
 
     std::optional<RawVideoFrame> frame_;
+    VideoFramePacer pacer_;
+    QTimer present_timer_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
     QOpenGLBuffer vertices_{QOpenGLBuffer::VertexBuffer};
     QOpenGLVertexArrayObject vertex_array_;

@@ -1,6 +1,7 @@
 #include "codec/decoder.hpp"
 #include "codec/encoder.hpp"
 #include "core/cursor_visibility.hpp"
+#include "core/frame_pacer.hpp"
 #include "core/host_idle.hpp"
 #include "core/mouse_coalescer.hpp"
 #include "core/keycode_map.hpp"
@@ -45,6 +46,79 @@ RawVideoFrame colorFrame(int width, int height) {
         frame.data[i] = static_cast<std::uint8_t>((i % 4 == 3) ? 255 : i / 9 % 239);
     }
     return frame;
+}
+
+TEST(VideoFramePacerPolicy, SteadyStreamHasZeroAddedDelayAndBurstsPaceFreshFrames) {
+    VideoFramePacer pacer(16'667us, 2);
+    const VideoFramePacer::Clock::time_point t0{};
+    auto mk = [](std::int64_t pts) {
+        return RawVideoFrame{pts, 64, 64, PixelFormat::NV12, {}, ColorMatrix::Bt709};
+    };
+
+    // Steady 60 fps stream: immediate zero-delay presentation.
+    auto f0 = pacer.push(mk(0), t0);
+    ASSERT_TRUE(f0.has_value());
+    EXPECT_EQ(f0->pts_us, 0);
+    pacer.markPresented(t0);
+    EXPECT_FALSE(pacer.delayUntilDue(t0).has_value());
+
+    auto f1 = pacer.push(mk(1), t0 + 16ms);
+    ASSERT_TRUE(f1.has_value());
+    EXPECT_EQ(f1->pts_us, 1);
+    pacer.markPresented(t0 + 16ms);
+
+    // WAN burst: 4 frames arrive in 2ms -> keep only the 2 freshest frames and pace across refreshes.
+    EXPECT_FALSE(pacer.push(mk(2), t0 + 17ms).has_value());
+    EXPECT_FALSE(pacer.push(mk(3), t0 + 17'500us).has_value());
+    EXPECT_FALSE(pacer.push(mk(4), t0 + 18ms).has_value());
+    EXPECT_FALSE(pacer.push(mk(5), t0 + 18'500us).has_value());
+    EXPECT_EQ(pacer.pendingCount(), 2U);
+    const auto wait1 = pacer.delayUntilDue(t0 + 18'500us);
+    ASSERT_TRUE(wait1.has_value());
+    EXPECT_GT(wait1->count(), 0);
+    EXPECT_FALSE(pacer.popDue(t0 + 25ms).has_value());
+
+    auto paced1 = pacer.popDue(t0 + 33ms);
+    ASSERT_TRUE(paced1.has_value());
+    EXPECT_EQ(paced1->pts_us, 4);
+    pacer.markPresented(t0 + 33ms);
+    EXPECT_EQ(pacer.pendingCount(), 1U);
+
+    auto paced2 = pacer.popDue(t0 + 50ms);
+    ASSERT_TRUE(paced2.has_value());
+    EXPECT_EQ(paced2->pts_us, 5);
+    pacer.markPresented(t0 + 50ms);
+    EXPECT_EQ(pacer.pendingCount(), 0U);
+    EXPECT_FALSE(pacer.delayUntilDue(t0 + 50ms).has_value());
+}
+
+TEST(VideoFramePacerPolicy, SkippedPresentRetriesTailFrameAndPrefersNewerFrame) {
+    VideoFramePacer pacer(16'667us, 2);
+    const VideoFramePacer::Clock::time_point t0{};
+    auto mk = [](std::int64_t pts) {
+        return RawVideoFrame{pts, 64, 64, PixelFormat::NV12, {}, ColorMatrix::Bt709};
+    };
+
+    ASSERT_TRUE(pacer.push(mk(10), t0).has_value());
+    pacer.markSkipped(t0);
+    EXPECT_TRUE(pacer.retryPending());
+    const auto delay = pacer.delayUntilDue(t0);
+    ASSERT_TRUE(delay.has_value());
+    EXPECT_GE(delay->count(), 4);
+    EXPECT_FALSE(pacer.consumeRetryDue(t0 + 2ms));
+    EXPECT_TRUE(pacer.consumeRetryDue(t0 + 9ms));
+    pacer.markPresented(t0 + 9ms);
+    EXPECT_FALSE(pacer.retryPending());
+
+    // If a newer frame arrives during a skip retry window, prefer the newer frame instead of retrying stale frame.
+    ASSERT_TRUE(pacer.push(mk(11), t0 + 30ms).has_value());
+    pacer.markSkipped(t0 + 30ms);
+    EXPECT_FALSE(pacer.push(mk(12), t0 + 32ms).has_value());
+    EXPECT_FALSE(pacer.retryPending());
+    EXPECT_FALSE(pacer.consumeRetryDue(t0 + 40ms));
+    auto newer = pacer.popDue(t0 + 47ms);
+    ASSERT_TRUE(newer.has_value());
+    EXPECT_EQ(newer->pts_us, 12);
 }
 
 TEST(HostIdlePolicy, NativeMacFramesRespectRefreshCooldownAndRefine) {

@@ -53,6 +53,7 @@ constexpr std::size_t queueLimit = 32 * 1024 * 1024;
 constexpr std::size_t receiveLimit = 32 * 1024 * 1024;
 constexpr std::size_t controlAndBulkLimit = 512 * 1024;
 constexpr std::size_t maxPackets = 32;
+constexpr std::size_t mediaMaxPackets = 4;
 constexpr std::uint8_t bulkOpening = 0;
 constexpr std::uint64_t protocolError = 1;
 
@@ -191,8 +192,9 @@ public:
         auto frame = makeFrame(packet);
         std::unique_lock lock(c.mutex);
         auto& lane = c.lanes[lane_];
+        const auto packetLimit = lane_ == mediaLane ? mediaMaxPackets : maxPackets;
         c.changed.wait(lock, [&] {
-            return !c.writable() || (lane.pending() <= c.watermark(lane_) && hasRoom(lane, frame, maxPackets));
+            return !c.writable() || (lane.pending() <= c.watermark(lane_) && hasRoom(lane, frame, packetLimit));
         });
         if (!c.writable()) throw std::runtime_error("QUIC channel is closed");
         add(lane, std::move(frame));
@@ -207,8 +209,9 @@ public:
         {
             std::lock_guard lock(c.mutex);
             auto& lane = c.lanes[lane_];
+            const auto packetLimit = lane_ == mediaLane ? mediaMaxPackets : maxPackets;
             if (!c.writable() || lane.pending() > c.watermark(lane_) ||
-                !hasRoom(lane, frame, std::min(maxPackets, max_pending))) return false;
+                !hasRoom(lane, frame, std::min(packetLimit, max_pending))) return false;
             add(lane, std::move(frame));
         }
         c.wake();
@@ -750,6 +753,9 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
                     }
                 }
             });
+        } else if (timerArmed) {
+            timerArmed = false;
+            timer.cancel();
         }
     }
 

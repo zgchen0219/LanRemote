@@ -643,7 +643,7 @@ private:
         std::optional<RawVideoFrame> frame;
         try {
             const auto interval = std::chrono::nanoseconds(1'000'000'000 / self.fps_);
-            const auto minGap = interval * 3 / 4;
+            const auto minGap = interval / 2;
             if (self.lastAccepted_ != Clock::time_point{} && now < self.lastAccepted_ + minGap) {
                 ++self.limitedBuffers_;
             } else if (self.format_.size.width != 0) {
