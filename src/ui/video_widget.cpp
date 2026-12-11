@@ -6,10 +6,18 @@
 
 #include "core/file_transfer.hpp"
 #include "ui/file_urls.hpp"
+#include <QColor>
 #include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QFocusEvent>
+#include <QFontMetrics>
+#include <QMimeData>
 #include <QPainter>
 #include <QElapsedTimer>
 #include <QPainterPath>
+#include <QPen>
 #include <QShowEvent>
 #include <QLineF>
 
@@ -35,6 +43,8 @@
 #include <QScreen>
 #include <QSurfaceFormat>
 #include <QWheelEvent>
+#include <QWindow>
+#include <QtGlobal>
 #include <QtMath>
 
 #include <algorithm>
@@ -50,6 +60,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -406,6 +417,11 @@ VideoWidget::VideoWidget(QWidget* parent)
 }
 
 VideoWidget::~VideoWidget() {
+    QObject::disconnect(window_state_changed_);
+#ifdef Q_OS_MACOS
+    QObject::disconnect(screen_changed_);
+    metal_.reset();
+#endif
     if (context()) {
         QObject::disconnect(context(), nullptr, this, nullptr);
         cleanup();
@@ -422,59 +438,84 @@ void VideoWidget::setFrame(RawVideoFrame frame) {
         return;
     }
     if (!isVisible() || (window() && window()->isMinimized())) {
-        pacer_.clear();
-        present_timer_.stop();
-        const bool geometryChanged = !frame_ || frame_->width != frame.width || frame_->height != frame.height;
-        frame_ = std::move(frame);
-        pending_upload_ = true;
-        if (geometryChanged) updateLocalCursor();
+        suspendPresentation();
+        storeFrame(std::move(frame));
         return;
     }
-    pacer_.setRefreshInterval(displayRefreshInterval());
     const auto now = VideoFramePacer::Clock::now();
-    if (auto ready = pacer_.push(std::move(frame), now)) {
+#ifdef Q_OS_MACOS
+    if (native) {
+        ensureMetalSurface();
+        if (metal_ && metal_->usesHardwareVSync()) {
+            pacer_.clear();
+            present_timer_.stop();
+            gl_present_pending_ = false;
+            applyFrame(std::move(frame), now);
+            return;
+        }
+    }
+#endif
+    pacer_.setRefreshInterval(displayRefreshInterval());
+    if (auto ready = pacer_.push(std::move(frame), now, gl_present_pending_)) {
         applyFrame(std::move(*ready), now);
+    } else if (gl_present_pending_) {
+        update();
     }
     schedulePacedPresent(now);
 }
 
-void VideoWidget::applyFrame(RawVideoFrame frame, VideoFramePacer::Clock::time_point now) {
+void VideoWidget::storeFrame(RawVideoFrame frame) {
     const bool geometryChanged = !frame_ || frame_->width != frame.width || frame_->height != frame.height;
     frame_ = std::move(frame);
-    if (drop_hint_ && drop_hint_->isVisible()) positionDropHint();
     pending_upload_ = true;
+    if (drop_hint_ && drop_hint_->isVisible()) positionDropHint();
     if (geometryChanged) updateLocalCursor();
-    if (presentFrame()) {
-        pacer_.markPresented(now);
-    } else if (pending_upload_) {
+}
+
+void VideoWidget::applyFrame(RawVideoFrame frame, VideoFramePacer::Clock::time_point now) {
+    storeFrame(std::move(frame));
+    if (!presentFrame() && pending_upload_) {
         pacer_.markSkipped(now);
+        schedulePacedPresent(now);
     }
+}
+
+void VideoWidget::refreshCurrentFrame() {
+    if (!frame_ || !isVisible() || (window() && window()->isMinimized())) return;
+    if (!presentFrame() && pending_upload_) {
+        const auto now = VideoFramePacer::Clock::now();
+        pacer_.markSkipped(now);
+        schedulePacedPresent(now);
+    }
+}
+
+void VideoWidget::suspendPresentation() {
+    pacer_.clear();
+    present_timer_.stop();
+    gl_present_pending_ = false;
 #ifdef Q_OS_MACOS
-    if (geometryChanged && metal_ && isVisible() && !(window() && window()->isMinimized())) {
-        update();
-    }
+    if (metal_) metal_->hide();
+    metal_presenting_ = false;
 #endif
 }
 
 void VideoWidget::drainPacedFrames() {
-    if (!isVisible() || (window() && window()->isMinimized())) {
-        return;
-    }
+    if (!isVisible() || (window() && window()->isMinimized()) || gl_present_pending_) return;
     pacer_.setRefreshInterval(displayRefreshInterval());
     const auto now = VideoFramePacer::Clock::now();
     if (auto next = pacer_.popDue(now)) {
         applyFrame(std::move(*next), now);
     } else if (pacer_.consumeRetryDue(now) && frame_ && pending_upload_) {
-        if (presentFrame()) {
-            pacer_.markPresented(now);
-        } else if (pending_upload_) {
-            pacer_.markSkipped(now);
-        }
+        refreshCurrentFrame();
     }
-    schedulePacedPresent(now);
+    schedulePacedPresent(VideoFramePacer::Clock::now());
 }
 
 void VideoWidget::schedulePacedPresent(VideoFramePacer::Clock::time_point now) {
+    if (gl_present_pending_) {
+        present_timer_.stop();
+        return;
+    }
     const auto delay = pacer_.delayUntilDue(now);
     if (!delay) {
         present_timer_.stop();
@@ -493,41 +534,59 @@ std::chrono::microseconds VideoWidget::displayRefreshInterval() const {
     return std::chrono::microseconds(static_cast<std::int64_t>(std::llround(1'000'000.0 / clampedHz)));
 }
 
+#ifdef Q_OS_MACOS
+void VideoWidget::ensureMetalSurface() {
+    if (metal_ || metalFailed_ || QGuiApplication::platformName() != QStringLiteral("cocoa") ||
+        qgetenv("LANREMOTE_DISABLE_METAL") == "1" || qgetenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY") == "1") return;
+    auto surface = std::make_unique<MetalVideoSurface>(*this, [this] {
+        metal_.reset();
+        metalFailed_ = true;
+        refreshCurrentFrame();
+    });
+    if (surface->isValid()) {
+        metal_ = std::move(surface);
+        if (drop_hint_ && drop_hint_->isVisible()) raiseDropHint();
+    } else {
+        metalFailed_ = true;
+    }
+}
+#endif
+
 bool VideoWidget::presentFrame() {
     if (!frame_ || !isVisible() || (window() && window()->isMinimized())) return false;
 #ifdef Q_OS_MACOS
     if (frame_->macos_pixel_buffer) {
-        bool createdMetal = false;
-        if (!metal_ && !metalFailed_ && QGuiApplication::platformName() == QStringLiteral("cocoa") &&
-            qgetenv("LANREMOTE_DISABLE_METAL") != "1" && qgetenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY") != "1") {
-            auto surface = std::make_unique<MetalVideoSurface>(*this);
-            if (surface->isValid()) {
-                metal_ = std::move(surface);
-                createdMetal = true;
-                if (drop_hint_ && drop_hint_->isVisible()) raiseDropHint();
-            } else {
-                metalFailed_ = true;
-            }
-        }
+        ensureMetalSurface();
         if (metal_) {
-            const auto result = metal_->draw(*frame_, videoRect());
-            if (result == MetalDrawResult::Presented) {
+            const auto result = metal_->submit(*frame_, videoRect());
+            if (result == MetalDrawResult::Submitted) {
                 pending_upload_ = false;
-                if (createdMetal) update();
+                if (metal_->usesHardwareVSync()) {
+                    pacer_.clear();
+                    present_timer_.stop();
+                } else {
+                    pacer_.markPresented(VideoFramePacer::Clock::now());
+                }
+                if (!std::exchange(metal_presenting_, true)) update();
                 return true;
             }
-            if (result == MetalDrawResult::Skipped) {
-                return false;
-            }
+            // A zero-sized surface becomes drawable on the next resize/show.
+            if (result == MetalDrawResult::Skipped) return metal_->usesHardwareVSync();
             metal_.reset();
             metalFailed_ = true;
         }
-        if (!macos::copyNv12(static_cast<CVPixelBufferRef>(frame_->macos_pixel_buffer.get()), *frame_, fallbackBuffers_)) return false;
+        if (!macos::copyNv12(static_cast<CVPixelBufferRef>(frame_->macos_pixel_buffer.get()), *frame_, fallbackBuffers_)) {
+            // Retrying a malformed buffer would keep the software timer active.
+            pending_upload_ = false;
+            return false;
+        }
         pending_upload_ = true;
     } else if (metal_) {
         metal_->hide();
     }
+    metal_presenting_ = false;
 #endif
+    gl_present_pending_ = true;
     update();
     return true;
 }
@@ -579,11 +638,7 @@ void VideoWidget::setDisplay(std::uint32_t id) {
         cancelReverseProbe();
         releaseInput();
         display_id_ = id;
-        pacer_.clear();
-        present_timer_.stop();
-#ifdef Q_OS_MACOS
-        if (metal_) metal_->hide();
-#endif
+        suspendPresentation();
         frame_.reset();
         pending_upload_ = false;
         updateLocalCursor();
@@ -861,6 +916,7 @@ void VideoWidget::cleanup() {
     for (auto& pbo : pbos_) {
         pbo.destroy();
     }
+    pbo_sizes_.fill(0);
     next_pbo_ = 0;
     vertices_.destroy();
     vertex_array_.destroy();
@@ -877,13 +933,18 @@ void VideoWidget::uploadFrame() {
                         texture_format_ != frame.format;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     auto& pbo = pbos_[next_pbo_];
+    auto& capacity = pbo_sizes_[next_pbo_];
+    if (!pbo.isCreated()) capacity = 0;
     next_pbo_ = (next_pbo_ + 1) % pbos_.size();
     bool staged = false;
     if (frame.data.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
         (pbo.isCreated() || pbo.create()) && pbo.bind()) {
         const auto bytes = static_cast<int>(frame.data.size());
-        pbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
-        pbo.allocate(bytes);
+        if (capacity != bytes) {
+            pbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
+            pbo.allocate(bytes);
+            capacity = bytes;
+        }
         if (auto* mapped = pbo.mapRange(0, bytes, QOpenGLBuffer::RangeWrite | QOpenGLBuffer::RangeInvalidateBuffer)) {
             std::memcpy(mapped, frame.data.data(), frame.data.size());
             staged = pbo.unmap();
@@ -934,20 +995,6 @@ void VideoWidget::paintGL() {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!program_ || !frame_ || frame_->data.empty() || !isVisible() || (window() && window()->isMinimized())) {
-#ifdef Q_OS_MACOS
-        if (frame_ && frame_->macos_pixel_buffer && pending_upload_ && isVisible() &&
-            !(window() && window()->isMinimized())) {
-            QMetaObject::invokeMethod(this, [this] {
-                const auto now = VideoFramePacer::Clock::now();
-                if (presentFrame()) {
-                    pacer_.markPresented(now);
-                } else if (pending_upload_) {
-                    pacer_.markSkipped(now);
-                    schedulePacedPresent(now);
-                }
-            }, Qt::QueuedConnection);
-        }
-#endif
         return;
     }
     if (pending_upload_) {
@@ -986,6 +1033,11 @@ void VideoWidget::paintGL() {
     program_->setUniformValue("bt709", bt709);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     program_->release();
+    if (std::exchange(gl_present_pending_, false)) {
+        const auto now = VideoFramePacer::Clock::now();
+        pacer_.markPresented(now);
+        schedulePacedPresent(now);
+    }
 }
 
 bool VideoWidget::dispatchMouse(MouseEventKind kind, MouseButton button, QPointF point,
@@ -1226,16 +1278,9 @@ void VideoWidget::leaveEvent(QEvent* event) {
 
 void VideoWidget::resizeEvent(QResizeEvent* event) {
     QOpenGLWidget::resizeEvent(event);
-    if (frame_ && frame_->macos_pixel_buffer) {
-        const auto now = VideoFramePacer::Clock::now();
-        if (presentFrame()) {
-            pacer_.markPresented(now);
-        } else {
-            pending_upload_ = true;
-            pacer_.markSkipped(now);
-            schedulePacedPresent(now);
-        }
-    }
+#ifdef Q_OS_MACOS
+    if (frame_ && frame_->macos_pixel_buffer) refreshCurrentFrame();
+#endif
     positionDropHint();
     if (cursor_position_) {
         cursor_position_ = mapFromGlobal(QCursor::pos());
@@ -1245,23 +1290,28 @@ void VideoWidget::resizeEvent(QResizeEvent* event) {
 
 void VideoWidget::showEvent(QShowEvent* event) {
     QOpenGLWidget::showEvent(event);
-    if (pending_upload_ || (frame_ && frame_->macos_pixel_buffer)) {
-        const auto now = VideoFramePacer::Clock::now();
-        if (presentFrame()) {
-            pacer_.markPresented(now);
-        } else if (pending_upload_) {
-            pacer_.markSkipped(now);
-            schedulePacedPresent(now);
-        }
+    QObject::disconnect(window_state_changed_);
+    if (auto* handle = window()->windowHandle()) {
+        window_state_changed_ = connect(handle, &QWindow::windowStateChanged, this, [this](Qt::WindowState state) {
+            if (state == Qt::WindowMinimized) suspendPresentation();
+            else refreshCurrentFrame();
+        });
+#ifdef Q_OS_MACOS
+        QObject::disconnect(screen_changed_);
+        screen_changed_ = connect(handle, &QWindow::screenChanged, this, [this](QScreen*) {
+            if (metal_) metal_->updateDisplayScreen();
+            refreshCurrentFrame();
+        });
+#endif
     }
+#ifdef Q_OS_MACOS
+    if (metal_) metal_->updateDisplayScreen();
+#endif
+    refreshCurrentFrame();
 }
 
 void VideoWidget::hideEvent(QHideEvent* event) {
-    pacer_.clear();
-    present_timer_.stop();
-#ifdef Q_OS_MACOS
-    if (metal_) metal_->hide();
-#endif
+    suspendPresentation();
     cancelReverseProbe();
     clearDrag(true);
     cursor_position_.reset();

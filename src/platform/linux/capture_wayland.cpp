@@ -497,7 +497,7 @@ private:
                                 ((self.useGpu_ && modifier) ? (1 << SPA_DATA_DmaBuf) : 0);
         spa_pod_frame bufferFrame{};
         if (spa_pod_builder_push_object(&builder, &bufferFrame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers) < 0 ||
-            spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+            spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 3, 8),
                                 SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(memoryTypes), 0) < 0) {
             pw_stream_set_error(self.stream_, -EINVAL, "%s", "Cannot construct PipeWire buffer format");
             return;

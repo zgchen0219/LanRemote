@@ -2,26 +2,29 @@
 
 #include "core/types.hpp"
 #include <QRectF>
+#include <functional>
 #include <memory>
 
 class QWidget;
 
 namespace lanremote {
 
-enum class MetalDrawResult { Presented, Skipped, Failed };
+enum class MetalDrawResult { Submitted, Skipped, Failed };
 
 class MetalVideoSurface {
 public:
-    explicit MetalVideoSurface(QWidget& host);
+    MetalVideoSurface(QWidget& host, std::function<void()> onFailure);
     ~MetalVideoSurface();
     bool isValid() const noexcept;
-    MetalDrawResult draw(const RawVideoFrame& frame, const QRectF& videoRect);
+    bool usesHardwareVSync() const noexcept;
+    MetalDrawResult submit(const RawVideoFrame& frame, const QRectF& videoRect);
+    void updateDisplayScreen();
     void hide();
     void raiseOverlay(QWidget& overlay);
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace lanremote

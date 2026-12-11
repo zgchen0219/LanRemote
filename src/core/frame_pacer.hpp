@@ -21,18 +21,25 @@ public:
           max_buffered_(std::max<std::size_t>(1, max_buffered)) {}
 
     void setRefreshInterval(std::chrono::microseconds refresh_interval) noexcept {
-        refresh_interval_ = clampRefresh(refresh_interval);
+        const auto interval = clampRefresh(refresh_interval);
+        if (interval != refresh_interval_) {
+            refresh_interval_ = interval;
+            next_due_.reset();
+        }
     }
 
     std::chrono::microseconds refreshInterval() const noexcept { return refresh_interval_; }
 
-    std::optional<RawVideoFrame> push(RawVideoFrame frame, Clock::time_point now) {
-        if (queue_.empty() && !retry_pending_ &&
+    std::optional<RawVideoFrame> push(RawVideoFrame frame, Clock::time_point now,
+                                      bool presentation_pending = false) {
+        if (!presentation_pending && queue_.empty() && !retry_pending_ &&
             (!last_presented_ || now >= *last_presented_ + minDirectGap())) {
+            next_due_.reset();
             return frame;
         }
         retry_pending_ = false;
-        while (queue_.size() >= max_buffered_) {
+        const auto capacity = presentation_pending ? std::size_t{1} : max_buffered_;
+        while (queue_.size() >= capacity) {
             queue_.pop_front();
         }
         queue_.push_back(std::move(frame));
@@ -59,6 +66,10 @@ public:
         if (now + std::chrono::milliseconds(1) < dueTime(now)) {
             return std::nullopt;
         }
+        const auto anchor = scheduledDue(now);
+        // Keep the next tick even if this pop empties the queue. The next
+        // arriving frame can still belong to the same paced run.
+        next_due_ = (now > anchor + refresh_interval_ * 3 / 2 ? now : anchor) + refresh_interval_;
         auto frame = std::move(queue_.front());
         queue_.pop_front();
         retry_pending_ = false;
@@ -93,6 +104,7 @@ public:
     void clear() noexcept {
         queue_.clear();
         last_presented_.reset();
+        next_due_.reset();
         retry_after_.reset();
         retry_pending_ = false;
     }
@@ -113,19 +125,24 @@ private:
         return std::max(std::chrono::microseconds{4'000}, refresh_interval_ / 2);
     }
 
+    Clock::time_point scheduledDue(Clock::time_point now) const noexcept {
+        return next_due_.value_or(last_presented_ ? *last_presented_ + refresh_interval_ : now);
+    }
+
     Clock::time_point dueTime(Clock::time_point now) const noexcept {
         if (retry_pending_ && retry_after_) {
             return *retry_after_;
         }
-        auto due = last_presented_ ? (*last_presented_ + refresh_interval_) : now;
+        const auto due = scheduledDue(now);
         if (retry_after_ && *retry_after_ > due) {
-            due = *retry_after_;
+            return *retry_after_;
         }
         return due;
     }
 
     std::chrono::microseconds refresh_interval_;
     std::size_t max_buffered_;
+    std::optional<Clock::time_point> next_due_;
     std::deque<RawVideoFrame> queue_;
     std::optional<Clock::time_point> last_presented_;
     std::optional<Clock::time_point> retry_after_;

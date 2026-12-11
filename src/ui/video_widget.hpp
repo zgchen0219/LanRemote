@@ -8,11 +8,14 @@
 #include <QTimer>
 #include "core/protocol.hpp"
 
+#include <QMetaObject>
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions>
 #include <QOpenGLVertexArrayObject>
 #include <QOpenGLWidget>
+#include <QPointF>
 #include <QRectF>
+#include <QString>
 
 #include <array>
 #include <chrono>
@@ -97,15 +100,21 @@ protected:
 
 private:
     bool presentFrame();
+    void storeFrame(RawVideoFrame frame);
+    void refreshCurrentFrame();
+    void suspendPresentation();
     void applyFrame(RawVideoFrame frame, VideoFramePacer::Clock::time_point now);
     void drainPacedFrames();
     void schedulePacedPresent(VideoFramePacer::Clock::time_point now);
     std::chrono::microseconds displayRefreshInterval() const;
     void raiseDropHint();
 #ifdef Q_OS_MACOS
+    void ensureMetalSurface();
     std::unique_ptr<MetalVideoSurface> metal_;
     FrameBufferPool fallbackBuffers_;
     bool metalFailed_{};
+    bool metal_presenting_{};
+    QMetaObject::Connection screen_changed_;
 #endif
     QRectF videoRect() const;
     void updateLocalCursor(bool shapeChanged = false);
@@ -126,17 +135,20 @@ private:
     std::optional<RawVideoFrame> frame_;
     VideoFramePacer pacer_;
     QTimer present_timer_;
+    QMetaObject::Connection window_state_changed_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
     QOpenGLBuffer vertices_{QOpenGLBuffer::VertexBuffer};
     QOpenGLVertexArrayObject vertex_array_;
     std::array<QOpenGLBuffer, 2> pbos_{QOpenGLBuffer(QOpenGLBuffer::PixelUnpackBuffer),
                                       QOpenGLBuffer(QOpenGLBuffer::PixelUnpackBuffer)};
+    std::array<int, 2> pbo_sizes_{0, 0};
     std::size_t next_pbo_{};
     std::array<GLuint, 3> textures_{};
     int texture_width_{};
     int texture_height_{};
     PixelFormat texture_format_{};
     bool pending_upload_{};
+    bool gl_present_pending_{false};
     bool gl_ready_{};
     bool nearest_luma_{};
     std::uint32_t display_id_{};

@@ -22,6 +22,7 @@ extern "C" {
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -75,6 +76,10 @@ struct PipelineBuffer {
 } // namespace
 
 struct VaapiDmabuf::Impl {
+    const bool fastScaling = [] {
+        const char* mode = std::getenv("LANREMOTE_VAAPI_SCALING");
+        return mode && std::string_view(mode) == "fast";
+    }();
     ffmpeg::Buffer device;
     ffmpeg::Buffer frames;
     VADisplay display{};
@@ -104,7 +109,6 @@ struct VaapiDmabuf::Impl {
             }
             std::ranges::sort(nodes);
         }
-        fs::path selectedNode;
         for (const auto& node : nodes) {
             const int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
             if (fd < 0) continue;
@@ -138,7 +142,6 @@ struct VaapiDmabuf::Impl {
             if (encodesH264 || !device) {
                 device = std::move(candidate);
                 display = candidateDisplay;
-                selectedNode = node;
             }
             if (encodesH264) break;
         }
@@ -147,7 +150,7 @@ struct VaapiDmabuf::Impl {
         }
         checkVa(vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, nullptr, 0, &config),
                 "Create VAAPI VPP configuration");
-        spdlog::info("Wayland VAAPI DMA-BUF device: {}", selectedNode.string());
+        spdlog::info("Wayland VAAPI DMA-BUF VPP scaling={}", fastScaling ? "fast" : "default(vebox)");
     }
 
     void configure(int w, int h) {
@@ -228,9 +231,9 @@ RawVideoFrame VaapiDmabuf::convert(int fd, unsigned offset, unsigned pitch, std:
     params.output_color_standard = VAProcColorStandardBT709;
     params.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
     params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
-#ifdef VA_FILTER_SCALING_FAST
-    params.filter_flags = VA_FILTER_SCALING_FAST;
-#endif
+    // On Intel iHD, FAST sends 4K-to-2K BGRA-to-NV12 through RCS, competing
+    // with Mutter. Default scaling used VEBOX/SFC with 0.00 ms RCS in profiling.
+    params.filter_flags = impl_->fastScaling ? VA_FILTER_SCALING_FAST : 0;
     PipelineBuffer pipeline{display};
     checkVa(vaCreateBuffer(display, impl_->context, VAProcPipelineParameterBufferType,
                            sizeof(params), 1, &params, &pipeline.id), "Build VAAPI VPP parameters");

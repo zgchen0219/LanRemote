@@ -3,6 +3,9 @@
 #include "core/types.hpp"
 #include "core/wayland_support.hpp"
 
+#include <cstdint>
+#include <memory>
+
 namespace lanremote::wayland {
 
 class VaapiDmabuf {

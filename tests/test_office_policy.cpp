@@ -11,6 +11,7 @@
 #include "net/transport.hpp"
 #include "net/trust_store.hpp"
 #include "platform/interfaces.hpp"
+#include "ui/video_mailbox.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -119,6 +120,122 @@ TEST(VideoFramePacerPolicy, SkippedPresentRetriesTailFrameAndPrefersNewerFrame) 
     auto newer = pacer.popDue(t0 + 47ms);
     ASSERT_TRUE(newer.has_value());
     EXPECT_EQ(newer->pts_us, 12);
+}
+
+TEST(VideoFramePacerPolicy, AnchoredPacingEliminatesTimerJitterDrift) {
+    constexpr auto refresh = 16'667us;
+    constexpr auto jitter = 2'500us;
+    const VideoFramePacer::Clock::time_point start{};
+    VideoFramePacer pacer(refresh, 2);
+    auto make = [](std::int64_t pts) {
+        return RawVideoFrame{pts, 64, 64, PixelFormat::NV12, {}, ColorMatrix::Bt709};
+    };
+    ASSERT_TRUE(pacer.push(make(0), start));
+    pacer.markPresented(start);
+
+    const auto firstPresented = start + refresh + jitter;
+    auto presented = start;
+    for (int frame = 1; frame <= 60; ++frame) {
+        SCOPED_TRACE(frame);
+        const auto due = start + frame * refresh;
+        const auto arrival = due - refresh + 5ms;
+        EXPECT_FALSE(pacer.push(make(frame), arrival));
+        EXPECT_FALSE(pacer.popDue(due - 1'001us));
+        presented = due + jitter;
+        const auto next = pacer.popDue(presented);
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next->pts_us, frame);
+        pacer.markPresented(presented);
+        EXPECT_EQ(pacer.pendingCount(), 0u);
+    }
+    const auto elapsed = presented - start;
+    EXPECT_GE(elapsed, 1s);
+    EXPECT_LT(elapsed - 1s, 3ms);
+    EXPECT_NEAR(59.0 / std::chrono::duration<double>(presented - firstPresented).count(), 60.0, 0.01);
+
+    EXPECT_FALSE(pacer.push(make(61), presented + 1ms));
+    EXPECT_FALSE(pacer.push(make(62), presented + 2ms));
+    const auto resumed = presented + 200ms;
+    const auto first = pacer.popDue(resumed);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->pts_us, 61);
+    pacer.markPresented(resumed);
+    EXPECT_FALSE(pacer.popDue(resumed));
+    EXPECT_FALSE(pacer.popDue(resumed + refresh - 1'001us));
+    const auto second = pacer.popDue(resumed + refresh);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->pts_us, 62);
+}
+
+TEST(VideoFramePacerPolicy, PendingPaintCoalescesToNewestAndKeepsTail) {
+    const VideoFramePacer::Clock::time_point start{};
+    VideoFramePacer pacer;
+    auto make = [](std::int64_t pts) {
+        return RawVideoFrame{pts, 64, 64, PixelFormat::NV12, {}};
+    };
+    ASSERT_TRUE(pacer.push(make(0), start));
+    EXPECT_FALSE(pacer.push(make(1), start + 17ms, true));
+    EXPECT_FALSE(pacer.push(make(2), start + 34ms, true));
+    EXPECT_EQ(pacer.pendingCount(), 1u);
+    pacer.markPresented(start + 35ms);
+    EXPECT_FALSE(pacer.popDue(start + 50ms));
+    const auto tail = pacer.popDue(start + 52ms);
+    ASSERT_TRUE(tail);
+    EXPECT_EQ(tail->pts_us, 2);
+}
+
+TEST(VideoFramePacerPolicy, ExistingSteadyAndSkipTestsPass) {
+    const VideoFramePacer::Clock::time_point start{};
+    VideoFramePacer pacer(16'667us);
+    auto make = [](std::int64_t pts) {
+        return RawVideoFrame{pts, 64, 64, PixelFormat::NV12, {}};
+    };
+    ASSERT_TRUE(pacer.push(make(0), start));
+    pacer.markPresented(start);
+    ASSERT_TRUE(pacer.push(make(1), start + 17ms));
+    pacer.markSkipped(start + 17ms);
+    EXPECT_FALSE(pacer.push(make(2), start + 19ms));
+    EXPECT_FALSE(pacer.consumeRetryDue(start + 26ms));
+    const auto replacement = pacer.popDue(start + 26ms);
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(replacement->pts_us, 2);
+    pacer.markPresented(start + 26ms);
+    EXPECT_TRUE(pacer.push(make(3), start + 43ms));
+}
+
+TEST(VideoMailboxPolicy, KeepsNewestFrameDuringBackpressureAndStopsAtIdle) {
+    VideoMailbox<int> mailbox;
+    const VideoMailbox<int>::Clock::time_point start{};
+    mailbox.submit(0, start);
+    for (int frame = 1; frame <= 100; ++frame) {
+        EXPECT_EQ(mailbox.submit(frame, start + 1ms), frame - 1);
+    }
+    EXPECT_FALSE(mailbox.take(false));
+    EXPECT_TRUE(mailbox.hasPending());
+    EXPECT_FALSE(mailbox.idle(start + 500ms));
+    EXPECT_TRUE(mailbox.idle(start + 501ms));
+    EXPECT_EQ(mailbox.take(true), 100);
+    EXPECT_FALSE(mailbox.take(true));
+}
+
+TEST(VideoMailboxPolicy, ClearInvalidatesInFlightRetryAcrossRepeatedLifecycles) {
+    const VideoMailbox<int>::Clock::time_point start{};
+    for (int run = 0; run < 100; ++run) {
+        VideoMailbox<int> mailbox;
+        const auto generation = mailbox.generation();
+        mailbox.submit(1, start);
+        ASSERT_EQ(mailbox.take(true), 1);
+        mailbox.submit(2, start);
+        mailbox.restore(1, generation);
+        EXPECT_EQ(mailbox.clear(), 2);
+        mailbox.restore(1, generation);
+        EXPECT_FALSE(mailbox.hasPending());
+        EXPECT_FALSE(mailbox.idle(start + 500ms));
+        mailbox.submit(3, start + 501ms);
+        ASSERT_EQ(mailbox.take(true), 3);
+        mailbox.restore(3, mailbox.generation());
+        EXPECT_EQ(mailbox.take(true), 3);
+    }
 }
 
 TEST(HostIdlePolicy, NativeMacFramesRespectRefreshCooldownAndRefine) {

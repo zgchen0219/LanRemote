@@ -1,13 +1,23 @@
 #include "ui/metal_video_surface_macos.hpp"
 #include "platform/macos/pixel_buffer.hpp"
+#include "ui/video_mailbox.hpp"
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
+#import <dispatch/dispatch.h>
 #include <QWidget>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
 
 @interface LRMetalVideoView : NSView
 @end
@@ -51,16 +61,38 @@ fragment float4 fragmentMain(Vertex v [[stage_in]], texture2d<float> luma [[text
 )MSL";
 }
 
-struct MetalVideoSurface::Impl {
-    std::shared_ptr<std::atomic_bool> failed = std::make_shared<std::atomic_bool>(false);
+struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
+    struct PendingFrame {
+        RawVideoFrame frame;
+        CGSize drawableSize;
+    };
+
+    using Clock = VideoMailbox<PendingFrame>::Clock;
+
     QWidget& host;
+    std::function<void()> onFailure;
     LRMetalVideoView* view{};
     CAMetalLayer* layer{};
     id<MTLCommandQueue> queue{};
     id<MTLRenderPipelineState> pipeline{};
     CVMetalTextureCacheRef cache{};
+    dispatch_queue_t renderQueue = dispatch_queue_create("lanremote.metal-present", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t inFlight = dispatch_semaphore_create(2);
 
-    explicit Impl(QWidget& widget) : host(widget) {
+    std::mutex mailboxMutex;
+    VideoMailbox<PendingFrame> mailbox;
+    std::atomic_bool renderQueued{false};
+    std::atomic_bool idleStopQueued{false};
+    std::atomic_bool linkRunning{false};
+    std::atomic_bool stopping{false};
+    std::atomic_bool failed{false};
+
+    // AppKit and display-link lifecycle are controlled on the main thread.
+    CVDisplayLinkRef displayLink{};
+    CGDirectDisplayID displayId{};
+    bool displayReady{};
+
+    Impl(QWidget& widget, std::function<void()> failure) : host(widget), onFailure(std::move(failure)) {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return;
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:shader] options:nil error:nil];
@@ -83,94 +115,322 @@ struct MetalVideoSurface::Impl {
         layer.framebufferOnly = YES;
         layer.maximumDrawableCount = 3;
         layer.displaySyncEnabled = YES;
-        layer.allowsNextDrawableTimeout = NO;
+        layer.allowsNextDrawableTimeout = YES;
         view.layer = layer;
         view.wantsLayer = YES;
         [parent addSubview:view positioned:NSWindowBelow relativeTo:nil];
     }
 
-    ~Impl() {
-        [view removeFromSuperview];
-        if (cache) {
-            CVMetalTextureCacheFlush(cache, 0);
-            CFRelease(cache);
+    // Use CVDisplayLink for the macOS 12.3 deployment floor. The SDK
+    // deprecates this API in favor of view display links introduced in macOS 14.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    void setDisplay(CGDirectDisplayID id) {
+        if (displayReady && id == displayId) return;
+        stopLink();
+        displayId = id;
+        if (!displayLink && CVDisplayLinkCreateWithActiveCGDisplays(&displayLink) == kCVReturnSuccess) {
+            if (CVDisplayLinkSetOutputCallback(displayLink, displayTick, this) != kCVReturnSuccess) {
+                CVDisplayLinkRelease(displayLink);
+                displayLink = nullptr;
+            }
         }
+        displayReady = displayLink && id != kCGNullDirectDisplay &&
+                       CVDisplayLinkSetCurrentCGDisplay(displayLink, id) == kCVReturnSuccess;
+        bool pending{};
+        {
+            const std::lock_guard lock(mailboxMutex);
+            pending = mailbox.hasPending();
+        }
+        if (pending && view && !view.hidden && !stopping.load() && !failed.load()) {
+            startOrRender();
+        }
+    }
+
+    void stopLink() {
+        if (linkRunning.exchange(false)) CVDisplayLinkStop(displayLink);
+    }
+
+    void startOrRender() {
+        if (linkRunning.load()) return;
+        if (displayReady) {
+            linkRunning.store(true);
+            if (CVDisplayLinkStart(displayLink) != kCVReturnSuccess) {
+                linkRunning.store(false);
+                displayReady = false;
+            }
+        }
+        scheduleRender();
+    }
+
+    void shutdown() {
+        stopping.store(true);
+        clearMailbox();
+        stopLink();
+        if (displayLink) {
+            CVDisplayLinkRelease(displayLink);
+            displayLink = nullptr;
+        }
+        if (view) view.hidden = YES;
+
+        // A drawable acquisition can still be in progress. Drain away from
+        // the UI thread, then finish AppKit teardown on the main queue.
+        const auto self = shared_from_this();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            dispatch_sync(self->renderQueue, ^{
+                if (self->cache) {
+                    CVMetalTextureCacheFlush(self->cache, 0);
+                    CFRelease(self->cache);
+                    self->cache = nullptr;
+                }
+            });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self->view removeFromSuperview];
+            });
+        });
+    }
+#pragma clang diagnostic pop
+
+    void clearMailbox() {
+        std::optional<PendingFrame> discarded;
+        {
+            const std::lock_guard lock(mailboxMutex);
+            discarded = mailbox.clear();
+        }
+    }
+
+    void hide() {
+        clearMailbox();
+        stopLink();
+        if (!view || view.hidden) return;
+        view.hidden = YES;
+        const auto self = shared_from_this();
+        dispatch_async(renderQueue, ^{
+            if (self->cache) CVMetalTextureCacheFlush(self->cache, 0);
+        });
+    }
+
+    static CVReturn displayTick(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*,
+                                CVOptionFlags, CVOptionFlags*, void* context) {
+        auto& self = *static_cast<Impl*>(context);
+        if (!self.linkRunning.load()) return kCVReturnSuccess;
+        bool idle;
+        bool pending;
+        {
+            const std::lock_guard lock(self.mailboxMutex);
+            idle = self.mailbox.idle(Clock::now());
+            pending = self.mailbox.hasPending();
+        }
+        if (idle) {
+            if (!self.idleStopQueued.exchange(true)) {
+                const auto weak = self.weak_from_this();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (const auto state = weak.lock()) {
+                        state->idleStopQueued.store(false);
+                        bool stillIdle;
+                        {
+                            const std::lock_guard lock(state->mailboxMutex);
+                            stillIdle = state->mailbox.idle(Clock::now());
+                        }
+                        if (stillIdle) {
+                            state->stopLink();
+                            state->scheduleRender();
+                        }
+                    }
+                });
+            }
+        } else if (pending) {
+            self.scheduleRender();
+        }
+        return kCVReturnSuccess;
+    }
+
+    void scheduleRender(bool retryDrawable = false) {
+        if (stopping.load() || failed.load() || renderQueued.load()) return;
+        {
+            const std::lock_guard lock(mailboxMutex);
+            if (!mailbox.hasPending()) return;
+        }
+        if (renderQueued.exchange(true)) return;
+        const auto self = shared_from_this();
+        const auto render = ^{
+            @autoreleasepool {
+                self->renderQueued.store(false);
+                self->renderPendingOnQueue();
+            }
+        };
+        if (retryDrawable) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), renderQueue, render);
+        } else {
+            dispatch_async(renderQueue, render);
+        }
+    }
+
+    void fail() {
+        if (failed.exchange(true)) return;
+        const auto weak = weak_from_this();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (const auto self = weak.lock(); self && !self->stopping.load()) {
+                self->hide();
+                self->onFailure();
+            }
+        });
+    }
+
+    void renderPendingOnQueue() {
+        if (stopping.load() || failed.load()) return;
+        if (dispatch_semaphore_wait(inFlight, DISPATCH_TIME_NOW) != 0) return;
+        std::optional<PendingFrame> pending;
+        std::uint64_t generation{};
+        {
+            const std::lock_guard lock(mailboxMutex);
+            pending = mailbox.take(true);
+            generation = mailbox.generation();
+        }
+        if (!pending || stopping.load()) {
+            dispatch_semaphore_signal(inFlight);
+            return;
+        }
+
+        auto drawable = [layer nextDrawable];
+        if (!drawable) {
+            bool idleNow{};
+            {
+                const std::lock_guard lock(mailboxMutex);
+                idleNow = mailbox.idle(Clock::now());
+                mailbox.restore(std::move(*pending), generation);
+            }
+            dispatch_semaphore_signal(inFlight);
+            // A nil drawable can occur transiently during Space switches, occlusion, or display sleep;
+            // keep Metal active instead of permanently degrading to OpenGL.
+            if (!idleNow && !linkRunning.load()) scheduleRender(true);
+            return;
+        }
+        {
+            const std::lock_guard lock(mailboxMutex);
+            if (generation != mailbox.generation()) {
+                dispatch_semaphore_signal(inFlight);
+                return;
+            }
+        }
+        if (!encode(*pending, drawable)) {
+            dispatch_semaphore_signal(inFlight);
+            fail();
+        }
+    }
+
+    bool encode(const PendingFrame& pending, id<CAMetalDrawable> drawable) {
+        const auto& frame = pending.frame;
+        const auto pb = static_cast<CVPixelBufferRef>(frame.macos_pixel_buffer.get());
+        const auto size = pending.drawableSize;
+        CVMetalTextureCacheFlush(cache, 0);
+        CVMetalTextureRef y{}, uv{};
+        const auto map = [&](unsigned plane, MTLPixelFormat format, CVMetalTextureRef* texture) {
+            return CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, pb, nullptr, format,
+                CVPixelBufferGetWidthOfPlane(pb, plane), CVPixelBufferGetHeightOfPlane(pb, plane), plane, texture);
+        };
+        if (map(0, MTLPixelFormatR8Unorm, &y) || map(1, MTLPixelFormatRG8Unorm, &uv)) {
+            if (y) CFRelease(y);
+            if (uv) CFRelease(uv);
+            return false;
+        }
+        auto command = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = drawable.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
+            CFRelease(y);
+            CFRelease(uv);
+            return false;
+        }
+        const bool bt709 = frame.color_matrix == ColorMatrix::Bt709 ||
+            (frame.color_matrix == ColorMatrix::Unknown && (frame.width >= 1280 || frame.height >= 720));
+        unsigned flags = (size.width == frame.width && size.height == frame.height ? 1 : 0) |
+            (bt709 ? 2 : 0) |
+            (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 4 : 0);
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
+        [encoder setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
+        [encoder setFragmentBytes:&flags length:sizeof(flags) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+        __block auto owner = frame.macos_pixel_buffer;
+        const auto permit = inFlight;
+        const auto weak = weak_from_this();
+        [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            CFRelease(y);
+            CFRelease(uv);
+            owner.reset();
+            dispatch_semaphore_signal(permit);
+            if (const auto self = weak.lock()) {
+                if (completed.status == MTLCommandBufferStatusError) self->fail();
+                else if (!self->linkRunning.load()) self->scheduleRender();
+            }
+        }];
+        [command presentDrawable:drawable];
+        [command commit];
+        return true;
     }
 };
 
-MetalVideoSurface::MetalVideoSurface(QWidget& host) : impl_(std::make_unique<Impl>(host)) {}
-MetalVideoSurface::~MetalVideoSurface() = default;
-
-bool MetalVideoSurface::isValid() const noexcept {
-    return impl_->view != nil && impl_->view.superview != nil && !impl_->failed->load();
+MetalVideoSurface::MetalVideoSurface(QWidget& host, std::function<void()> onFailure)
+    : impl_(std::make_shared<Impl>(host, std::move(onFailure))) {
+    if (isValid()) updateDisplayScreen();
 }
 
-MetalDrawResult MetalVideoSurface::draw(const RawVideoFrame& frame, const QRectF& rect) {
-    auto& s = *impl_;
-    if (!s.view || !s.view.superview || s.failed->load()) return MetalDrawResult::Failed;
+MetalVideoSurface::~MetalVideoSurface() { impl_->shutdown(); }
+
+bool MetalVideoSurface::isValid() const noexcept {
+    return impl_->view != nil && impl_->view.superview != nil && !impl_->failed.load();
+}
+
+bool MetalVideoSurface::usesHardwareVSync() const noexcept { return impl_->displayReady; }
+
+void MetalVideoSurface::updateDisplayScreen() {
+    NSNumber* screenNumber = impl_->view.window.screen.deviceDescription[@"NSScreenNumber"];
+    impl_->setDisplay(screenNumber ? screenNumber.unsignedIntValue : CGMainDisplayID());
+}
+
+MetalDrawResult MetalVideoSurface::submit(const RawVideoFrame& frame, const QRectF& rect) {
+    if (!isValid()) return MetalDrawResult::Failed;
     if (rect.isEmpty()) return MetalDrawResult::Skipped;
-    auto pb = static_cast<CVPixelBufferRef>(frame.macos_pixel_buffer.get());
+    const auto pb = static_cast<CVPixelBufferRef>(frame.macos_pixel_buffer.get());
     if (!macos::isNv12(pb, frame.width, frame.height)) return MetalDrawResult::Failed;
+    auto& s = *impl_;
     const auto scale = s.host.devicePixelRatioF();
-    const auto size = CGSizeMake(std::round(rect.width()*scale), std::round(rect.height()*scale));
+    if (!std::isfinite(scale) || scale <= 0) return MetalDrawResult::Skipped;
+    const auto size = CGSizeMake(std::round(rect.width() * scale), std::round(rect.height() * scale));
     if (size.width < 1 || size.height < 1) return MetalDrawResult::Skipped;
 
-    CVMetalTextureCacheFlush(s.cache, 0);
-    CVMetalTextureRef y{}, uv{};
-    const auto map = [&](unsigned plane, MTLPixelFormat format, CVMetalTextureRef* texture) {
-        return CVMetalTextureCacheCreateTextureFromImage(nullptr, s.cache, pb, nullptr, format,
-            CVPixelBufferGetWidthOfPlane(pb, plane), CVPixelBufferGetHeightOfPlane(pb, plane), plane, texture);
-    };
-    const auto release = [&] { if (y) CFRelease(y); if (uv) CFRelease(uv); };
-    if (map(0, MTLPixelFormatR8Unorm, &y) || map(1, MTLPixelFormatRG8Unorm, &uv)) {
-        release();
-        return MetalDrawResult::Failed;
-    }
     const auto parent = s.view.superview;
     const auto top = parent.isFlipped ? rect.top() : NSHeight(parent.bounds) - rect.bottom();
     const auto targetFrame = NSMakeRect(rect.left(), top, rect.width(), rect.height());
-    if (!NSEqualRects(s.view.frame, targetFrame)) s.view.frame = targetFrame;
-    if (s.layer.contentsScale != scale) s.layer.contentsScale = scale;
-    if (!CGSizeEqualToSize(s.layer.drawableSize, size)) s.layer.drawableSize = size;
-    if (s.view.hidden) s.view.hidden = NO;
-    auto drawable = [s.layer nextDrawable];
-    if (!drawable) { release(); return MetalDrawResult::Skipped; }
-    auto command = [s.queue commandBuffer];
-    if (!command) { release(); return MetalDrawResult::Failed; }
-    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = drawable.texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    auto encoder = [command renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) { release(); return MetalDrawResult::Failed; }
-    const bool bt709 = frame.color_matrix == ColorMatrix::Bt709 ||
-        (frame.color_matrix == ColorMatrix::Unknown && (frame.width >= 1280 || frame.height >= 720));
-    unsigned flags = (size.width == frame.width && size.height == frame.height ? 1 : 0) |
-        (bt709 ? 2 : 0) | (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 4 : 0);
-    [encoder setRenderPipelineState:s.pipeline];
-    [encoder setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
-    [encoder setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
-    [encoder setFragmentBytes:&flags length:sizeof(flags) atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-    [encoder endEncoding];
-    auto owner = frame.macos_pixel_buffer;
-    auto failed = s.failed;
-    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        if (completed.status == MTLCommandBufferStatusError) failed->store(true);
-        (void)owner;
-        CFRelease(y);
-        CFRelease(uv);
-    }];
-    [command presentDrawable:drawable];
-    [command commit];
-    return MetalDrawResult::Presented;
+    const bool frameChanged = !NSEqualRects(s.view.frame, targetFrame);
+    const bool scaleChanged = s.layer.contentsScale != scale;
+    const bool sizeChanged = !CGSizeEqualToSize(s.layer.drawableSize, size);
+    const bool hiddenChanged = s.view.hidden;
+    if (frameChanged || scaleChanged || sizeChanged || hiddenChanged) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (frameChanged) s.view.frame = targetFrame;
+        if (scaleChanged) s.layer.contentsScale = scale;
+        if (sizeChanged) s.layer.drawableSize = size;
+        if (hiddenChanged) s.view.hidden = NO;
+        [CATransaction commit];
+    }
+
+    std::optional<Impl::PendingFrame> replaced;
+    {
+        const std::lock_guard lock(s.mailboxMutex);
+        replaced = s.mailbox.submit({frame, size}, Impl::Clock::now());
+    }
+    s.startOrRender();
+    return MetalDrawResult::Submitted;
 }
 
-void MetalVideoSurface::hide() {
-    if (!impl_->view || impl_->view.hidden) return;
-    impl_->view.hidden = YES;
-    if (impl_->cache) CVMetalTextureCacheFlush(impl_->cache, 0);
-}
+void MetalVideoSurface::hide() { impl_->hide(); }
 
 void MetalVideoSurface::raiseOverlay(QWidget& overlay) {
     auto hint = (__bridge NSView*)reinterpret_cast<void*>(overlay.winId());
