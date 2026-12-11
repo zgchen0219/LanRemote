@@ -63,15 +63,24 @@ struct StreamSettings {
     bool operator==(const StreamSettings&) const = default;
 };
 
+struct HostPrivacyPolicy {
+    std::atomic_bool allowed{true};
+    std::atomic<std::chrono::steady_clock::time_point> escapeUntil{};
+};
+
 class HostSession : public std::enable_shared_from_this<HostSession> {
 public:
     HostSession(IScreenCapturer& capture, IInputInjector& input, std::shared_ptr<IChannel> control,
                 std::vector<DisplayInfo> displays, OfficeOptions officeOptions, HostIdleConfig idle,
-                IDragDropBackend* dragBackend, std::function<void(bool)> onInputPaused)
+                IDragDropBackend* dragBackend, std::function<void(bool)> onInputPaused,
+                IPrivacyCurtain* curtain, HostPrivacyPolicy& privacyPolicy, bool trustedBeforeSession,
+                asio::thread_pool& privacyTasks)
         : token(generateRandomHex(24)), fingerprint(control->getPeerFingerprintSha256()),
           kind(control->transportKind()), control_(std::move(control)),
           capture_(capture), input_(input), displays_(std::move(displays)),
           dragBackend_(dragBackend), onInputPaused_(std::move(onInputPaused)),
+          curtain_(curtain), privacyPolicy_(privacyPolicy), trustedBeforeSession_(trustedBeforeSession),
+          privacyTasks_(privacyTasks),
           office_(makeOffice(std::move(officeOptions))),
           idleConfig_(adjustIdleForTransport(idle, kind)),
           attachedDeadline_(std::chrono::steady_clock::now() + 10s) {
@@ -115,6 +124,7 @@ public:
             return false;
         }
         media_ = std::move(connection);
+        ready_.notify_all();
         const auto weak = weak_from_this();
         media_->startAsync([](Packet) {}, [weak](std::string) {
             if (const auto self = weak.lock()) {
@@ -144,6 +154,12 @@ public:
     void end(bool abort) {
         if (stopped_.exchange(true)) {
             return;
+        }
+        ready_.notify_all();
+        {
+            std::lock_guard lock(privacyMutex_);
+            ++privacyGeneration_;
+            if (curtain_) curtain_->disable();
         }
         if (onEnded) onEnded();
         if (abort) {
@@ -191,6 +207,14 @@ public:
             media_->close();
         }
 
+    }
+
+    void revokePrivacy() {
+        std::lock_guard lock(privacyMutex_);
+        if (stopped_ || !curtain_ || !curtain_->isActive()) return;
+        ++privacyGeneration_;
+        curtain_->disable();
+        sendPrivacy({false, false, false, "none", "policy_denied", {}});
     }
 
     const std::string token;
@@ -338,6 +362,90 @@ private:
         return DeliveryResult::Pending;
     }
 
+    void sendPrivacy(const PrivacyModeState& state) {
+        if (!control_->trySendPacket(makeJsonPacket(MsgType::PrivacyModeState, 0, encodePrivacyState(state)), 64)) {
+            // The viewer must receive the authoritative state or lose this session.
+            control_->cancel();
+        }
+    }
+
+    void queuePrivacy(PrivacyModeRequest request) {
+        if (pendingPrivacy_.fetch_add(1) >= 2) {
+            --pendingPrivacy_;
+            control_->cancel();
+            return;
+        }
+        const auto weak = weak_from_this();
+        asio::post(privacyTasks_, [weak, request] {
+            if (const auto self = weak.lock()) {
+                try { self->applyPrivacy(request); }
+                catch (...) { self->control_->cancel(); }
+                --self->pendingPrivacy_;
+            }
+        });
+    }
+
+    void applyPrivacy(const PrivacyModeRequest& req) {
+        std::unique_lock lock(privacyMutex_);
+        if (stopped_) return;
+        PrivacyModeState state;
+        if (!req.enabled) {
+            ++privacyGeneration_;
+            if (curtain_) curtain_->disable();
+            state.reason = "user_toggle";
+        } else if (!trustedBeforeSession_ || !privacyPolicy_.allowed) {
+            state.reason = "policy_denied";
+        } else if (std::chrono::steady_clock::now() < privacyPolicy_.escapeUntil.load()) {
+            state.reason = "local_escape_cooldown";
+        } else if (!curtain_) {
+            state.reason = "unsupported";
+        } else if (curtain_->isActive()) {
+            state = activePrivacy_;
+        } else {
+            std::uint32_t display;
+            lock.unlock();
+            {
+                std::unique_lock settingsLock(stateMutex_);
+                if (!media_ && !ready_.wait_until(settingsLock, attachedDeadline_, [this] { return stopped_ || media_; })) {
+                    state.reason = "error";
+                    state.message = "The media channel did not attach";
+                }
+                display = settings_.display;
+            }
+            lock.lock();
+            if (stopped_) return;
+            if (state.reason == "error") return sendPrivacy(state);
+            if (!privacyPolicy_.allowed) return sendPrivacy({false, false, false, "none", "policy_denied", {}});
+            try {
+                const auto weak = weak_from_this();
+                const auto generation = ++privacyGeneration_;
+                const auto result = curtain_->enable({req.lock_local_input, req.mute_audio, req.all_displays, display},
+                    [weak, generation](std::string) {
+                        if (auto self = weak.lock()) {
+                            std::lock_guard escapeLock(self->privacyMutex_);
+                            if (self->stopped_ || generation != self->privacyGeneration_) return;
+                            self->privacyPolicy_.escapeUntil = std::chrono::steady_clock::now() + 10s;
+                            ++self->privacyGeneration_;
+                            self->curtain_->disable();
+                            self->sendPrivacy({false, false, false, "none", "local_escape", {}});
+                        }
+                    });
+                if (stopped_) return;
+                if (!privacyPolicy_.allowed) {
+                    curtain_->disable();
+                    return sendPrivacy({false, false, false, "none", "policy_denied", {}});
+                }
+                state = {result.active, result.input_locked, result.audio_muted, result.backend,
+                         result.reason.empty() ? (result.ok ? "user_toggle" : "error") : result.reason, result.message};
+                if (state.active) activePrivacy_ = state;
+            } catch (...) {
+                curtain_->disable();
+                state.reason = "error";
+            }
+        }
+        sendPrivacy(state);
+    }
+
     void controlPacket(Packet packet) {
         if (stopped_) {
             return;
@@ -356,6 +464,9 @@ private:
                 return;
             }
             switch (packet.header.type) {
+            case MsgType::PrivacyModeRequest:
+                if (auto req = decodePrivacyRequest(decodeJson(packet))) queuePrivacy(*req);
+                break;
             case MsgType::ClipboardSync:
                 office_->receiveClipboard(packet, ChannelType::Control);
                 break;
@@ -884,6 +995,14 @@ private:
     const std::vector<DisplayInfo> displays_;
     IDragDropBackend* const dragBackend_;
     const std::function<void(bool)> onInputPaused_;
+    IPrivacyCurtain* const curtain_;
+    HostPrivacyPolicy& privacyPolicy_;
+    const bool trustedBeforeSession_;
+    asio::thread_pool& privacyTasks_;
+    std::atomic_uint pendingPrivacy_{};
+    std::mutex privacyMutex_;
+    unsigned privacyGeneration_{};
+    PrivacyModeState activePrivacy_;
     const std::shared_ptr<OfficeChannels> office_;
     const HostIdleConfig idleConfig_;
     const std::chrono::steady_clock::time_point attachedDeadline_;
@@ -1034,10 +1153,12 @@ struct SessionHost::Impl {
             }
         }
         sshTunnels.stop();
-        if (active) {
-            active->stop();
-            active.reset();
+        std::shared_ptr<HostSession> stopping;
+        {
+            std::lock_guard lock(activeMutex);
+            stopping = std::move(active);
         }
+        if (stopping) stopping->stop();
     }
 
     void reapStaleSession() {
@@ -1210,6 +1331,7 @@ struct SessionHost::Impl {
         for (const auto& display : displays) {
             listing.push_back(displayJson(display));
         }
+        const bool trustedBeforeSession = trust.contains(remote);
         if (reconnect || response.value("remember_peer", false)) {
             trust.remember(remote, name);
         }
@@ -1227,7 +1349,8 @@ struct SessionHost::Impl {
         options.peer_capabilities = readOfficeCapabilities(hello);
         const auto localCaps = options.local_capabilities;
         auto accepted = std::make_shared<HostSession>(capture, input, connection, std::move(displays),
-                                                       std::move(options), idleConfig, backend, std::move(pause));
+                                                       std::move(options), idleConfig, backend, std::move(pause),
+                                                       privacyCurtain, privacyPolicy, trustedBeforeSession, privacyTasks);
         char hostNameBuf[128]{};
         if (::gethostname(hostNameBuf, sizeof(hostNameBuf) - 1) != 0) {
             hostNameBuf[0] = '\0';
@@ -1238,6 +1361,12 @@ struct SessionHost::Impl {
              {"cursor_offload", capture.supportsCursorOffload()}, {"cursor_embedded", capture.embedsCursor()},
              {"app_version", LANREMOTE_VERSION}, {"transport_mode", transportName(kind)}};
         writeOfficeCapabilities(result, localCaps);
+        auto privacy = privacyCurtain ? privacyCurtain->capabilities() : PrivacyCapabilities{};
+        privacy.allowed = privacy.supported && trustedBeforeSession && privacyPolicy.allowed;
+        if (privacy.supported && !privacy.allowed) {
+            privacy.detail = trustedBeforeSession ? "host_disabled" : "trust_required";
+        }
+        writePrivacyCapabilities(result, privacy);
         connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0, result));
         {
             std::lock_guard lock(stateMutex);
@@ -1332,6 +1461,8 @@ struct SessionHost::Impl {
     std::array<PreAuthSlot, 4> slots;
     bool accepting{};
     std::mutex activeMutex;
+    IPrivacyCurtain* privacyCurtain{};
+    HostPrivacyPolicy privacyPolicy;
     PinRateLimiter pinLimiter;
     SshTunnelManager sshTunnels;
     std::atomic<bool> sshOnlyMode{};
@@ -1342,6 +1473,7 @@ struct SessionHost::Impl {
     std::function<void(bool)> onSessionState;
     std::function<void()> onBulkReady;
     asio::thread_pool notifications{1};
+    asio::thread_pool privacyTasks{1};
 };
 
 SessionHost::SessionHost(IScreenCapturer& capture, IInputInjector& input, const TlsContext& identity,
@@ -1349,6 +1481,7 @@ SessionHost::SessionHost(IScreenCapturer& capture, IInputInjector& input, const 
     : impl_(std::make_unique<Impl>(capture, input, identity, trust, idle, std::move(pinClock))) {}
 SessionHost::~SessionHost() {
     stop();
+    impl_->privacyTasks.join();
     impl_->notifications.join();
 }
 
@@ -1372,12 +1505,14 @@ void SessionHost::start(std::string pin, std::string_view address, std::uint16_t
 void SessionHost::stop() {
     std::lock_guard lock(impl_->lifecycle);
     if (!impl_->worker.joinable()) {
+        if (impl_->privacyCurtain) impl_->privacyCurtain->disable();
         return;
     }
     impl_->worker.request_stop();
     impl_->server->stop();
     impl_->worker.join();
     impl_->closeAdmission();
+    if (impl_->privacyCurtain) impl_->privacyCurtain->disable();
     impl_->server.reset();
     impl_->capture.endSession();
 }
@@ -1398,6 +1533,29 @@ void SessionHost::setPin(std::string pin) {
 std::string SessionHost::currentPin() const {
     std::lock_guard lock(impl_->stateMutex);
     return impl_->pin;
+}
+
+void SessionHost::setPrivacyCurtain(IPrivacyCurtain* curtain) {
+    std::lock_guard lock(impl_->lifecycle);
+    if (impl_->worker.joinable()) throw std::logic_error("Set privacy curtain before starting Host");
+    impl_->privacyCurtain = curtain;
+}
+
+void SessionHost::setPrivacyModeAllowed(bool allowed) {
+    impl_->privacyPolicy.allowed = allowed;
+    if (!allowed) {
+        std::shared_ptr<HostSession> session;
+        {
+            std::lock_guard lock(impl_->activeMutex);
+            session = impl_->active;
+        }
+        if (session) session->revokePrivacy();
+    }
+}
+
+bool SessionHost::isPrivacyModeActive() const {
+    std::lock_guard lock(impl_->lifecycle);
+    return impl_->privacyCurtain && impl_->privacyCurtain->isActive();
 }
 
 void SessionHost::setWanAccessPolicy(WanAccessPolicy policy) {

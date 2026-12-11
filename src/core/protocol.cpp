@@ -31,6 +31,7 @@ constexpr std::size_t payloadLimit(MsgType type) {
     if (type == MsgType::TunnelData) return tunnelMaxChunkSize;
     if (type == MsgType::TunnelEof) return 0;
     if (type == MsgType::TunnelClose) return 256;
+    if (isPrivacyMessage(type)) return privacyPayloadLimit;
     if (isRemoteFileMessage(type)) return remoteFilePayloadLimit;
     return isDragMessage(type) ? dragPayloadLimit : maxPayloadSize;
 }
@@ -806,4 +807,72 @@ bool constantTimeEquals(std::string_view lhs, std::string_view rhs) noexcept {
     return lhs.size() == rhs.size() && (lhs.empty() || CRYPTO_memcmp(lhs.data(), rhs.data(), lhs.size()) == 0);
 }
 
+} // namespace lanremote
+
+namespace lanremote {
+namespace {
+bool privacyBool(const nlohmann::json& json, const char* key, bool& out) {
+    const auto it = json.find(key);
+    if (it == json.end()) return true;
+    if (!it->is_boolean()) return false;
+    out = it->get<bool>();
+    return true;
+}
+
+bool privacyString(const nlohmann::json& json, const char* key, std::string& out, std::size_t limit) {
+    const auto it = json.find(key);
+    if (it == json.end()) return true;
+    if (!it->is_string() || it->get_ref<const std::string&>().size() > limit) return false;
+    out = it->get<std::string>();
+    return true;
+}
+} // namespace
+
+void writePrivacyCapabilities(nlohmann::json& auth, const PrivacyCapabilities& caps) {
+    auth["privacy_mode"] = {{"supported", caps.supported}, {"allowed", caps.allowed},
+        {"backend", caps.backend}, {"supports_input_lock", caps.supports_input_lock},
+        {"supports_audio_mute", caps.supports_audio_mute}, {"detail", caps.detail}};
+}
+
+PrivacyCapabilities readPrivacyCapabilities(const nlohmann::json& auth) {
+    const auto it = auth.find("privacy_mode");
+    PrivacyCapabilities caps;
+    if (it == auth.end() || !it->is_object() || !privacyBool(*it, "supported", caps.supported) ||
+        !privacyBool(*it, "allowed", caps.allowed) || !privacyString(*it, "backend", caps.backend, 64) ||
+        !privacyBool(*it, "supports_input_lock", caps.supports_input_lock) ||
+        !privacyBool(*it, "supports_audio_mute", caps.supports_audio_mute) ||
+        !privacyString(*it, "detail", caps.detail, 512)) return {};
+    caps.allowed = caps.allowed && caps.supported;
+    return caps;
+}
+
+nlohmann::json encodePrivacyRequest(const PrivacyModeRequest& req) {
+    return {{"enabled", req.enabled}, {"lock_local_input", req.lock_local_input},
+        {"mute_audio", req.mute_audio}, {"all_displays", req.all_displays}};
+}
+
+std::optional<PrivacyModeRequest> decodePrivacyRequest(const nlohmann::json& json) {
+    PrivacyModeRequest req;
+    if (!json.is_object() || !privacyBool(json, "enabled", req.enabled) ||
+        !privacyBool(json, "lock_local_input", req.lock_local_input) ||
+        !privacyBool(json, "mute_audio", req.mute_audio) ||
+        !privacyBool(json, "all_displays", req.all_displays)) return std::nullopt;
+    return req;
+}
+
+nlohmann::json encodePrivacyState(const PrivacyModeState& state) {
+    return {{"active", state.active}, {"input_locked", state.input_locked}, {"audio_muted", state.audio_muted},
+        {"backend", state.backend}, {"reason", state.reason}, {"message", state.message}};
+}
+
+std::optional<PrivacyModeState> decodePrivacyState(const nlohmann::json& json) {
+    PrivacyModeState state;
+    if (!json.is_object() || !privacyBool(json, "active", state.active) ||
+        !privacyBool(json, "input_locked", state.input_locked) ||
+        !privacyBool(json, "audio_muted", state.audio_muted) ||
+        !privacyString(json, "backend", state.backend, 64) ||
+        !privacyString(json, "reason", state.reason, 64) ||
+        !privacyString(json, "message", state.message, 512)) return std::nullopt;
+    return state;
+}
 } // namespace lanremote

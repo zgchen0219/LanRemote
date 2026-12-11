@@ -25,6 +25,7 @@
 #include <QStatusBar>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -216,6 +217,37 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     toolbar->addWidget(systemKeys);
     toolbar->addSeparator();
 
+    privacy_button_ = new QToolButton(toolbar);
+    privacy_button_->setText(tr("防窥黑屏"));
+    privacy_button_->setCheckable(true);
+    privacy_button_->setPopupMode(QToolButton::MenuButtonPopup);
+    privacy_button_->setStyleSheet(QStringLiteral("QToolButton:checked { background: #245463; color: white; }"));
+    auto* privacyMenu = new QMenu(privacy_button_);
+    privacyMenu->setToolTipsVisible(true);
+    privacy_audio_ = privacyMenu->addAction(tr("防窥时自动静音"));
+    privacy_input_ = privacyMenu->addAction(tr("同时锁定本地键鼠"));
+    privacy_auto_ = privacyMenu->addAction(tr("连接此设备时自动开启防窥"));
+    for (auto* option : {privacy_audio_, privacy_input_, privacy_auto_}) {
+        option->setCheckable(true);
+        connect(option, &QAction::toggled, this, [this, option] {
+            if (privacy_preferences_ready_ && onPrivacyPreferences) {
+                onPrivacyPreferences(privacy_auto_->isChecked(), privacy_input_->isChecked(), privacy_audio_->isChecked());
+            }
+            if (option != privacy_auto_ && session_.privacyState().active) {
+                statusBar()->showMessage(tr("已保存防窥选项，将在下次开启防窥时生效"), 3000);
+            }
+        });
+    }
+    privacy_audio_->setChecked(true);
+    privacy_input_->setChecked(true);
+    privacy_button_->setMenu(privacyMenu);
+    connect(privacy_button_, &QToolButton::clicked, this, [this] {
+        const auto state = session_.privacyState();
+        privacy_button_->setChecked(state.active);
+        requestPrivacy(!state.active);
+    });
+    toolbar->addWidget(privacy_button_);
+
     auto* clipboard = toolbar->addAction(tr("剪贴板同步"));
     clipboard->setCheckable(true);
     clipboard->setChecked(true);
@@ -270,6 +302,12 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
     auto* disconnect = toolbar->addAction(tr("断开"));
     connect(disconnect, &QAction::triggered, this, &QWidget::close);
 
+    privacy_status_ = new QLabel(statusBar());
+    privacy_status_->setStyleSheet(QStringLiteral("QLabel { background: #245463; color: white; padding: 2px 6px; }"));
+    privacy_status_->hide();
+    statusBar()->addPermanentWidget(privacy_status_);
+    refreshPrivacyCapabilities();
+
     stats_ = new QLabel(tr("LAN-TLS | RTT — ms | 丢包 0.0% | — fps | — Mbps | —"), statusBar());
     stats_->setTextFormat(Qt::PlainText);
     stats_->setProperty("textRole", QStringLiteral("monoValue"));
@@ -281,7 +319,72 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
 
 void ViewerWindow::setFrame(RawVideoFrame frame) { video_->setFrame(std::move(frame)); }
 
+void ViewerWindow::refreshPrivacyCapabilities() {
+    const auto caps = session_.peerPrivacyCapabilities();
+    privacy_button_->setEnabled((caps.allowed || session_.privacyState().active) &&
+                                !privacy_reconnecting_ && !privacy_cooldown_ && !privacy_request_pending_);
+    privacy_audio_->setEnabled(caps.supports_audio_mute);
+    privacy_audio_->setToolTip(caps.supports_audio_mute ? QString{} : tr("当前被控端音频输出不支持自动静音"));
+    privacy_input_->setEnabled(caps.supports_input_lock);
+    privacy_input_->setToolTip(caps.supports_input_lock ? QString{} : tr("当前被控端系统仅支持视觉防窥与自动静音"));
+    auto detail = tr("开启或关闭被控端防窥黑屏");
+    if (privacy_reconnecting_) detail = tr("连接正在恢复");
+    else if (privacy_cooldown_) detail = tr("被控端本地已退出防窥模式（10 秒内不可重新开启）");
+    else if (caps.detail == "legacy_peer") detail = tr("对端版本不支持防窥");
+    else if (!caps.supported) detail = tr("当前被控端桌面环境不支持物理黑屏防窥");
+    else if (caps.detail == "trust_required") detail = tr("仅已信任设备可开启，首次配对请断开重连");
+    else if (!caps.allowed) detail = tr("被控端已关闭防窥权限");
+    privacy_button_->setToolTip(detail);
+}
+
+void ViewerWindow::setPrivacyPreferences(bool automatic, bool lock, bool mute) {
+    {
+        const QSignalBlocker audioBlock(privacy_audio_);
+        const QSignalBlocker inputBlock(privacy_input_);
+        const QSignalBlocker autoBlock(privacy_auto_);
+        privacy_audio_->setChecked(mute);
+        privacy_input_->setChecked(lock);
+        privacy_auto_->setChecked(automatic);
+    }
+    privacy_preferences_ready_ = true;
+    if (automatic && session_.peerPrivacyCapabilities().allowed) requestPrivacy(true);
+}
+
+void ViewerWindow::requestPrivacy(bool active) {
+    if (session_.setPrivacyMode({active, privacy_input_->isEnabled() && privacy_input_->isChecked(),
+                                privacy_audio_->isEnabled() && privacy_audio_->isChecked(), true})) {
+        privacy_request_pending_ = true;
+        refreshPrivacyCapabilities();
+    }
+}
+
+void ViewerWindow::setPrivacyState(const PrivacyModeState& state) {
+    privacy_request_pending_ = false;
+    privacy_button_->setChecked(state.active);
+    privacy_status_->setText(state.audio_muted ? tr("防窥中 · 已静音") : tr("防窥中"));
+    privacy_status_->setVisible(state.active);
+    if (state.reason == "local_escape" || state.reason == "local_escape_cooldown") {
+        const auto message = tr("被控端本地已退出防窥模式（10 秒内不可重新开启）");
+        statusBar()->showMessage(message, 10000);
+        if (!privacy_cooldown_) {
+            privacy_cooldown_ = true;
+            QTimer::singleShot(10000, this, [this] {
+                privacy_cooldown_ = false;
+                refreshPrivacyCapabilities();
+            });
+        }
+    } else if (state.reason == "policy_denied") {
+        statusBar()->showMessage(tr("被控端拒绝防窥请求"), 6000);
+    } else if (state.reason == "error" || state.reason == "unsupported") {
+        statusBar()->showMessage(tr("无法开启防窥 · %1").arg(QString::fromStdString(state.message)), 6000);
+    }
+    refreshPrivacyCapabilities();
+}
+
 void ViewerWindow::setReconnecting(bool active, const QString& message) {
+    privacy_reconnecting_ = active;
+    if (active) setPrivacyState({});
+    else refreshPrivacyCapabilities();
     if (active) {
         pending_target_drop_.clear();
         if (remote_files_dialog_) remote_files_dialog_->close();

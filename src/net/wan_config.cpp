@@ -150,6 +150,9 @@ WanConfig WanConfigStore::load() const noexcept {
         config.psk_hex = doc.value("psk_hex", std::string{});
         config.access_policy = sanitizePolicy(doc.value("access_policy", std::string{"trusted_only"}));
         config.bypass_tun_proxy = doc.value("bypass_tun_proxy", true);
+        if (const auto it = doc.find("privacy_mode_enabled"); it != doc.end() && it->is_boolean()) {
+            config.privacy_mode_enabled = it->get<bool>();
+        }
         if (const auto it = doc.find("ssh_tunnel_enabled"); it != doc.end() && it->is_boolean()) {
             config.ssh_tunnel_enabled = it->get<bool>();
         }
@@ -218,6 +221,7 @@ void WanConfigStore::save(const WanConfig& config) const {
         {"psk_hex", config.psk_hex},
         {"access_policy", sanitizePolicy(config.access_policy)},
         {"bypass_tun_proxy", config.bypass_tun_proxy},
+        {"privacy_mode_enabled", config.privacy_mode_enabled},
         {"ssh_tunnel_enabled", config.ssh_tunnel_enabled},
         {"ssh_port", config.ssh_port ? config.ssh_port : 22},
         {"prevent_sleep_on_wan", config.prevent_sleep_on_wan},

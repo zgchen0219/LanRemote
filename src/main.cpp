@@ -1,4 +1,5 @@
 #include "core/session_host.hpp"
+#include "core/privacy_watchdog.hpp"
 #include "core/ssh_tunnel_client.hpp"
 #include "net/discovery.hpp"
 #include "net/nat_puncher.hpp"
@@ -432,7 +433,13 @@ void runHeadlessHost(int argc, char** argv) {
     }
     const TlsContext identity(defaultConfigDirectory());
     TrustStore trust;
+    std::unique_ptr<IPrivacyCurtain> privacy = std::make_unique<NullPrivacyCurtain>();
+#if defined(LANREMOTE_HAS_GUI) && defined(__linux__)
+    if (!sshOnly) privacy = createPrivacyCurtain(capture.get());
+#endif
     SessionHost host(*capture, *input, identity, trust);
+    host.setPrivacyCurtain(privacy.get());
+    host.setPrivacyModeAllowed(config.privacy_mode_enabled);
     host.setSshOnlyMode(sshOnly);
     host.setSshTunnelConfig({sshOnly || config.ssh_tunnel_enabled, config.ssh_port, 16});
     host.setWanAccessPolicy(!sshOnly && wanAllowPin ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
@@ -510,6 +517,7 @@ int main(int argc, char** argv) {
 #endif
     const std::string_view option = argc > 1 ? argv[1] : "";
     try {
+        if (argc == 2 && option == "--privacy-watchdog") return lanremote::runPlatformPrivacyWatchdog();
         if (argc == 2 && option == "--version") {
             std::cout << "LanRemote " << LANREMOTE_VERSION << '\n';
             return 0;

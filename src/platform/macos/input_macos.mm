@@ -1,3 +1,4 @@
+#include "platform/macos/event_tag.hpp"
 #include "core/mouse_coalescer.hpp"
 #include "platform/macos/display_coordinates.hpp"
 
@@ -32,6 +33,7 @@ constexpr std::array buttons{
 
 void post(CGEventRef event) {
     if (event) {
+        lanremote::macos::markMacInjectedEvent(event);
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
     }
@@ -94,6 +96,7 @@ class InputInjector final : public IInputInjector {
 public:
     InputInjector() : source_(CGEventSourceCreate(kCGEventSourceStatePrivate)) {
         if (source_) {
+            CGEventSourceSetUserData(source_, macInjectedEventUserData());
             CGEventSourceSetLocalEventsSuppressionInterval(source_, 0.0);
         }
     }

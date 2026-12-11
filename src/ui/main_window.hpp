@@ -38,6 +38,7 @@ class IDragDropBackend;
 class IPermissionChecker;
 class IPowerAssertion;
 class IScreenCapturer;
+class IPrivacyCurtain;
 class SessionHost;
 class SessionViewer;
 class StatusDot;
@@ -94,6 +95,7 @@ private:
     void setupTray();
     void toggleHost(bool enabled);
     void probeLocalSsh();
+    void probePrivacyStatus();
     void configureSsh(const std::string& deviceId);
     void openVsCodeSsh(const QString& alias);
     void toggleWanStandby(bool enabled);
@@ -137,6 +139,7 @@ private:
     void shutdown();
 
     std::unique_ptr<IScreenCapturer> capture_;
+    std::unique_ptr<IPrivacyCurtain> privacy_curtain_;
     std::unique_ptr<IInputInjector> input_;
     std::unique_ptr<IPermissionChecker> permissions_;
     std::unique_ptr<IPowerAssertion> power_assertion_;
@@ -157,6 +160,8 @@ private:
     std::jthread connect_worker_;
     std::jthread ssh_probe_;
     bool ssh_probe_running_{};
+    std::jthread privacy_probe_;
+    bool privacy_probe_running_{};
     QPointer<ViewerWindow> viewer_window_;
     QPointer<QMessageBox> trust_dialog_;
     QSystemTrayIcon* tray_{};
@@ -175,6 +180,8 @@ private:
     QCheckBox* ssh_enabled_{};
     QLabel* ssh_status_{};
     ToggleSwitch* host_enabled_{};
+    QCheckBox* privacy_allowed_{};
+    QLabel* privacy_status_{};
     QLabel* pin_label_{};
     QPushButton* copy_pin_btn_{};
     QPushButton* refresh_pin_{};

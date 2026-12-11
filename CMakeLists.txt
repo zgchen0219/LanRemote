@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LanRemote VERSION 0.5.5 LANGUAGES C CXX)
+project(LanRemote VERSION 0.5.6 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -59,6 +59,7 @@ endif()
 
 add_library(lanremote_core STATIC
     src/core/protocol.cpp src/core/keycode_map.cpp
+    src/core/privacy_watchdog.cpp
     src/core/session_host.cpp src/core/session_viewer.cpp
     src/core/ssh_tunnel_stream.cpp src/core/ssh_tunnel_host.cpp
     src/core/ssh_tunnel_client.cpp src/core/ssh_config_writer.cpp
@@ -81,6 +82,7 @@ target_link_libraries(lanremote_core PRIVATE picoquic-core picotls-core picotls-
 if(APPLE)
     target_link_libraries(lanremote_core PRIVATE "-framework CoreVideo" "-framework CoreFoundation")
 endif()
+lanremote_add_privacy_recovery(lanremote_core)
 lanremote_warnings(lanremote_core)
 
 if(LANREMOTE_BUILD_GUI)
@@ -157,7 +159,13 @@ if(LANREMOTE_BUILD_TESTS)
         tests/test_office_policy.cpp tests/test_file_transfer_reliability.cpp
         tests/test_wayland_support.cpp tests/test_wan_foundation.cpp
         tests/test_quic_session_loopback.cpp tests/test_wan_abr_and_reconnect.cpp
-        tests/test_saved_devices.cpp tests/test_ssh_tunnel.cpp)
+        tests/test_saved_devices.cpp tests/test_ssh_tunnel.cpp tests/test_privacy_mode.cpp)
+    add_executable(lanremote_privacy_watchdog_fixture tests/privacy_watchdog_fixture.cpp)
+    target_link_libraries(lanremote_privacy_watchdog_fixture PRIVATE lanremote_core)
+    lanremote_warnings(lanremote_privacy_watchdog_fixture)
+    add_dependencies(lanremote_tests lanremote_privacy_watchdog_fixture)
+    target_compile_definitions(lanremote_tests PRIVATE
+        LANREMOTE_TEST_WATCHDOG="$<TARGET_FILE:lanremote_privacy_watchdog_fixture>")
     target_link_libraries(lanremote_tests PRIVATE lanremote_core GTest::gtest_main)
     lanremote_warnings(lanremote_tests)
     include(GoogleTest)

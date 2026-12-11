@@ -33,6 +33,9 @@ struct SavedDevice {
     bool pinned{false};
     std::int64_t last_connected_at{0};
     std::string ssh_user;
+    bool auto_privacy_mode{false};
+    bool privacy_lock_input{true};
+    bool privacy_mute_audio{true};
     std::string ssh_alias;
 };
 

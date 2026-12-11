@@ -1,3 +1,4 @@
+#include "platform/macos/event_tag.hpp"
 #import <AppKit/AppKit.h>
 #import <dispatch/dispatch.h>
 
@@ -60,6 +61,7 @@ struct NativeDrop {
                 // Cancel native tracking before releasing a button over a possibly valid drop target.
                 for (bool down : {true, false}) {
                     if (auto escape = CGEventCreateKeyboardEvent(nullptr, 53, down)) {
+                        lanremote::macos::markMacInjectedEvent(escape);
                         CGEventPost(kCGHIDEventTap, escape);
                         CFRelease(escape);
                     }
@@ -371,7 +373,10 @@ public:
         const bool complete = down && up && release;
         for (auto event : {down, up, release}) {
             if (!event) continue;
-            if (complete) CGEventPost(kCGHIDEventTap, event);
+            if (complete) {
+                markMacInjectedEvent(event);
+                CGEventPost(kCGHIDEventTap, event);
+            }
             CFRelease(event);
         }
         return complete ? std::move(snapshot.files) : std::vector<DraggedFileMeta>{};
@@ -397,8 +402,8 @@ public:
         };
         drop->start = CGPointMake(offset(target->x, bounds.origin.x, bounds.size.width),
                                   offset(target->y, bounds.origin.y, bounds.size.height));
-        static std::atomic<std::int64_t> nextTag{0x4C524D5400};
-        drop->eventTag = ++nextTag;
+        static std::atomic<std::uint16_t> nextTag{};
+        drop->eventTag = macDragEventUserData(++nextTag);
         const auto proxy = proxy_;
         const std::stop_callback cancel(stop, [proxy, drop] {
             drop->finish(DropDeliveryStatus::Failed, "AppKit drag cancelled");

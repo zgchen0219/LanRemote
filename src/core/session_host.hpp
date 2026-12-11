@@ -52,6 +52,9 @@ public:
     std::uint16_t port() const;
     void setPin(std::string pin);
     std::string currentPin() const;
+    void setPrivacyCurtain(IPrivacyCurtain* curtain);
+    void setPrivacyModeAllowed(bool allowed);
+    bool isPrivacyModeActive() const;
     void setWanAccessPolicy(WanAccessPolicy policy);
     void setSshTunnelConfig(SshTunnelConfig config);
     void setSshOnlyMode(bool enabled);

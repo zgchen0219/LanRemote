@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -348,7 +349,8 @@ SCShareableContent* shareableContent() {
     auto signal = dispatch_semaphore_create(0);
     __block SCShareableContent* content = nil;
     __block NSError* error = nil;
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* result, NSError* problem) {
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+        completionHandler:^(SCShareableContent* result, NSError* problem) {
         content = result;
         error = problem;
         dispatch_semaphore_signal(signal);
@@ -423,6 +425,7 @@ public:
                 if (!callback || maxFps == 0 || maxFps > std::numeric_limits<int>::max()) {
                     throw std::invalid_argument("Invalid ScreenCaptureKit callback or frame rate");
                 }
+                std::lock_guard lock(streamMutex_);
                 stop();
                 startCapture(displayId, maxFps, maxWidth, maxHeight, std::move(callback));
                 return;
@@ -432,6 +435,7 @@ public:
     }
 
     void stop() override {
+        std::lock_guard lock(streamMutex_);
         @autoreleasepool {
             if (@available(macOS 12.3, *)) {
                 if (!stream_) {
@@ -460,11 +464,80 @@ public:
         }
     }
 
+    void setExcludedWindowIds(std::vector<std::uint32_t> ids) override {
+        if (dispatch_get_specific(&captureQueueKey)) {
+            throw std::runtime_error("ScreenCaptureKit filter changes require a worker thread");
+        }
+        std::lock_guard lock(streamMutex_);
+        if (ids.empty()) {
+            // An ordered-out curtain can still be visible until WindowServer
+            // commits the hide. Keep the current stream exclusion through that
+            // transition, and clear the window IDs used by future streams.
+            excludedWindowIds_.clear();
+            return;
+        }
+        if (NSThread.isMainThread) throw std::runtime_error("ScreenCaptureKit filter changes require a worker thread");
+        @autoreleasepool {
+            if (@available(macOS 12.3, *)) {
+                if (stream_) {
+                    auto* stream = stream_;
+                    const auto display = selectedDisplay_.displayID;
+                    bool applied = false;
+                    // Newly ordered NSWindows can take a frame to appear in SCShareableContent.
+                    for (int attempt = 0; attempt < 8 && !applied; ++attempt) {
+                        if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds{40});
+                        auto signal = dispatch_semaphore_create(0);
+                        __block bool matched = false;
+                        __block bool updated = false;
+                        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+                            completionHandler:^(SCShareableContent* content, NSError* error) {
+                                if (!error) {
+                                    for (SCDisplay* selected in content.displays) {
+                                        if (selected.displayID != display) continue;
+                                        auto* excluded = matchingWindows(content, ids);
+                                        if (!excluded) break;
+                                        matched = true;
+                                        auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:excluded];
+                                        [stream updateContentFilter:filter completionHandler:^(NSError* updateError) {
+                                            updated = updateError == nil;
+                                            dispatch_semaphore_signal(signal);
+                                        }];
+                                        return;
+                                    }
+                                }
+                                dispatch_semaphore_signal(signal);
+                            }];
+                        if (dispatch_semaphore_wait(signal, deadline(2)) != 0) break;
+                        if (updated) {
+                            applied = true;
+                        } else if (matched) {
+                            break;
+                        }
+                    }
+                    if (!applied) {
+                        throw std::runtime_error("ScreenCaptureKit could not confirm the privacy filter");
+                    }
+                }
+                excludedWindowIds_ = std::move(ids);
+            }
+        }
+    }
+
 private:
+    API_AVAILABLE(macos(12.3))
+    static NSArray<SCWindow*>* matchingWindows(SCShareableContent* content, const std::vector<std::uint32_t>& ids) {
+        auto* windows = [NSMutableArray<SCWindow*> array];
+        for (SCWindow* window in content.windows) {
+            if (std::ranges::find(ids, window.windowID) != ids.end()) [windows addObject:window];
+        }
+        return windows.count == ids.size() ? windows : nil;
+    }
+
     API_AVAILABLE(macos(12.3))
     void startCapture(std::uint32_t displayId, unsigned maxFps, int maxWidth, int maxHeight, FrameCallback callback) {
         SCDisplay* selected = nil;
-        for (SCDisplay* screen in shareableContent().displays) {
+        SCShareableContent* content = shareableContent();
+        for (SCDisplay* screen in content.displays) {
             if (screen.displayID == displayId) {
                 selected = screen;
                 break;
@@ -489,7 +562,9 @@ private:
         configuration.queueDepth = native_->load() ? 6 : 3;
         configuration.showsCursor = NO;
 
-        auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
+        auto* excluded = matchingWindows(content, excludedWindowIds_);
+        if (!excluded) throw std::runtime_error("ScreenCaptureKit lost the privacy window exclusion");
+        auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:excluded];
         auto* output = [[LRScreenStreamOutput alloc] init];
         output->callback = std::move(callback);
         output->native = native_;
@@ -504,6 +579,7 @@ private:
         }
         queue_ = queue;
         output_ = output;
+        selectedDisplay_ = selected;
         stream_ = stream;
 
         auto signal = dispatch_semaphore_create(0);
@@ -523,6 +599,9 @@ private:
         }
     }
 
+    std::recursive_mutex streamMutex_;
+    std::vector<std::uint32_t> excludedWindowIds_;
+    SCDisplay* selectedDisplay_{};
     SCStream* stream_{};
     std::shared_ptr<std::atomic_bool> native_ = std::make_shared<std::atomic_bool>();
     std::shared_ptr<CursorMonitor> cursor_ = std::make_shared<CursorMonitor>();

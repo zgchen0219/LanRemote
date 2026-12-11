@@ -31,8 +31,49 @@ enum class MsgType : std::uint16_t {
     DragEnter = 0x0060, DragMove = 0x0061, DragLeave = 0x0062, DragDrop = 0x0063,
     DragFeedback = 0x0064, DragReverseProbe = 0x0065, DragReverseOffer = 0x0066, DragPullRequest = 0x0067,
     DragTargetHint = 0x0068,
-    TunnelData = 0x0070, TunnelEof = 0x0071, TunnelClose = 0x0072
+    TunnelData = 0x0070, TunnelEof = 0x0071, TunnelClose = 0x0072,
+    PrivacyModeRequest = 0x0080, PrivacyModeState = 0x0081
 };
+
+inline constexpr std::size_t privacyPayloadLimit = 4096;
+constexpr bool isPrivacyMessage(MsgType type) {
+    return type == MsgType::PrivacyModeRequest || type == MsgType::PrivacyModeState;
+}
+
+struct PrivacyCapabilities {
+    bool supported{};
+    bool allowed{};
+    std::string backend{"none"};
+    bool supports_input_lock{};
+    bool supports_audio_mute{};
+    std::string detail;
+    bool operator==(const PrivacyCapabilities&) const = default;
+};
+
+struct PrivacyModeRequest {
+    bool enabled{};
+    bool lock_local_input{true};
+    bool mute_audio{true};
+    bool all_displays{true};
+    bool operator==(const PrivacyModeRequest&) const = default;
+};
+
+struct PrivacyModeState {
+    bool active{};
+    bool input_locked{};
+    bool audio_muted{};
+    std::string backend{"none"};
+    std::string reason{"idle"};
+    std::string message;
+    bool operator==(const PrivacyModeState&) const = default;
+};
+
+void writePrivacyCapabilities(nlohmann::json& auth_result, const PrivacyCapabilities& caps);
+PrivacyCapabilities readPrivacyCapabilities(const nlohmann::json& auth_result);
+nlohmann::json encodePrivacyRequest(const PrivacyModeRequest& req);
+std::optional<PrivacyModeRequest> decodePrivacyRequest(const nlohmann::json& json);
+nlohmann::json encodePrivacyState(const PrivacyModeState& state);
+std::optional<PrivacyModeState> decodePrivacyState(const nlohmann::json& json);
 
 inline constexpr std::size_t tunnelMaxChunkSize = 32U * 1024;
 inline constexpr auto tunnelKeepaliveInterval = std::chrono::seconds{5};

@@ -29,10 +29,51 @@ public:
     virtual bool supportsCursorOffload() const { return false; }
     virtual bool embedsCursor() const { return !supportsCursorOffload(); }
     virtual void setCursorCallback(CursorCallback) {}
+    virtual void setExcludedWindowIds(std::vector<std::uint32_t>) {}
     virtual bool disableHardwareCapture() { return false; }
     // Ends the desktop authorization lease when the Host session terminates.
     // It can race with the owner's stop() as the capture thread shuts down.
     virtual void endSession() noexcept {}
+};
+
+struct PrivacyEnableOptions {
+    bool lock_local_input{true};
+    bool mute_audio{true};
+    bool all_displays{true};
+    std::uint32_t active_display_id{};
+};
+
+struct PrivacyApplyResult {
+    bool ok{};
+    bool active{};
+    bool input_locked{};
+    bool audio_muted{};
+    std::string backend{"none"};
+    std::string reason;
+    std::string message;
+};
+
+class IPrivacyCurtain {
+public:
+    using EscapeCallback = std::function<void(std::string detail)>;
+    virtual ~IPrivacyCurtain() = default;
+    virtual PrivacyCapabilities capabilities() const = 0;
+    virtual PrivacyApplyResult enable(const PrivacyEnableOptions& options,
+                                      EscapeCallback on_local_escape = {}) = 0;
+    virtual void disable() noexcept = 0;
+    virtual bool isActive() const noexcept = 0;
+};
+
+class NullPrivacyCurtain final : public IPrivacyCurtain {
+public:
+    PrivacyCapabilities capabilities() const override { return {}; }
+    PrivacyApplyResult enable(const PrivacyEnableOptions&, EscapeCallback) override {
+        PrivacyApplyResult result;
+        result.reason = "unsupported";
+        return result;
+    }
+    void disable() noexcept override {}
+    bool isActive() const noexcept override { return false; }
 };
 
 class IInputInjector {

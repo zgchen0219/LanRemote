@@ -178,6 +178,11 @@ void deduplicateByFingerprint(std::vector<SavedDevice>& devices, const std::stri
             }
             if (keep->ssh_user.empty()) keep->ssh_user = it->ssh_user;
             if (keep->ssh_alias.empty()) keep->ssh_alias = it->ssh_alias;
+            if (!keep->auto_privacy_mode && keep->privacy_lock_input && keep->privacy_mute_audio) {
+                keep->auto_privacy_mode = it->auto_privacy_mode;
+                keep->privacy_lock_input = it->privacy_lock_input;
+                keep->privacy_mute_audio = it->privacy_mute_audio;
+            }
             keep->pinned = keep->pinned || it->pinned;
             keep->last_connected_at = std::max(keep->last_connected_at, it->last_connected_at);
             it = devices.erase(it);
@@ -277,6 +282,15 @@ std::vector<SavedDevice> SavedDeviceStore::load() const noexcept {
             if (device.short_id.empty() && !device.fingerprint.empty()) {
                 device.short_id = deriveShortId(device.fingerprint);
             }
+            if (const auto it = entry.find("auto_privacy_mode"); it != entry.end() && it->is_boolean()) {
+                device.auto_privacy_mode = it->get<bool>();
+            }
+            if (const auto it = entry.find("privacy_lock_input"); it != entry.end() && it->is_boolean()) {
+                device.privacy_lock_input = it->get<bool>();
+            }
+            if (const auto it = entry.find("privacy_mute_audio"); it != entry.end() && it->is_boolean()) {
+                device.privacy_mute_audio = it->get<bool>();
+            }
             device.ssh_user = entry.value("ssh_user", std::string{});
             device.ssh_alias = entry.value("ssh_alias", std::string{});
             const auto lastTransport = entry.value("last_transport", std::string{});
@@ -334,6 +348,9 @@ void SavedDeviceStore::save(const std::vector<SavedDevice>& devices) const {
             {"short_id", d.short_id},
             {"fingerprint", d.fingerprint},
             {"last_transport", d.last_transport},
+            {"auto_privacy_mode", d.auto_privacy_mode},
+            {"privacy_lock_input", d.privacy_lock_input},
+            {"privacy_mute_audio", d.privacy_mute_audio},
             {"ssh_user", d.ssh_user},
             {"ssh_alias", d.ssh_alias},
             {"mode", modeToString(d.mode)},
@@ -464,6 +481,9 @@ std::string SavedDeviceStore::upsertManual(std::vector<SavedDevice>& devices, Sa
     if (found != devices.end()) {
         device.id = found->id;
         if (device.os == OsType::Unknown) device.os = found->os;
+        device.auto_privacy_mode = found->auto_privacy_mode;
+        device.privacy_lock_input = found->privacy_lock_input;
+        device.privacy_mute_audio = found->privacy_mute_audio;
         if (device.ssh_user.empty()) device.ssh_user = found->ssh_user;
         if (device.ssh_alias.empty()) device.ssh_alias = found->ssh_alias;
         if (device.last_transport.empty()) device.last_transport = found->last_transport;

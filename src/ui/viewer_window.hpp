@@ -16,6 +16,7 @@
 
 class QComboBox;
 class QAction;
+class QToolButton;
 class QDragEnterEvent;
 class QDropEvent;
 class QLabel;
@@ -39,6 +40,10 @@ public:
     void setCursorOffload(bool enabled, bool embedded);
     void setCursorShape(const CursorShape& shape);
     void setStats(const ViewerStats& stats);
+    void refreshPrivacyCapabilities();
+    void setPrivacyState(const PrivacyModeState& state);
+    void setPrivacyPreferences(bool automatic, bool lock, bool mute);
+    std::function<void(bool automatic, bool lock, bool mute)> onPrivacyPreferences;
     void setReconnecting(bool active, const QString& message = {});
     void setTransferProgress(const FileTransferProgress& progress);
     void setRemoteFileList(const FileListResponse& response);
@@ -59,6 +64,7 @@ protected:
 
 private:
     void selectDisplay();
+    void requestPrivacy(bool active);
     void sendFiles(const QStringList& paths);
     void sendDrop(const std::vector<std::filesystem::path>& paths, const std::optional<DragEnter>& target);
 
@@ -69,6 +75,15 @@ private:
     QComboBox* quality_{};
     QComboBox* resolution_{};
     QAction* cursor_action_{};
+    QToolButton* privacy_button_{};
+    QAction* privacy_audio_{};
+    QAction* privacy_input_{};
+    QAction* privacy_auto_{};
+    QLabel* privacy_status_{};
+    bool privacy_cooldown_{};
+    bool privacy_request_pending_{};
+    bool privacy_preferences_ready_{};
+    bool privacy_reconnecting_{};
     bool cursor_offload_{};
     bool cursor_embedded_{true};
     QLabel* stats_{};

@@ -297,7 +297,7 @@ struct MainWindow::ViewerUiState {
 };
 
 MainWindow::MainWindow(QWidget* parent)
-    : QMainWindow(parent), capture_(createScreenCapturer()), input_(createInputInjector()),
+    : QMainWindow(parent), capture_(createScreenCapturer()), privacy_curtain_(createPrivacyCurtain(capture_.get())), input_(createInputInjector()),
       permissions_(createPermissionChecker()), power_assertion_(createPowerAssertion()),
       clipboard_(std::make_unique<QtClipboard>()), drag_backend_(createDragDropBackend(input_.get())),
       discovery_(std::make_unique<Discovery>()),
@@ -364,6 +364,13 @@ MainWindow::MainWindow(QWidget* parent)
         }
 
         host_ = std::make_unique<SessionHost>(*capture_, *input_, *identity_, *trust_);
+        host_->setPrivacyCurtain(privacy_curtain_.get());
+        host_->setPrivacyModeAllowed(wan_config_.privacy_mode_enabled);
+        {
+            const QSignalBlocker blocker(privacy_allowed_);
+            privacy_allowed_->setChecked(wan_config_.privacy_mode_enabled);
+        }
+        probePrivacyStatus();
         wan_host_ = std::make_unique<WanHostRuntime>(*identity_, *host_);
         {
             const QSignalBlocker blocker(ssh_enabled_);
@@ -622,6 +629,23 @@ void MainWindow::buildUi() {
             statusBar()->showMessage(tr("无法保存 SSH 通道设置 · %1").arg(text(error.what())), 6000);
         }
         probeLocalSsh();
+    });
+
+    privacy_allowed_ = new QCheckBox(tr("允许已信任设备开启防窥模式"), hostCard);
+    hostLayout->addWidget(privacy_allowed_);
+    privacy_status_ = valueLabel({}, hostCard, "muted");
+    privacy_status_->setWordWrap(true);
+    privacy_status_->setTextFormat(Qt::PlainText);
+    hostLayout->addWidget(privacy_status_);
+    connect(privacy_allowed_, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (!host_ || closing_) return;
+        wan_config_.privacy_mode_enabled = enabled;
+        host_->setPrivacyModeAllowed(enabled);
+        try {
+            wan_store_->save(wan_config_);
+        } catch (const std::exception& error) {
+            statusBar()->showMessage(tr("无法保存防窥设置 · %1").arg(text(error.what())), 6000);
+        }
     });
 
     side->addWidget(hostCard);
@@ -990,6 +1014,7 @@ void MainWindow::shutdown() {
     if (closing_) return;
     closing_ = true;
     if (ssh_probe_.joinable()) ssh_probe_.join();
+    if (privacy_probe_.joinable()) privacy_probe_.join();
 #ifdef LANREMOTE_HAS_WAYLAND
     if (portal_status_) {
         if (auto portal = waylandClipboardPortal()) portal->setPermissionLostCallback({});
@@ -1096,6 +1121,38 @@ void MainWindow::refreshPermission() {
     if (!capture) missing.append(tr("屏幕录制"));
     if (!input) missing.append(tr("输入控制"));
     permission_text_->setText(tr("本机被控需要系统授权：%1").arg(missing.join(tr("、"))));
+    probePrivacyStatus();
+}
+
+void MainWindow::probePrivacyStatus() {
+    if (!privacy_curtain_ || !privacy_status_ || closing_ || privacy_probe_running_) return;
+    privacy_probe_running_ = true;
+    privacy_probe_ = std::jthread([this] {
+        PrivacyCapabilities caps;
+        try {
+            caps = privacy_curtain_->capabilities();
+        } catch (const std::exception& error) {
+            caps.detail = error.what();
+        }
+        QMetaObject::invokeMethod(this, [this, caps = std::move(caps)] {
+            privacy_probe_running_ = false;
+            if (closing_ || !privacy_status_) return;
+            if (caps.supported) {
+                auto backend = tr("物理显示器");
+                if (caps.backend == "macos-sck-curtain") backend = tr("macOS 纯黑幕布");
+                if (caps.backend == "wayland-mutter-gamma") backend = tr("GNOME Wayland 硬件黑屏");
+                if (caps.backend == "x11-xrandr-gamma") backend = tr("X11 硬件黑屏");
+                if (caps.backend == "linux-logind-backlight") backend = tr("内置屏背光");
+                if (caps.backend == "linux-ddc-ci") backend = tr("DDC/CI 外接屏");
+                auto description = tr("防窥就绪：%1").arg(backend);
+                if (caps.supports_input_lock) description += tr(" · 支持锁本地键鼠");
+                if (caps.supports_audio_mute) description += tr(" · 支持自动静音");
+                privacy_status_->setText(description);
+            } else {
+                privacy_status_->setText(tr("当前桌面环境不支持物理黑屏防窥（%1）").arg(text(caps.detail)));
+            }
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::probeLocalSsh() {
@@ -2405,6 +2462,12 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
     callbacks.nativeVideoOutput = QGuiApplication::platformName() == QStringLiteral("cocoa") &&
         qgetenv("LANREMOTE_DISABLE_METAL") != "1" && qgetenv("LANREMOTE_DISABLE_MACOS_ZEROCOPY") != "1";
 #endif
+    callbacks.onPrivacyStateChanged = [this, state](PrivacyModeState privacy) {
+        QMetaObject::invokeMethod(this, [this, state, privacy = std::move(privacy)] {
+            if (viewer_state_ == state && viewer_window_) viewer_window_->setPrivacyState(privacy);
+        }, Qt::QueuedConnection);
+    };
+
     callbacks.onFrame = [this, state](RawVideoFrame frame) {
         {
             std::lock_guard lock(state->mutex);
@@ -2476,9 +2539,25 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
                     clipboard_->refresh();
                     if (viewer_) viewer_->clipboardChanged();
                 };
+                const auto device = std::ranges::find(saved_devices_, verifiedFp, &SavedDevice::fingerprint);
+                if (device != saved_devices_.end()) {
+                    const auto deviceId = device->id;
+                    viewer_window_->onPrivacyPreferences = [this, deviceId](bool automatic, bool lock, bool mute) {
+                        const auto entry = std::ranges::find(saved_devices_, deviceId, &SavedDevice::id);
+                        if (entry == saved_devices_.end()) return;
+                        entry->auto_privacy_mode = automatic;
+                        entry->privacy_lock_input = lock;
+                        entry->privacy_mute_audio = mute;
+                        saveDevicesToDisk();
+                    };
+                    viewer_window_->setPrivacyPreferences(device->auto_privacy_mode, device->privacy_lock_input,
+                                                          device->privacy_mute_audio);
+                }
                 viewer_window_->show();
             } else {
                 viewer_window_->setReconnecting(false, tr("网络已恢复连接"));
+                viewer_window_->refreshPrivacyCapabilities();
+                viewer_window_->setPrivacyState(viewer_->privacyState());
             }
             updateClipboardSessionState();
             clipboard_->refresh();

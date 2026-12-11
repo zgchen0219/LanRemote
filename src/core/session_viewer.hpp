@@ -2,6 +2,7 @@
 
 #include "core/drag_drop_controller.hpp"
 #include "core/types.hpp"
+#include "core/protocol.hpp"
 #include "net/channel.hpp"
 
 #include <chrono>
@@ -72,6 +73,7 @@ struct ViewerCallbacks {
     std::function<void(FileListResponse)> onRemoteFileList{};
     std::function<void()> onClipboardFilesTooLarge{};
     bool nativeVideoOutput{};
+    std::function<void(PrivacyModeState)> onPrivacyStateChanged{};
 };
 
 class SessionViewer {
@@ -89,6 +91,9 @@ public:
     void requestIdr();
     void selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fps, int max_width = 0, int max_height = 0,
                        std::string_view quality_mode = "clarity");
+    PrivacyCapabilities peerPrivacyCapabilities() const;
+    PrivacyModeState privacyState() const;
+    bool setPrivacyMode(const PrivacyModeRequest& request);
     OsType remoteOs() const noexcept;
     std::string peerFingerprint() const;
     std::string remoteHostName() const;

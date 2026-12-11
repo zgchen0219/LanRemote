@@ -43,13 +43,14 @@ function(lanremote_add_platform target)
         target_sources(${target} PRIVATE
             src/ui/metal_video_surface_macos.mm
             src/platform/macos/capture_sck.mm
+            src/platform/macos/privacy_macos.mm
             src/platform/macos/clipboard_macos.mm
             src/platform/macos/input_macos.mm
             src/platform/macos/dnd_macos.mm
             src/platform/macos/permission_macos.mm
             src/platform/macos/power_macos.mm)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-        foreach(framework Metal QuartzCore ScreenCaptureKit CoreFoundation CoreGraphics CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit UniformTypeIdentifiers)
+        foreach(framework Metal QuartzCore ScreenCaptureKit CoreFoundation CoreGraphics CoreAudio CoreMedia CoreVideo ApplicationServices AppKit Foundation IOKit UniformTypeIdentifiers)
             find_library(LANREMOTE_${framework}_FRAMEWORK ${framework} REQUIRED)
             target_link_libraries(${target} PRIVATE "${LANREMOTE_${framework}_FRAMEWORK}")
         endforeach()
@@ -84,5 +85,24 @@ function(lanremote_add_platform target)
         endif()
     else()
         message(FATAL_ERROR "LanRemote native backends require macOS or Linux/X11")
+    endif()
+endfunction()
+
+function(lanremote_add_privacy_recovery target)
+    if(APPLE)
+        target_sources(${target} PRIVATE src/platform/macos/privacy_audio.cpp)
+        target_link_libraries(${target} PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        pkg_check_modules(LANREMOTE_PRIVACY_X11 QUIET IMPORTED_TARGET x11 xrandr)
+        pkg_check_modules(LANREMOTE_DBUS QUIET IMPORTED_TARGET dbus-1)
+        target_sources(${target} PRIVATE src/platform/linux/privacy_linux.cpp)
+        if(LANREMOTE_PRIVACY_X11_FOUND)
+            target_link_libraries(${target} PRIVATE PkgConfig::LANREMOTE_PRIVACY_X11)
+            target_compile_definitions(${target} PRIVATE LANREMOTE_PRIVACY_HAS_XRANDR=1)
+        endif()
+        if(LANREMOTE_DBUS_FOUND)
+            target_link_libraries(${target} PRIVATE PkgConfig::LANREMOTE_DBUS)
+            target_compile_definitions(${target} PRIVATE LANREMOTE_HAS_DBUS=1)
+        endif()
     endif()
 endfunction()

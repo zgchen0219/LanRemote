@@ -82,6 +82,31 @@ public:
         lastDisplaySelection_ = DisplaySelection{id, bitrate_kbps, max_fps, max_width, max_height, std::string(quality_mode)};
     }
 
+    PrivacyCapabilities peerPrivacyCapabilities() const {
+        std::lock_guard lock(mutex_);
+        return privacyCaps_;
+    }
+
+    PrivacyModeState privacyState() const {
+        std::lock_guard lock(mutex_);
+        return privacyState_;
+    }
+
+    bool setPrivacyMode(const PrivacyModeRequest& req) {
+        std::lock_guard lock(mutex_);
+        if (!connected_ || finished_ || !control_) return false;
+        if (!control_->trySendPacket(makeJsonPacket(MsgType::PrivacyModeRequest, 0, encodePrivacyRequest(req)))) {
+            return false;
+        }
+        if (req.enabled) {
+            requestedPrivacy_ = req;
+        } else {
+            requestedPrivacy_.reset();
+            restorePrivacyOnReconnect_.reset();
+        }
+        return true;
+    }
+
     void run(const ViewerOptions& options, PreboundChannels bound, std::stop_token stop) {
         const auto cleanupChannels = [&] {
             const auto [control, media] = connections();
@@ -99,6 +124,9 @@ public:
             media_.reset();
             control_.reset();
             connected_ = false;
+            privacyState_ = {};
+            privacyCaps_ = {};
+            requestedPrivacy_.reset();
         };
 
         auto activeBound = std::move(bound);
@@ -369,6 +397,8 @@ private:
         {
             std::lock_guard lock(mutex_);
             transport_kind_ = kind;
+            privacyCaps_ = readPrivacyCapabilities(auth);
+            if (!auth.contains("privacy_mode")) privacyCaps_.detail = "legacy_peer";
             remoteHostName_ = auth.value("host_name", "");
         }
         remote_app_version_ = auth.value("app_version", "");
@@ -465,12 +495,33 @@ private:
                      {"max_fps", selection->max_fps}, {"max_width", selection->max_width},
                      {"max_height", selection->max_height}, {"quality_mode", selection->quality_mode}}));
             }
+            std::optional<PrivacyModeRequest> reapply;
+            {
+                std::lock_guard lock(mutex_);
+                if (privacyCaps_.allowed) reapply = restorePrivacyOnReconnect_;
+                else restorePrivacyOnReconnect_.reset();
+            }
+            if (reapply) setPrivacyMode(*reapply);
         }
     }
 
     void controlPacket(Packet packet) {
         try {
-            if (packet.header.type == MsgType::FileListResponse) {
+            if (packet.header.type == MsgType::PrivacyModeState) {
+                const auto state = decodePrivacyState(decodeJson(packet));
+                if (!state) return;
+                {
+                    std::lock_guard lock(mutex_);
+                    privacyState_ = *state;
+                    if (state->active && requestedPrivacy_) {
+                        restorePrivacyOnReconnect_ = requestedPrivacy_;
+                    } else if (!state->active) {
+                        restorePrivacyOnReconnect_.reset();
+                    }
+                    requestedPrivacy_.reset();
+                }
+                if (callbacks_.onPrivacyStateChanged) callbacks_.onPrivacyStateChanged(*state);
+            } else if (packet.header.type == MsgType::FileListResponse) {
                 if (const auto channels = office(); channels && channels->remoteFilePullAvailable()) {
                     auto response = std::get<FileListResponse>(decodeRemoteFileMessage(packet));
                     channels->noteRemoteFileResponse(response);
@@ -704,6 +755,10 @@ private:
     std::optional<std::uint32_t> nextVideoSequence_;
     std::optional<Clock::time_point> lastKeyRequest_;
     std::optional<DisplaySelection> lastDisplaySelection_;
+    PrivacyCapabilities privacyCaps_;
+    PrivacyModeState privacyState_;
+    std::optional<PrivacyModeRequest> requestedPrivacy_;
+    std::optional<PrivacyModeRequest> restorePrivacyOnReconnect_;
     bool awaitingKey_{true};
     std::string reason_;
     std::string lastServerFp_;
@@ -827,6 +882,21 @@ void SessionViewer::selectDisplay(std::uint32_t id, int bitrate_kbps, int max_fp
             {{"display_id", id}, {"bitrate_kbps", bitrate_kbps}, {"max_fps", max_fps},
              {"max_width", max_width}, {"max_height", max_height}, {"quality_mode", quality_mode}}));
     }
+}
+
+PrivacyCapabilities SessionViewer::peerPrivacyCapabilities() const {
+    const auto current = impl_->connection();
+    return current ? current->peerPrivacyCapabilities() : PrivacyCapabilities{};
+}
+
+PrivacyModeState SessionViewer::privacyState() const {
+    const auto current = impl_->connection();
+    return current ? current->privacyState() : PrivacyModeState{};
+}
+
+bool SessionViewer::setPrivacyMode(const PrivacyModeRequest& request) {
+    const auto current = impl_->connection();
+    return current && current->setPrivacyMode(request);
 }
 
 OsType SessionViewer::remoteOs() const noexcept {

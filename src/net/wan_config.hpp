@@ -33,6 +33,7 @@ struct WanConfig {
     bool bypass_tun_proxy{true};
     bool prevent_sleep_on_wan{false};
     std::vector<RecentWanPeer> recent_wan_peers;
+    bool privacy_mode_enabled{true};
     bool ssh_tunnel_enabled{true};
     std::uint16_t ssh_port{22};
 };

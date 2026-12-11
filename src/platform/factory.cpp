@@ -18,6 +18,7 @@ namespace lanremote::x11 {
 #endif
 
 void initialize();
+std::unique_ptr<IPrivacyCurtain> createPrivacyCurtain(IScreenCapturer* capturer);
 std::unique_ptr<IScreenCapturer> createScreenCapturer();
 std::unique_ptr<IInputInjector> createInputInjector();
 std::unique_ptr<IDragDropBackend> createDragDropBackend();
@@ -84,6 +85,10 @@ std::shared_ptr<wayland::WaylandPortal> waylandClipboardPortal() {
 #endif
 
 void initializePlatform() { native::initialize(); }
+
+std::unique_ptr<IPrivacyCurtain> createPrivacyCurtain(IScreenCapturer* capturer) {
+    return native::createPrivacyCurtain(capturer);
+}
 
 std::unique_ptr<IScreenCapturer> createScreenCapturer() {
 #ifdef LANREMOTE_HAS_WAYLAND
