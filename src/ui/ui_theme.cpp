@@ -532,6 +532,11 @@ QToolBar QToolButton:checked {
     color: %20;
     border-color: %8;
 }
+QToolBar QToolButton:disabled {
+    background-color: transparent;
+    color: %13;
+    border-color: transparent;
+}
 QToolBarExtension, QToolBar QToolButton#qt_toolbar_ext_button {
     padding: 0px;
     margin: 0px;

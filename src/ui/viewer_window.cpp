@@ -278,7 +278,7 @@ ViewerWindow::ViewerWindow(SessionViewer& session, QString peer_name, std::vecto
         sendFiles(QFileDialog::getOpenFileNames(this, tr("发送文件")));
     });
     transfers_ = new FileTransferPanel(this);
-    statusBar()->addPermanentWidget(transfers_, 1);
+    statusBar()->addWidget(transfers_, 1);
     transfers_->onCancel = [this](const std::string& id) { session_.cancelFile(id); };
     transfers_->onOpenDropDirectory = [this](const std::string& drag) {
         if (!session_.openDropDirectory(drag)) statusBar()->showMessage(tr("无法请求被控端打开目录"), 5000);
@@ -332,7 +332,11 @@ void ViewerWindow::refreshPrivacyCapabilities() {
     if (privacy_reconnecting_) detail = tr("连接正在恢复");
     else if (privacy_cooldown_) detail = tr("被控端本地已退出防窥模式（10 秒内不可重新开启）");
     else if (caps.detail == "legacy_peer") detail = tr("对端版本不支持防窥");
-    else if (!caps.supported) detail = tr("当前被控端桌面环境不支持物理黑屏防窥");
+    else if (!caps.supported) {
+        detail = caps.detail.empty()
+            ? tr("当前被控端桌面环境不支持物理黑屏防窥")
+            : tr("当前被控端桌面环境不支持物理黑屏防窥（%1）").arg(QString::fromStdString(caps.detail));
+    }
     else if (caps.detail == "trust_required") detail = tr("仅已信任设备可开启，首次配对请断开重连");
     else if (!caps.allowed) detail = tr("被控端已关闭防窥权限");
     privacy_button_->setToolTip(detail);

@@ -442,5 +442,37 @@ TEST(PrivacyWatchdog, OriginalMuteStateIsPreserved) {
     EXPECT_TRUE(privacyMuteTarget(true, false));
 }
 
+TEST(PrivacyWatchdog, HandlesLargeMultiMegabyteGammaSnapshot) {
+    int inPipe[2]{-1, -1};
+    int ackPipe[2]{-1, -1};
+    ASSERT_EQ(pipe(inPipe), 0);
+    ASSERT_EQ(pipe(ackPipe), 0);
+    std::string receivedPayload;
+    std::thread loop([&] {
+        runPrivacyWatchdogLoop(inPipe[0], ackPipe[1], [&](const Json& snapshot) {
+            receivedPayload = snapshot.value("b64", std::string{});
+            return true;
+        });
+        close(inPipe[0]);
+        close(ackPipe[1]);
+    });
+    const std::string payload(2U * 1024 * 1024 + 12345, 'A');
+    const std::string armLine = Json{{"op", "arm"}, {"snapshot", {{"count", 262145}, {"b64", payload}}}}.dump() + '\n';
+    std::size_t written = 0;
+    while (written < armLine.size()) {
+        const auto n = write(inPipe[1], armLine.data() + written, armLine.size() - written);
+        ASSERT_GT(n, 0);
+        written += static_cast<std::size_t>(n);
+    }
+    char ack[3]{};
+    ASSERT_EQ(read(ackPipe[0], ack, sizeof(ack)), 3);
+    EXPECT_EQ(std::string_view(ack, sizeof(ack)), "OK\n");
+    // Simulate parent crash by closing the command pipe without disarming.
+    close(inPipe[1]);
+    close(ackPipe[0]);
+    loop.join();
+    EXPECT_EQ(receivedPayload.size(), payload.size());
+}
+
 } // namespace
 } // namespace lanremote

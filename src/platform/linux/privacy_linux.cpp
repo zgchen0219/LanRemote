@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -180,11 +181,106 @@ bool applyAudio(const Json& audio, bool mute) {
 }
 
 #if defined(LANREMOTE_HAS_DBUS) || defined(LANREMOTE_PRIVACY_HAS_XRANDR)
-bool blackRamp(const Json& ramp) {
-    return ramp.is_array() && ramp.size() == 3 && std::ranges::all_of(ramp, [](const Json& channel) {
-        return channel.is_array() && channel.size() >= 2 &&
-               std::ranges::all_of(channel, [](const Json& value) { return value == 0; });
-    });
+constexpr std::size_t maxGammaRampEntries = 1U << 20; // Covers Intel i915/xe 262,145-entry multi-segment KMS LUTs.
+
+struct GammaRamp {
+    std::vector<std::uint16_t> red;
+    std::vector<std::uint16_t> green;
+    std::vector<std::uint16_t> blue;
+
+    bool valid() const noexcept {
+        return red.size() >= 2 && red.size() <= maxGammaRampEntries &&
+               green.size() == red.size() && blue.size() == red.size();
+    }
+
+    bool isBlack() const noexcept {
+        if (!valid()) return false;
+        const auto isZero = [](std::uint16_t v) { return v == 0; };
+        return std::ranges::all_of(red, isZero) &&
+               std::ranges::all_of(green, isZero) &&
+               std::ranges::all_of(blue, isZero);
+    }
+};
+
+std::string encodeBase64(const std::vector<std::uint8_t>& bytes) {
+    static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        const std::uint32_t v =
+            (static_cast<std::uint32_t>(bytes[i]) << 16) |
+            (i + 1 < bytes.size() ? static_cast<std::uint32_t>(bytes[i + 1]) << 8 : 0U) |
+            (i + 2 < bytes.size() ? static_cast<std::uint32_t>(bytes[i + 2]) : 0U);
+        out.push_back(table[(v >> 18) & 0x3FU]);
+        out.push_back(table[(v >> 12) & 0x3FU]);
+        out.push_back(i + 1 < bytes.size() ? table[(v >> 6) & 0x3FU] : '=');
+        out.push_back(i + 2 < bytes.size() ? table[v & 0x3FU] : '=');
+    }
+    return out;
+}
+
+std::optional<std::vector<std::uint8_t>> decodeBase64(std::string_view text) {
+    if (text.size() % 4 != 0) return {};
+    const auto valueOf = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::vector<std::uint8_t> out;
+    out.reserve((text.size() / 4) * 3);
+    for (std::size_t i = 0; i < text.size(); i += 4) {
+        const int a = valueOf(text[i]);
+        const int b = valueOf(text[i + 1]);
+        const bool pad2 = text[i + 2] == '=';
+        const bool pad3 = text[i + 3] == '=';
+        const int c = pad2 ? 0 : valueOf(text[i + 2]);
+        const int d = pad3 ? 0 : valueOf(text[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0 || (pad2 && !pad3) || ((pad2 || pad3) && i + 4 != text.size())) {
+            return {};
+        }
+        const auto v = static_cast<std::uint32_t>((a << 18) | (b << 12) | (c << 6) | d);
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFU));
+        if (!pad2) out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFU));
+        if (!pad3) out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    }
+    return out;
+}
+
+Json encodeRamp(const GammaRamp& ramp) {
+    const auto count = ramp.red.size();
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(count * 6);
+    for (const auto* channel : {&ramp.red, &ramp.green, &ramp.blue}) {
+        for (const auto value : *channel) {
+            bytes.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+            bytes.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFFU));
+        }
+    }
+    return {{"count", count}, {"b64", encodeBase64(bytes)}};
+}
+
+std::optional<GammaRamp> decodeRamp(const Json& data) {
+    if (!data.is_object()) return {};
+    const auto count = data.value("count", std::size_t{0});
+    if (count < 2 || count > maxGammaRampEntries || !data.contains("b64") || !data["b64"].is_string()) return {};
+    const auto bytes = decodeBase64(data["b64"].get_ref<const std::string&>());
+    if (!bytes || bytes->size() != count * 6) return {};
+    GammaRamp ramp;
+    ramp.red.resize(count);
+    ramp.green.resize(count);
+    ramp.blue.resize(count);
+    std::size_t offset = 0;
+    for (auto* channel : {&ramp.red, &ramp.green, &ramp.blue}) {
+        for (std::size_t i = 0; i < count; ++i) {
+            (*channel)[i] = static_cast<std::uint16_t>(
+                (*bytes)[offset] | (static_cast<std::uint16_t>((*bytes)[offset + 1]) << 8));
+            offset += 2;
+        }
+    }
+    return ramp;
 }
 #endif
 
@@ -215,7 +311,7 @@ Message method(const char* destination, const char* path, const char* interface,
 }
 
 Message send(DBusConnection* bus, const Message& request) {
-    return {bus && request ? dbus_connection_send_with_reply_and_block(bus, request.get(), 750, nullptr) : nullptr,
+    return {bus && request ? dbus_connection_send_with_reply_and_block(bus, request.get(), 3000, nullptr) : nullptr,
             &dbus_message_unref};
 }
 
@@ -260,14 +356,15 @@ std::optional<MutterResources> mutterResources(DBusConnection* bus) {
     return result;
 }
 
-Json mutterGamma(DBusConnection* bus, dbus_uint32_t serial, dbus_uint32_t crtc) {
+std::optional<GammaRamp> mutterGamma(DBusConnection* bus, dbus_uint32_t serial, dbus_uint32_t crtc) {
     auto request = method(mutterName, mutterPath, mutterName, "GetCrtcGamma");
     if (!request || !dbus_message_append_args(request.get(), DBUS_TYPE_UINT32, &serial, DBUS_TYPE_UINT32, &crtc,
                                                DBUS_TYPE_INVALID)) return {};
     auto reply = send(bus, request);
     DBusMessageIter fields;
     if (!reply || !dbus_message_iter_init(reply.get(), &fields)) return {};
-    auto ramp = Json::array();
+    GammaRamp ramp;
+    std::array<std::vector<std::uint16_t>*, 3> channels{&ramp.red, &ramp.green, &ramp.blue};
     for (int i = 0; i < 3; ++i) {
         if (dbus_message_iter_get_arg_type(&fields) != DBUS_TYPE_ARRAY ||
             dbus_message_iter_get_element_type(&fields) != DBUS_TYPE_UINT16) return {};
@@ -276,26 +373,29 @@ Json mutterGamma(DBusConnection* bus, dbus_uint32_t serial, dbus_uint32_t crtc) 
         const dbus_uint16_t* data{};
         int size{};
         dbus_message_iter_get_fixed_array(&values, &data, &size);
-        if (size < 2 || size > 65536) return {};
-        ramp.push_back(std::vector<dbus_uint16_t>(data, data + size));
+        if (size < 2 || static_cast<std::size_t>(size) > maxGammaRampEntries) return {};
+        channels[static_cast<std::size_t>(i)]->assign(data, data + size);
         dbus_message_iter_next(&fields);
     }
+    if (!ramp.valid()) return {};
     return ramp;
 }
 
-bool mutterSetGamma(DBusConnection* bus, dbus_uint32_t serial, dbus_uint32_t crtc, const Json& ramp, bool black) {
+bool mutterSetGamma(DBusConnection* bus, dbus_uint32_t serial, dbus_uint32_t crtc, const GammaRamp& ramp, bool black) {
+    static_assert(sizeof(dbus_uint16_t) == sizeof(std::uint16_t));
+    if (!ramp.valid()) return false;
     auto request = method(mutterName, mutterPath, mutterName, "SetCrtcGamma");
     if (!request) return false;
     DBusMessageIter fields;
     dbus_message_iter_init_append(request.get(), &fields);
     if (!dbus_message_iter_append_basic(&fields, DBUS_TYPE_UINT32, &serial) ||
         !dbus_message_iter_append_basic(&fields, DBUS_TYPE_UINT32, &crtc)) return false;
-    for (const auto& channel : ramp) {
-        const auto values = black ? std::vector<dbus_uint16_t>(channel.size()) : channel.get<std::vector<dbus_uint16_t>>();
-        const auto* ptr = values.data();
+    const std::vector<dbus_uint16_t> zeros(black ? ramp.red.size() : 0U, 0U);
+    for (const auto* channel : {&ramp.red, &ramp.green, &ramp.blue}) {
+        const auto* ptr = black ? zeros.data() : reinterpret_cast<const dbus_uint16_t*>(channel->data());
         DBusMessageIter array;
         if (!dbus_message_iter_open_container(&fields, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT16_AS_STRING, &array) ||
-            !dbus_message_iter_append_fixed_array(&array, DBUS_TYPE_UINT16, &ptr, static_cast<int>(values.size())) ||
+            !dbus_message_iter_append_fixed_array(&array, DBUS_TYPE_UINT16, &ptr, static_cast<int>(channel->size())) ||
             !dbus_message_iter_close_container(&fields, &array)) return false;
     }
     return static_cast<bool>(send(bus, request));
@@ -380,12 +480,13 @@ Json xrandrSnapshot(Display* display, const PrivacyEnableOptions& options) {
             std::ranges::find(outputs, options.active_display_id) == outputs.end()) continue;
 
         const std::unique_ptr<XRRCrtcGamma, decltype(&XRRFreeGamma)> gamma(XRRGetCrtcGamma(display, crtc), &XRRFreeGamma);
-        if (!gamma || gamma->size < 2 || gamma->size > 65536) return Json::array();
-        auto ramp = Json::array();
-        for (const auto* data : {gamma->red, gamma->green, gamma->blue}) {
-            ramp.push_back(std::vector<unsigned short>(data, data + gamma->size));
-        }
-        result.push_back({{"crtc", crtc}, {"ramp", std::move(ramp)}, {"outputs", outputs}});
+        if (!gamma || gamma->size < 2 || static_cast<std::size_t>(gamma->size) > maxGammaRampEntries) return Json::array();
+        GammaRamp ramp{
+            std::vector<std::uint16_t>(gamma->red, gamma->red + gamma->size),
+            std::vector<std::uint16_t>(gamma->green, gamma->green + gamma->size),
+            std::vector<std::uint16_t>(gamma->blue, gamma->blue + gamma->size),
+        };
+        result.push_back({{"crtc", crtc}, {"ramp", encodeRamp(ramp)}, {"outputs", outputs}});
     }
     return trap.sync() ? result : Json::array();
 }
@@ -396,11 +497,9 @@ bool xrandrSet(Display* display, const Json& items, bool black) {
     bool ok = true;
     for (const auto& item : items) {
         const auto crtc = item.at("crtc").get<RRCrtc>();
-        const auto& ramp = item.at("ramp");
+        const auto ramp = decodeRamp(item.at("ramp"));
         const auto size = XRRGetCrtcGammaSize(display, crtc);
-        if (size < 2 || ramp.size() != 3 || std::ranges::any_of(ramp, [size](const Json& channel) {
-            return channel.size() != static_cast<std::size_t>(size);
-        })) {
+        if (size < 2 || !ramp || ramp->red.size() != static_cast<std::size_t>(size)) {
             ok = false;
             continue;
         }
@@ -409,10 +508,11 @@ bool xrandrSet(Display* display, const Json& items, bool black) {
             ok = false;
             continue;
         }
-        std::array<unsigned short*, 3> channels{gamma->red, gamma->green, gamma->blue};
-        for (std::size_t i = 0; i < channels.size(); ++i) {
-            if (black) std::fill_n(channels[i], size, 0);
-            else std::ranges::copy(ramp[i].get<std::vector<unsigned short>>(), channels[i]);
+        std::array<unsigned short*, 3> dest{gamma->red, gamma->green, gamma->blue};
+        const std::array<const std::vector<std::uint16_t>*, 3> src{&ramp->red, &ramp->green, &ramp->blue};
+        for (std::size_t i = 0; i < dest.size(); ++i) {
+            if (black) std::fill_n(dest[i], size, 0);
+            else std::ranges::copy(*src[i], dest[i]);
         }
         XRRSetCrtcGamma(display, crtc, gamma.get());
         const std::unique_ptr<XRRCrtcGamma, decltype(&XRRFreeGamma)> verify(XRRGetCrtcGamma(display, crtc), &XRRFreeGamma);
@@ -464,7 +564,7 @@ bool ddcCandidate() {
     return bus && runTool({"ddcutil", "--version"}).has_value();
 }
 
-Json visualSnapshot(const PrivacyEnableOptions& options) {
+Json visualSnapshot(const PrivacyEnableOptions& options, bool encodeRamps = true) {
     Json snapshot{{"platform", "linux"}, {"backend", "none"}, {"gamma", Json::array()},
                   {"backlight", Json::array()}, {"audio", nullptr}};
     const auto session = detectLinuxSessionKind(environment("XDG_SESSION_TYPE"), environment("WAYLAND_DISPLAY"),
@@ -484,12 +584,14 @@ Json visualSnapshot(const PrivacyEnableOptions& options) {
         if (options.all_displays && locked != true) {
             if (const auto resources = mutterResources(bus.get())) {
                 for (const auto& [id, hardware] : resources->active) {
-                    auto ramp = mutterGamma(bus.get(), resources->serial, id);
-                    if (ramp.is_null()) {
+                    const auto ramp = mutterGamma(bus.get(), resources->serial, id);
+                    if (!ramp) {
                         snapshot["gamma"].clear();
                         break;
                     }
-                    snapshot["gamma"].push_back({{"crtc", id}, {"hardware", hardware}, {"ramp", std::move(ramp)}});
+                    snapshot["gamma"].push_back(encodeRamps
+                        ? Json{{"crtc", id}, {"hardware", hardware}, {"ramp", encodeRamp(*ramp)}}
+                        : Json{{"crtc", id}, {"hardware", hardware}});
                 }
                 if (!snapshot["gamma"].empty()) snapshot["backend"] = "wayland-mutter-gamma";
             }
@@ -518,6 +620,7 @@ Json visualSnapshot(const PrivacyEnableOptions& options) {
     static_cast<void>(onlyBuiltinConnected);
 #endif
     static_cast<void>(options);
+    static_cast<void>(encodeRamps);
     snapshot["wayland"] = session == LinuxSessionKind::Wayland;
     return snapshot;
 }
@@ -539,9 +642,15 @@ bool applyMutter(const Json& snapshot, bool black) {
             ok = !black && ok;
             continue;
         }
-        const auto& ramp = entry.at("ramp");
-        if (!mutterSetGamma(bus.get(), resources->serial, target->first, ramp, black) ||
-            (black && !blackRamp(mutterGamma(bus.get(), resources->serial, target->first)))) ok = false;
+        const auto ramp = decodeRamp(entry.at("ramp"));
+        if (!ramp || !mutterSetGamma(bus.get(), resources->serial, target->first, *ramp, black)) {
+            ok = false;
+            continue;
+        }
+        if (black) {
+            const auto verified = mutterGamma(bus.get(), resources->serial, target->first);
+            if (!verified || !verified->isBlack()) ok = false;
+        }
     }
     return ok;
 }
@@ -579,7 +688,7 @@ public:
     ~LinuxCurtain() override { disable(); }
 
     PrivacyCapabilities capabilities() const override {
-        const auto snapshot = visualSnapshot({});
+        const auto snapshot = visualSnapshot({}, false);
         const auto backend = snapshot.at("backend").get<std::string>();
         auto detail = std::string{};
         if (backend == "none") {
@@ -688,10 +797,16 @@ private:
                         const auto found = std::ranges::find_if(snapshot_["gamma"], [&](const Json& previous) {
                             return item["crtc"] == previous["crtc"] && item["outputs"] == previous["outputs"];
                         });
-                        if (found == snapshot_["gamma"].end() || item["ramp"].size() != (*found)["ramp"].size()) return true;
+                        if (found == snapshot_["gamma"].end() ||
+                            item["ramp"].value("count", std::size_t{0}) != (*found)["ramp"].value("count", std::size_t{0})) {
+                            return true;
+                        }
                     }
-                    if (std::ranges::any_of(current, [](const Json& item) { return !blackRamp(item.at("ramp")); }) &&
-                        !xrandrSet(escapeDisplay_.get(), snapshot_["gamma"], true)) return true;
+                    const bool needsReapply = std::ranges::any_of(current, [](const Json& item) {
+                        const auto ramp = decodeRamp(item.at("ramp"));
+                        return !ramp || !ramp->isBlack();
+                    });
+                    if (needsReapply && !xrandrSet(escapeDisplay_.get(), snapshot_["gamma"], true)) return true;
                 }
 #endif
                 if (snapshot_.at("backend") == "linux-logind-backlight" && !onlyBuiltinConnected()) return true;
@@ -712,12 +827,12 @@ private:
         bool changed = false;
         for (const auto& [id, hardware] : resources->active) {
             const auto ramp = mutterGamma(bus, resources->serial, id);
-            if (ramp.is_null()) return false;
+            if (!ramp) return false;
             const auto existing = std::ranges::find_if(next["gamma"], [&](const Json& entry) {
                 return hardware > 0 ? entry.at("hardware") == hardware : entry.at("crtc") == id;
             });
             if (existing == next["gamma"].end()) {
-                next["gamma"].push_back({{"crtc", id}, {"hardware", hardware}, {"ramp", ramp}});
+                next["gamma"].push_back({{"crtc", id}, {"hardware", hardware}, {"ramp", encodeRamp(*ramp)}});
                 changed = true;
             }
             if (changed && !watchdog_.arm(next)) return false;
@@ -725,7 +840,7 @@ private:
                 snapshot_ = next;
                 changed = false;
             }
-            if (!blackRamp(ramp) && !mutterSetGamma(bus, resources->serial, id, ramp, true)) return false;
+            if (!ramp->isBlack() && !mutterSetGamma(bus, resources->serial, id, *ramp, true)) return false;
         }
         return true;
     }

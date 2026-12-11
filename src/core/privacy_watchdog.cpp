@@ -29,7 +29,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-constexpr std::size_t snapshotLimit = 16 * 1024 * 1024;
+constexpr std::size_t snapshotLimit = 64 * 1024 * 1024;
 
 void closeFd(int& fd) {
     if (fd >= 0) close(std::exchange(fd, -1));
@@ -216,7 +216,7 @@ bool PrivacyWatchdogClient::muteAudio() {
 }
 
 bool PrivacyWatchdogClient::command(std::string_view line) {
-    const auto deadline = Clock::now() + 4s;
+    const auto deadline = Clock::now() + 8s;
     if (writeAll(input_, line, deadline)) {
         std::string reply;
         while (Clock::now() < deadline && reply.size() < 3) {
