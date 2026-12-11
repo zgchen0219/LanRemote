@@ -176,6 +176,8 @@ void deduplicateByFingerprint(std::vector<SavedDevice>& devices, const std::stri
             if (keep->os == OsType::Unknown && it->os != OsType::Unknown) {
                 keep->os = it->os;
             }
+            if (keep->ssh_user.empty()) keep->ssh_user = it->ssh_user;
+            if (keep->ssh_alias.empty()) keep->ssh_alias = it->ssh_alias;
             keep->pinned = keep->pinned || it->pinned;
             keep->last_connected_at = std::max(keep->last_connected_at, it->last_connected_at);
             it = devices.erase(it);
@@ -275,6 +277,8 @@ std::vector<SavedDevice> SavedDeviceStore::load() const noexcept {
             if (device.short_id.empty() && !device.fingerprint.empty()) {
                 device.short_id = deriveShortId(device.fingerprint);
             }
+            device.ssh_user = entry.value("ssh_user", std::string{});
+            device.ssh_alias = entry.value("ssh_alias", std::string{});
             const auto lastTransport = entry.value("last_transport", std::string{});
             if (lastTransport == "lan" || lastTransport == "wan") {
                 device.last_transport = lastTransport;
@@ -330,6 +334,8 @@ void SavedDeviceStore::save(const std::vector<SavedDevice>& devices) const {
             {"short_id", d.short_id},
             {"fingerprint", d.fingerprint},
             {"last_transport", d.last_transport},
+            {"ssh_user", d.ssh_user},
+            {"ssh_alias", d.ssh_alias},
             {"mode", modeToString(d.mode)},
             {"pinned", d.pinned},
             {"last_connected_at", d.last_connected_at},
@@ -458,6 +464,8 @@ std::string SavedDeviceStore::upsertManual(std::vector<SavedDevice>& devices, Sa
     if (found != devices.end()) {
         device.id = found->id;
         if (device.os == OsType::Unknown) device.os = found->os;
+        if (device.ssh_user.empty()) device.ssh_user = found->ssh_user;
+        if (device.ssh_alias.empty()) device.ssh_alias = found->ssh_alias;
         if (device.last_transport.empty()) device.last_transport = found->last_transport;
         if (device.last_connected_at == 0) device.last_connected_at = found->last_connected_at;
         id = device.id;

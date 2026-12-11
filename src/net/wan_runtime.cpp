@@ -289,6 +289,10 @@ ConnectionArbiter::WanConnect WanDialContext::connector() {
     return ConnectionArbiter::signaledQuic(impl_->io, *impl_->signal, *impl_->puncher, *impl_->quic);
 }
 
+void WanDialContext::stopSignaling() {
+    impl_->signal->stop();
+}
+
 std::string WanDialContext::boundInterface() const {
     return impl_->mux ? impl_->mux->boundInterface() : std::string{};
 }

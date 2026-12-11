@@ -234,6 +234,15 @@ void DeviceCard::showActionMenu(const QPoint& globalPos) {
             auto* edit = menu.addAction(tr("编辑设备信息…"));
             connect(edit, &QAction::triggered, this, [&chosen, cb = onEdit] { chosen = cb; });
 
+            if (data_.trusted && !data_.fingerprint.isEmpty()) {
+                auto* configure = menu.addAction(tr("配置 VS Code / SSH…"));
+                connect(configure, &QAction::triggered, this, [&chosen, cb = onConfigureSsh] { chosen = cb; });
+                if (!data_.ssh_alias.isEmpty()) {
+                    auto* open = menu.addAction(tr("用 VS Code 打开 (%1)").arg(data_.ssh_alias));
+                    connect(open, &QAction::triggered, this, [&chosen, cb = onOpenVsCodeSsh] { chosen = cb; });
+                }
+            }
+
             auto* copy = menu.addAction(tr("复制连接信息"));
             connect(copy, &QAction::triggered, this, [&chosen, cb = onCopyInfo] { chosen = cb; });
 

@@ -4,6 +4,7 @@
 #include "core/protocol.hpp"
 #include "core/session_host.hpp"
 #include "core/session_viewer.hpp"
+#include "core/ssh_config_writer.hpp"
 #include "net/discovery.hpp"
 #include "net/network_utils.hpp"
 #include "net/tls_context.hpp"
@@ -26,14 +27,17 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -42,7 +46,9 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPixmap>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
@@ -50,6 +56,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QStyle>
 #include <QSysInfo>
@@ -358,6 +365,12 @@ MainWindow::MainWindow(QWidget* parent)
 
         host_ = std::make_unique<SessionHost>(*capture_, *input_, *identity_, *trust_);
         wan_host_ = std::make_unique<WanHostRuntime>(*identity_, *host_);
+        {
+            const QSignalBlocker blocker(ssh_enabled_);
+            ssh_enabled_->setChecked(wan_config_.ssh_tunnel_enabled);
+        }
+        host_->setSshTunnelConfig({wan_config_.ssh_tunnel_enabled, wan_config_.ssh_port, 16});
+        probeLocalSsh();
 
         const bool allowPin = wan_config_.access_policy == "trusted_or_pin";
         wan_allow_pin_mode_ = allowPin;
@@ -434,6 +447,7 @@ MainWindow::MainWindow(QWidget* parent)
         host_enabled_->setEnabled(false);
         host_enabled_->setChecked(false);
         wan_enabled_->setEnabled(false);
+        ssh_enabled_->setEnabled(false);
         copy_card_->setEnabled(false);
         wan_settings_->setEnabled(false);
         show_fingerprint_->setEnabled(false);
@@ -591,6 +605,24 @@ void MainWindow::buildUi() {
     show_fingerprint_ = new QPushButton(tr("完整"), hostCard);
     show_fingerprint_->setAccessibleName(tr("查看完整证书指纹"));
     addInfoRow(tr("指纹"), fingerprint_label_, show_fingerprint_);
+
+    ssh_enabled_ = new QCheckBox(tr("允许已信任设备 SSH 直连"), hostCard);
+    hostLayout->addWidget(ssh_enabled_);
+    ssh_status_ = valueLabel({}, hostCard, "muted");
+    ssh_status_->setWordWrap(true);
+    ssh_status_->hide();
+    hostLayout->addWidget(ssh_status_);
+    connect(ssh_enabled_, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (!host_ || closing_) return;
+        wan_config_.ssh_tunnel_enabled = enabled;
+        host_->setSshTunnelConfig({enabled, wan_config_.ssh_port, 16});
+        try {
+            wan_store_->save(wan_config_);
+        } catch (const std::exception& error) {
+            statusBar()->showMessage(tr("无法保存 SSH 通道设置 · %1").arg(text(error.what())), 6000);
+        }
+        probeLocalSsh();
+    });
 
     side->addWidget(hostCard);
 
@@ -957,6 +989,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 void MainWindow::shutdown() {
     if (closing_) return;
     closing_ = true;
+    if (ssh_probe_.joinable()) ssh_probe_.join();
 #ifdef LANREMOTE_HAS_WAYLAND
     if (portal_status_) {
         if (auto portal = waylandClipboardPortal()) portal->setPermissionLostCallback({});
@@ -1063,6 +1096,146 @@ void MainWindow::refreshPermission() {
     if (!capture) missing.append(tr("屏幕录制"));
     if (!input) missing.append(tr("输入控制"));
     permission_text_->setText(tr("本机被控需要系统授权：%1").arg(missing.join(tr("、"))));
+}
+
+void MainWindow::probeLocalSsh() {
+    ssh_status_->setVisible(wan_config_.ssh_tunnel_enabled);
+    if (!wan_config_.ssh_tunnel_enabled || ssh_probe_running_) return;
+    ssh_status_->setText(tr("正在检测本机 SSH 服务…"));
+    ssh_probe_running_ = true;
+    ssh_probe_ = std::jthread([this, port = wan_config_.ssh_port] {
+        bool reachable = false;
+        try {
+            reachable = SshTunnelManager::probeLocalSsh(port);
+        } catch (const std::exception&) {
+        }
+        QMetaObject::invokeMethod(this, [this, port, reachable] {
+            ssh_probe_running_ = false;
+            if (closing_ || !wan_config_.ssh_tunnel_enabled) return;
+            ssh_status_->setText(reachable
+                ? tr("SSH 通道已就绪 · 127.0.0.1:%1（仅限已信任设备）").arg(port)
+                : tr("未检测到本机 SSH 服务（Ubuntu 请安装 openssh-server；macOS 请在系统设置→通用→共享开启远程登录）"));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::openVsCodeSsh(const QString& alias) {
+    QString code = QStandardPaths::findExecutable(QStringLiteral("code"));
+#ifdef __APPLE__
+    if (code.isEmpty()) {
+        for (const auto& candidate : {
+                 QStringLiteral("/usr/local/bin/code"),
+                 QStringLiteral("/opt/homebrew/bin/code"),
+                 QStringLiteral("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")}) {
+            const QFileInfo info(candidate);
+            if (info.exists() && info.isExecutable()) {
+                code = candidate;
+                break;
+            }
+        }
+    }
+#endif
+    const auto authority = QStringLiteral("ssh-remote+") + alias;
+    if ((!code.isEmpty() && QProcess::startDetached(code, {QStringLiteral("--remote"), authority})) ||
+        QDesktopServices::openUrl(QUrl(QStringLiteral("vscode://vscode-remote/") + authority))) {
+        return;
+    }
+    statusBar()->showMessage(tr("无法启动 VS Code · %1").arg(alias), 6000);
+}
+
+void MainWindow::configureSsh(const std::string& deviceId) {
+    const auto saved = SavedDeviceStore::findById(saved_devices_, deviceId);
+    if (!saved || !trust_ || saved->fingerprint.empty() || !trust_->contains(saved->fingerprint)) return;
+    const auto shortId = SavedDeviceStore::deriveShortId(saved->fingerprint);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("配置 VS Code / SSH · %1").arg(text(saved->name)));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* fields = new QFormLayout;
+    auto* alias = new QLineEdit(text(saved->ssh_alias.empty() ? suggestSshAlias(saved->name, shortId) : saved->ssh_alias), &dialog);
+    auto* user = new QLineEdit(text(saved->ssh_user), &dialog);
+    auto* mode = new QComboBox(&dialog);
+    mode->addItem(tr("跟随设备设置"), text(SavedDeviceStore::modeToString(saved->mode)));
+    mode->addItem(tr("自动"), QStringLiteral("auto"));
+    mode->addItem(tr("仅局域网"), QStringLiteral("lan"));
+    mode->addItem(tr("仅公网"), QStringLiteral("wan"));
+    fields->addRow(tr("SSH 别名"), alias);
+    fields->addRow(tr("远程用户名"), user);
+    fields->addRow(tr("连接方式"), mode);
+    layout->addLayout(fields);
+    auto* preview = new QPlainTextEdit(&dialog);
+    preview->setReadOnly(true);
+    preview->setAccessibleName(tr("SSH 配置预览"));
+    layout->addWidget(preview);
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    auto* write = actions->addButton(tr("写入 ~/.ssh/config"), QDialogButtonBox::ActionRole);
+    auto* copy = actions->addButton(tr("复制配置片段"), QDialogButtonBox::ActionRole);
+    auto* open = actions->addButton(tr("用 VS Code 打开"), QDialogButtonBox::ActionRole);
+    layout->addWidget(actions);
+    const auto entry = [&] {
+        return SshConfigEntry{deviceId, alias->text().toStdString(), user->text().toStdString(), shortId,
+                              QCoreApplication::applicationFilePath().toStdString(),
+                              mode->currentData().toString().toStdString()};
+    };
+    const auto updatePreview = [&] {
+        bool valid = true;
+        try {
+            preview->setPlainText(text(formatSshConfigBlock(entry())));
+        } catch (const std::exception& error) {
+            preview->setPlainText(text(error.what()));
+            valid = false;
+        }
+        write->setEnabled(valid);
+        copy->setEnabled(valid);
+        open->setEnabled(valid);
+    };
+    std::string lastWritten;
+    bool changed = false;
+    const auto save = [&] {
+        try {
+            auto values = entry();
+            auto block = formatSshConfigBlock(values);
+            if (block == lastWritten) return true;
+            auto devices = saved_devices_;
+            const auto device = std::ranges::find_if(devices, [&](const auto& d) { return d.id == deviceId; });
+            if (device == devices.end() || device->fingerprint != saved->fingerprint ||
+                !trust_->contains(saved->fingerprint)) {
+                throw std::runtime_error("SSH device is no longer trusted");
+            }
+            device->ssh_alias = values.alias;
+            device->ssh_user = values.user;
+            saved_store_->save(devices);
+            try {
+                upsertSshConfig(std::filesystem::path(QDir::homePath().toStdString()) / ".ssh" / "config", values);
+            } catch (...) {
+                saved_store_->save(saved_devices_);
+                throw;
+            }
+            saved_devices_ = std::move(devices);
+            lastWritten = std::move(block);
+            changed = true;
+            statusBar()->showMessage(tr("已写入 SSH 配置 · 可用 ssh-copy-id %1 配置公钥免密").arg(alias->text()), 7000);
+            return true;
+        } catch (const std::exception& error) {
+            QMessageBox::warning(&dialog, tr("无法写入 SSH 配置"), text(error.what()));
+            return false;
+        }
+    };
+    connect(alias, &QLineEdit::textChanged, &dialog, updatePreview);
+    connect(user, &QLineEdit::textChanged, &dialog, updatePreview);
+    connect(mode, &QComboBox::currentIndexChanged, &dialog, updatePreview);
+    connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(write, &QPushButton::clicked, &dialog, [&] { save(); });
+    connect(copy, &QPushButton::clicked, &dialog, [&] { clipboard_->copyLocalText(preview->toPlainText()); });
+    connect(open, &QPushButton::clicked, &dialog, [&] {
+        if (save()) {
+            openVsCodeSsh(alias->text());
+            dialog.accept();
+        }
+    });
+    updatePreview();
+    dialog.resize(610, 460);
+    dialog.exec();
+    if (changed) rebuildDeviceList();
 }
 
 void MainWindow::toggleHost(bool enabled) {
@@ -1715,6 +1888,8 @@ void MainWindow::rebuildDeviceList() {
                 card.lan_port = d->lan_port;
                 card.short_id = text(d->short_id);
                 card.fingerprint = text(d->fingerprint);
+                card.ssh_alias = text(d->ssh_alias);
+                card.ssh_user = text(d->ssh_user);
                 card.last_transport = text(d->last_transport);
                 card.mode = d->mode;
                 card.pinned = d->pinned;
@@ -1740,6 +1915,13 @@ void MainWindow::rebuildDeviceList() {
                     if (SavedDeviceStore::setPinned(saved_devices_, id, pinned)) {
                         saveDevicesToDisk();
                         rebuildDeviceList();
+                    }
+                };
+                widget->onConfigureSsh = [this, id] { configureSsh(id); };
+                widget->onOpenVsCodeSsh = [this, id] {
+                    if (const auto device = SavedDeviceStore::findById(saved_devices_, id);
+                        device && trust_ && !device->fingerprint.empty() && trust_->contains(device->fingerprint)) {
+                        openVsCodeSsh(text(device->ssh_alias));
                     }
                 };
                 widget->onEdit = [this, id] {

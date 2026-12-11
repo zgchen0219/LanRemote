@@ -41,6 +41,8 @@ public:
     SignalClient& operator=(const SignalClient&) = delete;
 
     void start();
+    // May be called off the mux event loop. Leaves data and relay routes active.
+    void stop();
     // Re-register the current source port and wait for a fresh acknowledgement.
     void refresh();
     // Send a registration keepalive without clearing current online status.

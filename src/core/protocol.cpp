@@ -28,6 +28,9 @@ namespace lanremote {
 namespace {
 
 constexpr std::size_t payloadLimit(MsgType type) {
+    if (type == MsgType::TunnelData) return tunnelMaxChunkSize;
+    if (type == MsgType::TunnelEof) return 0;
+    if (type == MsgType::TunnelClose) return 256;
     if (isRemoteFileMessage(type)) return remoteFilePayloadLimit;
     return isDragMessage(type) ? dragPayloadLimit : maxPayloadSize;
 }
@@ -59,6 +62,7 @@ void require(bool valid, const char* message) {
 void validateHeader(const PacketHeader& header) {
     require(header.magic == packetMagic, "Invalid packet magic");
     require(header.version == packetVersion, "Unsupported packet version");
+    require(!isTunnelMessage(header.type) || header.seq_or_ts == sshTunnelId, "Invalid tunnel ID");
     require(header.payload_len <= payloadLimit(header.type), "Payload exceeds message limit");
 }
 
@@ -148,6 +152,7 @@ PacketHeader decodeHeader(ByteView data) {
 
 Packet makePacket(MsgType type, std::uint32_t seq_or_ts, std::vector<std::uint8_t> payload) {
     require(payload.size() <= payloadLimit(type), "Payload exceeds message limit");
+    require(!isTunnelMessage(type) || seq_or_ts == sshTunnelId, "Invalid tunnel ID");
     return {{packetMagic, packetVersion, type, static_cast<std::uint32_t>(payload.size()), seq_or_ts},
             std::move(payload)};
 }

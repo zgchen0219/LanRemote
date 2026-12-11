@@ -150,6 +150,12 @@ WanConfig WanConfigStore::load() const noexcept {
         config.psk_hex = doc.value("psk_hex", std::string{});
         config.access_policy = sanitizePolicy(doc.value("access_policy", std::string{"trusted_only"}));
         config.bypass_tun_proxy = doc.value("bypass_tun_proxy", true);
+        if (const auto it = doc.find("ssh_tunnel_enabled"); it != doc.end() && it->is_boolean()) {
+            config.ssh_tunnel_enabled = it->get<bool>();
+        }
+        if (const auto it = doc.find("ssh_port"); it != doc.end() && it->is_number_integer()) {
+            if (*it >= 1 && *it <= 65535) config.ssh_port = it->get<std::uint16_t>();
+        }
         config.prevent_sleep_on_wan = doc.value("prevent_sleep_on_wan", false);
 
         if (const auto it = doc.find("recent_wan_peers"); it != doc.end() && it->is_array()) {
@@ -212,6 +218,8 @@ void WanConfigStore::save(const WanConfig& config) const {
         {"psk_hex", config.psk_hex},
         {"access_policy", sanitizePolicy(config.access_policy)},
         {"bypass_tun_proxy", config.bypass_tun_proxy},
+        {"ssh_tunnel_enabled", config.ssh_tunnel_enabled},
+        {"ssh_port", config.ssh_port ? config.ssh_port : 22},
         {"prevent_sleep_on_wan", config.prevent_sleep_on_wan},
         {"recent_wan_peers", std::move(peers)},
     };

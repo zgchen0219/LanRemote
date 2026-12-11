@@ -1033,6 +1033,7 @@ struct SessionHost::Impl {
                 slot.worker.join();
             }
         }
+        sshTunnels.stop();
         if (active) {
             active->stop();
             active.reset();
@@ -1050,7 +1051,17 @@ struct SessionHost::Impl {
         const auto& connection = channels.control;
         const auto hello = expect(*connection, MsgType::ChannelHello, 2s);
         const auto channel = hello.at("channel").get<std::string>();
+        if (channel == "ssh_tunnel") {
+            authenticateSsh(connection, hello);
+            return;
+        }
         if (channel == "control") {
+            if (sshOnlyMode) {
+                connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0,
+                    {{"ok", false}, {"reason", "Host is running in SSH-only mode"}}));
+                connection->close();
+                return;
+            }
             authenticate(channels, hello);
             return;
         }
@@ -1066,6 +1077,39 @@ struct SessionHost::Impl {
             }
         }
         channels.cancel();
+    }
+
+    void authenticateSsh(const std::shared_ptr<IChannel>& connection, const Json& hello) {
+        const auto reject = [&](std::string_view reason) {
+            connection->sendPacket(makeJsonPacket(MsgType::AuthResult, 0, {{"ok", false}, {"reason", reason}}));
+            connection->close();
+        };
+        const auto& remote = connection->getPeerFingerprintSha256();
+        const auto wanDisabled = [&] {
+            return connection->transportKind() != TransportKind::LanTls && wanPolicy == WanAccessPolicy::Disabled;
+        };
+        if (!sshTunnels.config().enabled) return reject("SSH tunneling is disabled");
+        if (wanDisabled()) return reject("WAN access is disabled");
+        if (!trust.contains(remote)) return reject("SSH tunneling requires a trusted device");
+        auto name = hello.value("device_name", "LanRemote SSH");
+        if (name.size() > 255 || hello.value("protocol_version", 0) != 1) {
+            return reject("Invalid SSH tunnel hello");
+        }
+        connection->sendPacket(makeJsonPacket(MsgType::AuthChallenge, 0,
+            {{"nonce_hex", generateRandomHex(32)}, {"salt_hex", generateRandomHex(16)}}));
+        const auto response = expect(*connection, MsgType::AuthResponse, 3s);
+        if (!constantTimeEquals(remote, response.value("client_fingerprint", "")) ||
+            !response.value("trusted_reconnect", false) || response.contains("hmac_hex") ||
+            !trust.contains(remote)) {
+            return reject("SSH tunneling requires a trusted device");
+        }
+        if (wanDisabled()) return reject("WAN access is disabled");
+        // Refresh under the trust file's exclusive lock, without recreating a
+        // trust entry removed while the loopback connection was in progress.
+        const auto reason = sshTunnels.admit(connection, name, hello.value("ssh_delivery_ack", false), [&] {
+            return !wanDisabled() && trust.refreshTrusted(remote, name);
+        });
+        if (!reason.empty()) reject(reason);
     }
 
     void authenticate(const PreboundChannels& channels, const Json& hello) {
@@ -1289,6 +1333,8 @@ struct SessionHost::Impl {
     bool accepting{};
     std::mutex activeMutex;
     PinRateLimiter pinLimiter;
+    SshTunnelManager sshTunnels;
+    std::atomic<bool> sshOnlyMode{};
     std::atomic<WanAccessPolicy> wanPolicy{WanAccessPolicy::TrustedOnly};
     std::function<void(std::string)> onPinRotated;
     std::shared_ptr<HostSession> active;
@@ -1311,11 +1357,13 @@ void SessionHost::start(std::string pin, std::string_view address, std::uint16_t
     if (impl_->worker.joinable()) {
         throw std::logic_error("Host is already listening");
     }
-    setPin(std::move(pin));
+    if (!impl_->sshOnlyMode || !pin.empty()) setPin(std::move(pin));
     impl_->server = std::make_unique<TlsServer>(impl_->identity, address, port);
     try {
+        impl_->sshTunnels.start();
         impl_->startAccepting();
     } catch (...) {
+        impl_->sshTunnels.stop();
         impl_->server.reset();
         throw;
     }
@@ -1355,6 +1403,14 @@ std::string SessionHost::currentPin() const {
 void SessionHost::setWanAccessPolicy(WanAccessPolicy policy) {
     impl_->wanPolicy = policy;
 }
+
+void SessionHost::setSshTunnelConfig(SshTunnelConfig config) { impl_->sshTunnels.setConfig(config); }
+void SessionHost::setSshOnlyMode(bool enabled) {
+    std::lock_guard lock(impl_->lifecycle);
+    if (impl_->worker.joinable()) throw std::logic_error("SSH-only mode must be set before starting Host");
+    impl_->sshOnlyMode = enabled;
+}
+std::size_t SessionHost::activeSshTunnelCount() const { return impl_->sshTunnels.activeCount(); }
 
 void SessionHost::setSessionStateCallback(std::function<void(bool)> callback, std::function<void()> bulkReady) {
     std::lock_guard lock(impl_->stateMutex);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LanRemote VERSION 0.5.4 LANGUAGES C CXX)
+project(LanRemote VERSION 0.5.5 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -60,6 +60,8 @@ endif()
 add_library(lanremote_core STATIC
     src/core/protocol.cpp src/core/keycode_map.cpp
     src/core/session_host.cpp src/core/session_viewer.cpp
+    src/core/ssh_tunnel_stream.cpp src/core/ssh_tunnel_host.cpp
+    src/core/ssh_tunnel_client.cpp src/core/ssh_config_writer.cpp
     src/core/clipboard_sync.cpp src/core/file_transfer.cpp src/core/office_channels.cpp
     src/core/staging_store.cpp src/core/drag_drop_controller.cpp
     src/core/host_idle.cpp src/core/office_keys.cpp
@@ -124,7 +126,7 @@ if(LANREMOTE_BUILD_GUI)
     target_compile_definitions(lanremote PRIVATE LANREMOTE_HAS_GUI=1)
 endif()
 target_compile_definitions(lanremote PRIVATE LANREMOTE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(lanremote PRIVATE lanremote_core)
+target_link_libraries(lanremote PRIVATE lanremote_core spdlog::spdlog)
 # Keep the T014 core transport in the shipped executable before the T015
 # desktop entry points start referencing it.
 set_property(TARGET lanremote PROPERTY LINK_LIBRARY_OVERRIDE_lanremote_core WHOLE_ARCHIVE)
@@ -155,11 +157,14 @@ if(LANREMOTE_BUILD_TESTS)
         tests/test_office_policy.cpp tests/test_file_transfer_reliability.cpp
         tests/test_wayland_support.cpp tests/test_wan_foundation.cpp
         tests/test_quic_session_loopback.cpp tests/test_wan_abr_and_reconnect.cpp
-        tests/test_saved_devices.cpp)
+        tests/test_saved_devices.cpp tests/test_ssh_tunnel.cpp)
     target_link_libraries(lanremote_tests PRIVATE lanremote_core GTest::gtest_main)
     lanremote_warnings(lanremote_tests)
     include(GoogleTest)
-    gtest_discover_tests(lanremote_tests PROPERTIES TIMEOUT 20)
+    gtest_discover_tests(lanremote_tests TEST_FILTER "-SshTunnel.WanQuicTunnelTransfersBinaryAndSurvivesKeepalive"
+        PROPERTIES TIMEOUT 20)
+    gtest_discover_tests(lanremote_tests TEST_FILTER "SshTunnel.WanQuicTunnelTransfersBinaryAndSurvivesKeepalive"
+        PROPERTIES TIMEOUT 30)
 
     if(LANREMOTE_BUILD_SIGNAL_SERVER)
         target_sources(lanremote_tests PRIVATE tests/test_signal_and_punch.cpp)

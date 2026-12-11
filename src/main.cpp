@@ -1,6 +1,9 @@
+#include "core/session_host.hpp"
+#include "core/ssh_tunnel_client.hpp"
 #include "net/discovery.hpp"
 #include "net/nat_puncher.hpp"
 #include "net/signal_client.hpp"
+#include "net/saved_devices.hpp"
 #include "net/tls_context.hpp"
 #include "net/trust_store.hpp"
 #include "net/wan_config.hpp"
@@ -8,25 +11,37 @@
 
 #include <asio/signal_set.hpp>
 #include <asio/steady_timer.hpp>
+#include <cerrno>
 #include <charconv>
 #include <openssl/crypto.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/spdlog.h>
 
 #include <chrono>
 #include <csignal>
+#include <cstdint>
+#include <ctime>
+#include <fcntl.h>
+#include <functional>
+#include <iomanip>
 #include <iostream>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 #ifdef LANREMOTE_HAS_GUI
-#include "core/session_host.hpp"
 #include "platform/factory.hpp"
 #include "ui/main_window.hpp"
 #include "ui/ui_theme.hpp"
 
 #include <QApplication>
 #include <QSurfaceFormat>
-#include <unistd.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #endif
@@ -57,7 +72,6 @@ const char* natName(lanremote::signal::NatType nat) {
     return "Unknown";
 }
 
-#ifdef LANREMOTE_HAS_GUI
 std::string keyToHex(const lanremote::signal::Key& key) {
     constexpr std::string_view hex = "0123456789abcdef";
     std::string out;
@@ -68,7 +82,6 @@ std::string keyToHex(const lanremote::signal::Key& key) {
     }
     return out;
 }
-#endif
 
 bool parseBoolFlag(int& index, int argc, char** argv) {
     if (index + 1 < argc) {
@@ -243,57 +256,102 @@ int runWanProbe(int argc, char** argv) {
     return success ? 0 : 1;
 }
 
-#ifdef LANREMOTE_HAS_GUI
 volatile std::sig_atomic_t stopHost{};
 
 void onSignal(int) { stopHost = 1; }
 
-void runHeadlessHost(int argc, char** argv) {
-    std::string pin;
-    std::uint16_t port{17890};
-    std::string signalServer;
-    std::string signalV6;
-    const char* signalPskFile = nullptr;
-    bool wanAllowPin = false;
-    bool wanBypassTun = true;
-    for (int index = 2; index < argc; ++index) {
-        const std::string_view option = argv[index];
-        if (option == "--wan-allow-pin") {
-            wanAllowPin = parseBoolFlag(index, argc, argv);
-            continue;
-        }
-        if (option == "--wan-bypass-tun") {
-            wanBypassTun = parseBoolFlag(index, argc, argv);
-            continue;
-        }
-        if (index + 1 >= argc) {
-            throw std::invalid_argument("Expected a value after " + std::string(argv[index]));
-        }
-        const std::string_view value = argv[++index];
-        if (option == "--pin") {
-            pin = value;
-        } else if (option == "--port") {
-            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), port);
-            if (error != std::errc{} || end != value.data() + value.size()) {
-                throw std::invalid_argument("Port must be between 0 and 65535");
+unsigned parseNumber(std::string_view value, unsigned low, unsigned high, std::string_view option) {
+    unsigned result{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (error != std::errc{} || end != value.data() + value.size() || result < low || result > high) {
+        throw std::invalid_argument(std::string(option) + " must be between " + std::to_string(low) +
+            " and " + std::to_string(high));
+    }
+    return result;
+}
+
+void runProxy(int argc, char** argv) {
+    using namespace lanremote;
+    spdlog::set_default_logger(spdlog::stderr_color_mt("lanremote-ssh"));
+    SshProxyOptions options;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--device" || arg == "--mode" || arg == "--timeout") {
+            if (++i == argc) throw std::invalid_argument("Missing value for SSH proxy option");
+            const std::string_view value = argv[i];
+            if (arg == "--device" && options.device.empty()) options.device = value;
+            else if (arg == "--timeout") options.timeout = std::chrono::seconds(parseNumber(value, 1, 60, arg));
+            else if (arg == "--mode") {
+                if (value == "auto") options.mode = ConnectionMode::PreferLan;
+                else if (value == "lan") options.mode = ConnectionMode::LanOnly;
+                else if (value == "wan") options.mode = ConnectionMode::WanOnly;
+                else throw std::invalid_argument("--mode must be auto, lan or wan");
+            } else throw std::invalid_argument("Specify one SSH device");
+        } else if (!arg.starts_with("--") && options.device.empty()) {
+            options.device = arg;
+        } else throw std::invalid_argument("Unknown SSH proxy argument");
+    }
+    // Only the tunnel writes to the original stdout. Even diagnostics below
+    // the C++ logging layer now use stderr.
+    const auto payload = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0);
+    if (payload < 0) throw std::system_error(errno, std::generic_category(), "Duplicate SSH stdout");
+    if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        const auto error = errno;
+        ::close(payload);
+        throw std::system_error(error, std::generic_category(), "Redirect SSH diagnostics");
+    }
+    runSshProxy(options, STDIN_FILENO, payload);
+}
+
+void runTrust(int argc, char** argv, std::string_view command) {
+    using namespace lanremote;
+    if (command == "--trust-list") {
+        if (argc != 2) throw std::invalid_argument("--trust-list takes no arguments");
+        const auto peers = TrustStore().list();
+        std::cout << "Trusted devices: " << peers.size() << '\n';
+        for (const auto& entry : peers) {
+            const auto when = static_cast<std::time_t>(entry.peer.last_seen);
+            std::tm utc{};
+            gmtime_r(&when, &utc);
+            auto name = entry.peer.device_name;
+            for (auto& ch : name) {
+                if (static_cast<unsigned char>(ch) < 32 || ch == 127) ch = '?';
             }
-        } else if (option == "--signal-server") {
-            signalServer = value;
-        } else if (option == "--signal-v6") {
-            signalV6 = value;
-        } else if (option == "--signal-psk-file") {
-            signalPskFile = argv[index];
-        } else {
-            throw std::invalid_argument("Unknown Host option");
+            std::cout << name << '\t' << SavedDeviceStore::deriveShortId(entry.fingerprint)
+                      << '\t' << entry.fingerprint.substr(0, 12) << '\t'
+                      << std::put_time(&utc, "%Y-%m-%d %H:%M:%S UTC") << '\n';
         }
+        return;
     }
-    if (pin.size() != 6 || pin.find_first_not_of("0123456789") != std::string::npos) {
-        throw std::invalid_argument("--pin requires six decimal digits");
+    if (command == "--trust-add") {
+        if (argc != 3 && (argc != 5 || std::string_view(argv[3]) != "--name")) {
+            throw std::invalid_argument("Usage: --trust-add FINGERPRINT_OR_CARD [--name NAME]");
+        }
+        const auto card = WanConfigStore::parseDeviceCard(argv[2]);
+        if (!card || card->fingerprint.empty()) throw std::invalid_argument("Expected a full SHA-256 fingerprint");
+        std::string name = argc == 5 ? argv[4] : card->name;
+        if (name.empty()) name = SavedDeviceStore::deriveShortId(card->fingerprint);
+        if (name.size() > 255) throw std::invalid_argument("Device name exceeds 255 bytes");
+        TrustStore().remember(card->fingerprint, name);
+        std::cout << "Trusted device added: " << SavedDeviceStore::deriveShortId(card->fingerprint) << '\n';
+        return;
     }
+    if (argc != 3) throw std::invalid_argument("Usage: --trust-remove FINGERPRINT_OR_PREFIX");
+    std::string prefix;
+    for (auto ch : std::string_view(argv[2])) {
+        if (ch == ':') continue;
+        if (ch >= 'A' && ch <= 'F') ch = static_cast<char>(ch - 'A' + 'a');
+        prefix += ch;
+    }
+    if (!TrustStore().forgetMatching(prefix)) throw std::invalid_argument("No trusted device matches that fingerprint");
+    std::cout << "Trusted device removed\n";
+}
+
+#ifdef LANREMOTE_HAS_GUI
+bool initializeDesktopHost(std::unique_ptr<lanremote::IScreenCapturer>& capture,
+                           std::unique_ptr<lanremote::IInputInjector>& input) {
     lanremote::initializePlatform();
     auto permissions = lanremote::createPermissionChecker();
-    std::signal(SIGINT, onSignal);
-    std::signal(SIGTERM, onSignal);
     if (lanremote::usesWaylandPortal() &&
         (!permissions->canCaptureScreen() || !permissions->canInjectInput())) {
         std::cerr << "Approve screen recording and input control in the Wayland desktop portal.\n";
@@ -303,79 +361,146 @@ void runHeadlessHost(int argc, char** argv) {
                (!permissions->canCaptureScreen() || !permissions->canInjectInput())) {
             std::this_thread::sleep_for(100ms);
         }
-        if (stopHost) {
-            return;
-        }
+        if (stopHost) return false;
     }
     if (!permissions->canCaptureScreen() || !permissions->canInjectInput()) {
         throw std::runtime_error("Host requires screen capture and input injection permission");
     }
-    auto capture = lanremote::createScreenCapturer();
-    auto input = lanremote::createInputInjector();
-    const lanremote::TlsContext identity(lanremote::defaultConfigDirectory());
-    lanremote::TrustStore trust;
-    lanremote::SessionHost host(*capture, *input, identity, trust);
-    host.setWanAccessPolicy(wanAllowPin ? lanremote::WanAccessPolicy::TrustedOrPin
-                                        : lanremote::WanAccessPolicy::TrustedOnly);
-    host.start(std::move(pin), "0.0.0.0", port);
-
-    std::unique_ptr<lanremote::WanHostRuntime> wanHost;
-    if (!signalServer.empty() || !signalV6.empty()) {
-        lanremote::WanConfig wanConfig;
-        wanConfig.enabled = true;
-        wanConfig.signal_host = signalServer;
-        wanConfig.signal_ipv6_host = signalV6;
-        wanConfig.access_policy = wanAllowPin ? "trusted_or_pin" : "trusted_only";
-        wanConfig.bypass_tun_proxy = wanBypassTun;
-        if (signalPskFile) {
-            lanremote::signal::Key key{};
-            if (const auto* err = lanremote::signal::readKeyFile(signalPskFile, key)) {
-                throw std::runtime_error(err);
-            }
-            wanConfig.psk_hex = keyToHex(key);
-            OPENSSL_cleanse(key.data(), key.size());
-        } else {
-            wanConfig.psk_hex = lanremote::WanConfigStore().load().psk_hex;
-        }
-        wanHost = std::make_unique<lanremote::WanHostRuntime>(identity, host);
-        wanHost->start(wanConfig);
-        OPENSSL_cleanse(wanConfig.psk_hex.data(), wanConfig.psk_hex.size());
-        const auto st = wanHost->status();
-        lanremote::signal::Fingerprint fp{};
-        const auto& fpHex = identity.getCertFingerprintSha256();
-        lanremote::signal::parseFingerprint(std::span(fpHex.data(), fpHex.size()), fp);
-        std::cout << "LanRemote WAN standby device=" << lanremote::signal::formatId(lanremote::signal::shortId(fp)).data()
-                  << " policy=" << (wanAllowPin ? "trusted_or_pin" : "trusted_only")
-                  << " bound_if=" << (st.bound_interface.empty() ? "none" : st.bound_interface) << std::endl;
-    }
-
-    char name[128]{};
-    if (::gethostname(name, sizeof(name) - 1) != 0) {
-        name[0] = '\0';
-    }
-#ifdef __APPLE__
-    constexpr auto os = lanremote::OsType::MacOS;
-#else
-    constexpr auto os = lanremote::OsType::Linux;
-#endif
-    lanremote::Discovery advertisement;
-    advertisement.start({}, lanremote::DeviceInfo{name[0] ? name : "LanRemote Host", {}, host.port(),
-        os, identity.getCertFingerprintSha256().substr(0, 12)});
-    std::cout << "LanRemote Host listening on port " << host.port() << std::endl;
-    while (!stopHost) {
-#ifdef __APPLE__
-        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false) == kCFRunLoopRunFinished) {
-            std::this_thread::sleep_for(33ms);
-        }
-#else
-        std::this_thread::sleep_for(100ms);
-#endif
-    }
-    if (wanHost) {
-        wanHost->stop();
-    }
+    capture = lanremote::createScreenCapturer();
+    input = lanremote::createInputInjector();
+    return true;
 }
 #endif
+
+void runHeadlessHost(int argc, char** argv) {
+    using namespace lanremote;
+    auto config = WanConfigStore().load();
+    const char* signalPskFile = nullptr;
+    std::string pin;
+    std::uint16_t port{17890};
+    bool sshOnly = false, wanAllowPin = false, explicitSignal = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option == "--ssh-only") {
+            sshOnly = true;
+            continue;
+        }
+        if (option == "--wan-allow-pin") {
+            wanAllowPin = parseBoolFlag(i, argc, argv);
+            continue;
+        }
+        if (option == "--wan-bypass-tun") {
+            config.bypass_tun_proxy = parseBoolFlag(i, argc, argv);
+            continue;
+        }
+        if (option == "--ssh-tunnel") {
+            config.ssh_tunnel_enabled = parseBoolFlag(i, argc, argv);
+            continue;
+        }
+        if (++i == argc) throw std::invalid_argument("Missing value for Host option");
+        const std::string_view value = argv[i];
+        if (option == "--pin") pin = value;
+        else if (option == "--port") port = static_cast<std::uint16_t>(parseNumber(value, 0, 65535, option));
+        else if (option == "--ssh-port") config.ssh_port = static_cast<std::uint16_t>(parseNumber(value, 1, 65535, option));
+        else if (option == "--signal-server") {
+            explicitSignal = true;
+            config.signal_host = value;
+        } else if (option == "--signal-v6") {
+            explicitSignal = true;
+            config.signal_ipv6_host = value;
+        } else if (option == "--signal-psk-file") {
+            signalPskFile = argv[i];
+        } else throw std::invalid_argument("Unknown Host option");
+    }
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+
+    std::unique_ptr<IScreenCapturer> capture;
+    std::unique_ptr<IInputInjector> input;
+    if (sshOnly) {
+        capture = std::make_unique<NullScreenCapturer>();
+        input = std::make_unique<NullInputInjector>();
+    } else {
+#ifdef LANREMOTE_HAS_GUI
+        if (pin.size() != 6 || pin.find_first_not_of("0123456789") != pin.npos) {
+            throw std::invalid_argument("--pin requires six decimal digits");
+        }
+        if (!initializeDesktopHost(capture, input)) return;
+#else
+        throw std::invalid_argument("This build requires --headless-host --ssh-only");
+#endif
+    }
+    const TlsContext identity(defaultConfigDirectory());
+    TrustStore trust;
+    SessionHost host(*capture, *input, identity, trust);
+    host.setSshOnlyMode(sshOnly);
+    host.setSshTunnelConfig({sshOnly || config.ssh_tunnel_enabled, config.ssh_port, 16});
+    host.setWanAccessPolicy(!sshOnly && wanAllowPin ? WanAccessPolicy::TrustedOrPin : WanAccessPolicy::TrustedOnly);
+    host.start(sshOnly ? std::string{} : std::move(pin), "0.0.0.0", port);
+
+    std::unique_ptr<WanHostRuntime> wanHost;
+    if (signalPskFile) {
+        signal::Key key{};
+        if (const auto* error = signal::readKeyFile(signalPskFile, key)) throw std::runtime_error(error);
+        config.psk_hex = keyToHex(key);
+        OPENSSL_cleanse(key.data(), key.size());
+    }
+    if (explicitSignal || (sshOnly && config.enabled)) {
+        signal::Key key{};
+        const bool configured = (!config.signal_host.empty() || !config.signal_ipv6_host.empty()) &&
+            WanConfigStore::parsePskHex(config.psk_hex, key);
+        OPENSSL_cleanse(key.data(), key.size());
+        if (configured) {
+            wanHost = std::make_unique<WanHostRuntime>(identity, host);
+            try {
+                wanHost->start(config);
+            } catch (const std::exception&) {
+                if (explicitSignal) throw;
+                wanHost.reset();
+                std::cerr << "Configured WAN standby could not start\n";
+            }
+        } else if (explicitSignal) throw std::invalid_argument("WAN standby requires a signal address and a valid PSK");
+    }
+    OPENSSL_cleanse(config.psk_hex.data(), config.psk_hex.size());
+
+    char name[128]{};
+    if (::gethostname(name, sizeof(name) - 1) != 0) name[0] = '\0';
+#ifdef __APPLE__
+    constexpr auto os = OsType::MacOS;
+#else
+    constexpr auto os = OsType::Linux;
+#endif
+    Discovery advertisement;
+    const auto& fp = identity.getCertFingerprintSha256();
+    advertisement.start({}, DeviceInfo{name[0] ? name : "LanRemote Host", {}, host.port(), os, fp.substr(0, 12)});
+    if (sshOnly) {
+        const auto reachable = SshTunnelManager::probeLocalSsh(config.ssh_port);
+        std::cout << "LanRemote SSH-only Host device=" << SavedDeviceStore::deriveShortId(fp)
+                  << " listening on port " << host.port() << " SSH=127.0.0.1:" << config.ssh_port
+                  << (reachable ? " (reachable)" : " (unreachable)") << " trusted=" << trust.list().size()
+                  << " WAN standby=" << (wanHost ? "enabled" : "disabled") << std::endl;
+    } else {
+        if (wanHost) {
+            const auto st = wanHost->status();
+            std::cout << "LanRemote WAN standby device=" << SavedDeviceStore::deriveShortId(fp)
+                      << " policy=" << (wanAllowPin ? "trusted_or_pin" : "trusted_only")
+                      << " bound_if=" << (st.bound_interface.empty() ? "none" : st.bound_interface) << std::endl;
+        }
+        std::cout << "LanRemote Host listening on port " << host.port() << std::endl;
+    }
+    while (!stopHost) {
+#if defined(__APPLE__) && defined(LANREMOTE_HAS_GUI)
+        if (!sshOnly) {
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false) == kCFRunLoopRunFinished) {
+                std::this_thread::sleep_for(33ms);
+            }
+            continue;
+        }
+#endif
+        std::this_thread::sleep_for(100ms);
+    }
+    if (wanHost) wanHost->stop();
+}
 
 } // namespace
 
@@ -400,11 +525,19 @@ int main(int argc, char** argv) {
         if (option == "--wan-probe") {
             return runWanProbe(argc, argv);
         }
-#ifdef LANREMOTE_HAS_GUI
+        if (option == "--ssh-proxy") {
+            runProxy(argc, argv);
+            return 0;
+        }
+        if (option == "--trust-add" || option == "--trust-list" || option == "--trust-remove") {
+            runTrust(argc, argv, option);
+            return 0;
+        }
         if (option == "--headless-host") {
             runHeadlessHost(argc, argv);
             return 0;
         }
+#ifdef LANREMOTE_HAS_GUI
         if (argc == 1) {
             lanremote::initializePlatform();
             QSurfaceFormat format;
@@ -419,12 +552,16 @@ int main(int argc, char** argv) {
             window.show();
             return app.exec();
         }
-        std::cout << "Usage: lanremote [--version | --discover | --wan-id | "
-                     "--headless-host --pin PIN --port 17890 [--signal-server HOST] [--signal-psk-file PATH] "
-                     "[--wan-allow-pin [0|1]] [--wan-bypass-tun [0|1]]]\n";
-#else
-        std::cout << "Usage: lanremote --version | --discover | --wan-id\n";
+        std::cout << "Desktop Host: lanremote --headless-host --pin PIN [--port 17890] "
+                     "[--ssh-tunnel [0|1]] [--ssh-port 22] [--wan-allow-pin [0|1]]\n";
 #endif
+        std::cout << "Usage: lanremote [--version | --discover | --wan-id]\n"
+                     "SSH proxy: lanremote --ssh-proxy [--device] TARGET [--mode auto|lan|wan] [--timeout 15]\n"
+                     "SSH Host: lanremote --headless-host --ssh-only [--port 17890] [--ssh-port 22]\n"
+                     "Host WAN options: [--signal-server HOST] [--signal-v6 ADDRESS] "
+                     "[--signal-psk-file PATH] [--wan-bypass-tun [0|1]]\n"
+                     "Trust: lanremote --trust-add FINGERPRINT_OR_CARD [--name NAME] | "
+                     "--trust-list | --trust-remove FINGERPRINT_OR_PREFIX\n";
         std::cout << "WAN probe: lanremote --wan-probe --signal-server HOST [--signal-v6 ADDRESS] "
                      "--signal-psk-file PATH [--wan-id DEVICE_ID] [--wan-bypass-tun [0|1]] [--wan-wait SECONDS]\n";
         return argc == 1 || option == "--help" ? 0 : 2;

@@ -1,5 +1,6 @@
 #include "net/trust_store.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -157,6 +158,37 @@ std::optional<TrustedPeer> TrustStore::find(std::string_view fingerprint) const 
     return readPeer(*entry);
 }
 
+std::vector<TrustedPeerEntry> TrustStore::list() const {
+    const FileLock lock(lock_, LOCK_SH);
+    const auto entries = readStore(file_);
+    std::vector<TrustedPeerEntry> peers;
+    peers.reserve(entries.size());
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        peers.push_back({normalizeFingerprint(it.key()), readPeer(it.value())});
+    }
+    std::stable_sort(peers.begin(), peers.end(), [](const auto& a, const auto& b) {
+        return a.peer.last_seen > b.peer.last_seen;
+    });
+    return peers;
+}
+
+bool TrustStore::refreshTrusted(std::string_view fingerprint, std::string_view device_name) {
+    const auto key = normalizeFingerprint(fingerprint);
+    const FileLock lock(lock_, LOCK_EX);
+    auto entries = readStore(file_);
+    const auto entry = entries.find(key);
+    if (entry == entries.end()) return false;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto peer = readPeer(*entry);
+    if (now > peer.last_seen || (!device_name.empty() && device_name != peer.device_name)) {
+        (*entry)["last_seen"] = std::max(now, peer.last_seen);
+        if (!device_name.empty()) (*entry)["device_name"] = device_name;
+        writeStore(file_, entries);
+    }
+    return true;
+}
+
 void TrustStore::remember(std::string_view fingerprint, std::string_view device_name) {
     const auto key = normalizeFingerprint(fingerprint);
     const FileLock lock(lock_, LOCK_EX);
@@ -182,6 +214,24 @@ void TrustStore::forget(std::string_view fingerprint) {
     if (entries.erase(key) != 0) {
         writeStore(file_, entries);
     }
+}
+
+bool TrustStore::forgetMatching(std::string_view prefix) {
+    if (prefix.empty() || prefix.size() > 64 || prefix.find_first_not_of("0123456789abcdef") != prefix.npos) {
+        throw std::invalid_argument("Invalid fingerprint prefix");
+    }
+    const FileLock lock(lock_, LOCK_EX);
+    auto entries = readStore(file_);
+    auto match = entries.end();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (!it.key().starts_with(prefix)) continue;
+        if (match != entries.end()) throw std::invalid_argument("Fingerprint prefix is ambiguous; enter a longer prefix");
+        match = it;
+    }
+    if (match == entries.end()) return false;
+    entries.erase(match);
+    writeStore(file_, entries);
+    return true;
 }
 
 } // namespace lanremote

@@ -32,6 +32,8 @@ struct SavedDevice {
     SavedConnectionMode mode{SavedConnectionMode::Auto};
     bool pinned{false};
     std::int64_t last_connected_at{0};
+    std::string ssh_user;
+    std::string ssh_alias;
 };
 
 struct ConnectedPeerRecord {

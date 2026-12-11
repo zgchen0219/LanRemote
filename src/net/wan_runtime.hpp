@@ -49,6 +49,7 @@ public:
     WanDialContext& operator=(const WanDialContext&) = delete;
 
     ConnectionArbiter::WanConnect connector();
+    void stopSignaling();
     std::string boundInterface() const;
 
 private:

@@ -21,6 +21,7 @@ class QDropEvent;
 class QEvent;
 class QFrame;
 class QLabel;
+class QCheckBox;
 class QLineEdit;
 class QMessageBox;
 class QPushButton;
@@ -92,6 +93,9 @@ private:
     void refreshPermission();
     void setupTray();
     void toggleHost(bool enabled);
+    void probeLocalSsh();
+    void configureSsh(const std::string& deviceId);
+    void openVsCodeSsh(const QString& alias);
     void toggleWanStandby(bool enabled);
     void setWanAllowPinPolicy(bool allowPin);
     void applyWanAccessPolicy();
@@ -151,6 +155,8 @@ private:
     std::unique_ptr<SessionViewer> viewer_;
     std::shared_ptr<ViewerUiState> viewer_state_;
     std::jthread connect_worker_;
+    std::jthread ssh_probe_;
+    bool ssh_probe_running_{};
     QPointer<ViewerWindow> viewer_window_;
     QPointer<QMessageBox> trust_dialog_;
     QSystemTrayIcon* tray_{};
@@ -166,6 +172,8 @@ private:
     // Left sidebar controls
     StatusDot* host_dot_{};
     QLabel* host_state_{};
+    QCheckBox* ssh_enabled_{};
+    QLabel* ssh_status_{};
     ToggleSwitch* host_enabled_{};
     QLabel* pin_label_{};
     QPushButton* copy_pin_btn_{};

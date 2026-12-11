@@ -30,8 +30,17 @@ enum class MsgType : std::uint16_t {
     FileListRequest = 0x0054, FileListResponse = 0x0055, FileDownloadRequest = 0x0056,
     DragEnter = 0x0060, DragMove = 0x0061, DragLeave = 0x0062, DragDrop = 0x0063,
     DragFeedback = 0x0064, DragReverseProbe = 0x0065, DragReverseOffer = 0x0066, DragPullRequest = 0x0067,
-    DragTargetHint = 0x0068
+    DragTargetHint = 0x0068,
+    TunnelData = 0x0070, TunnelEof = 0x0071, TunnelClose = 0x0072
 };
+
+inline constexpr std::size_t tunnelMaxChunkSize = 32U * 1024;
+inline constexpr auto tunnelKeepaliveInterval = std::chrono::seconds{5};
+inline constexpr std::uint32_t sshTunnelId = 1;
+
+constexpr bool isTunnelMessage(MsgType type) {
+    return type >= MsgType::TunnelData && type <= MsgType::TunnelClose;
+}
 
 struct PacketHeader {
     std::uint32_t magic{packetMagic};

@@ -1,21 +1,23 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/ssh_tunnel_host.hpp"
+#include "platform/interfaces.hpp"
 #include "core/host_idle.hpp"
 #include "core/pin_rate_limiter.hpp"
 #include "net/channel.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lanremote {
 
-class IScreenCapturer;
-class IInputInjector;
 class IClipboard;
 class IDragDropBackend;
 struct FileTransferProgress;
@@ -23,6 +25,20 @@ class TlsContext;
 class TrustStore;
 
 enum class WanAccessPolicy : std::uint8_t { Disabled, TrustedOnly, TrustedOrPin };
+
+class NullScreenCapturer final : public IScreenCapturer {
+public:
+    std::vector<DisplayInfo> displays() const override { return {}; }
+    void start(std::uint32_t, unsigned, FrameCallback) override {}
+    void stop() override {}
+};
+
+class NullInputInjector final : public IInputInjector {
+public:
+    void injectMouse(const MouseEvent&) override {}
+    void injectKey(const KeyEvent&) override {}
+    bool inputAvailable() const override { return false; }
+};
 
 class SessionHost {
 public:
@@ -37,6 +53,9 @@ public:
     void setPin(std::string pin);
     std::string currentPin() const;
     void setWanAccessPolicy(WanAccessPolicy policy);
+    void setSshTunnelConfig(SshTunnelConfig config);
+    void setSshOnlyMode(bool enabled);
+    std::size_t activeSshTunnelCount() const;
     // Invoked on a pre-auth worker. Dispatch to the owner before calling stop().
     void setPinRotatedCallback(std::function<void(std::string)> callback);
     // Takes ownership of the streams, closing them if admission fails.

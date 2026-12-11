@@ -2,6 +2,7 @@
 
 #include "net/network_utils.hpp"
 
+#include <asio/dispatch.hpp>
 #include <asio/steady_timer.hpp>
 #include <algorithm>
 #include <array>
@@ -114,7 +115,7 @@ struct SignalClient::Impl : std::enable_shared_from_this<Impl> {
         keepalive.expires_at(nextKeepalive());
         keepalive.async_wait([weak = weak_from_this()](const asio::error_code& error) {
             if (error) return;
-            if (const auto self = weak.lock()) {
+            if (const auto self = weak.lock(); self && self->started) {
                 self->announce();
                 self->schedule();
             }
@@ -276,10 +277,25 @@ void SignalClient::start() {
     impl_->schedule();
 }
 
+void SignalClient::stop() {
+    auto weak = std::weak_ptr(impl_);
+    asio::dispatch(impl_->keepalive.get_executor(), [weak] {
+        if (const auto self = weak.lock(); self && self->started) {
+            self->started = false;
+            self->keepalive.cancel();
+            self->onCommand = {};
+            self->onRelay = {};
+            self->dialError = {};
+            self->mux.setSignalHandler({});
+        }
+    });
+}
+
 void SignalClient::refresh() { if (impl_->started) impl_->refresh(); }
 void SignalClient::reannounce() { if (impl_->started) impl_->announce(); }
 
 bool SignalClient::dial(const signal::Target& target) {
+    if (!impl_->started) return false;
     const auto& v4 = impl_->lanes[0];
     const auto& v6 = impl_->lanes[1];
     const auto payload = signal::encodeTarget(target);
@@ -290,6 +306,7 @@ bool SignalClient::dial(const signal::Target& target) {
 }
 
 bool SignalClient::requestRelay(const signal::Target& target) {
+    if (!impl_->started) return false;
     const auto& v4 = impl_->lanes[0];
     const auto& v6 = impl_->lanes[1];
     const auto payload = signal::encodeTarget(target);

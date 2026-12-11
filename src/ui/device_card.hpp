@@ -24,6 +24,8 @@ struct DeviceCardData {
     QString fingerprint;
     QString fingerprint_prefix;
     QString last_transport;
+    QString ssh_alias;
+    QString ssh_user;
     SavedConnectionMode mode{SavedConnectionMode::Auto};
     bool pinned{false};
     bool trusted{false};
@@ -43,6 +45,8 @@ public:
     std::function<void(SavedConnectionMode)> onConnectModeOverride;
     std::function<void(bool)> onTogglePin;
     std::function<void()> onEdit;
+    std::function<void()> onConfigureSsh;
+    std::function<void()> onOpenVsCodeSsh;
     std::function<void()> onCopyInfo;
     std::function<void()> onForgetTrust;
     std::function<void()> onRemove;
