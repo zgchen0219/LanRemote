@@ -42,22 +42,6 @@
 
 ---
 
-## How It Compares
-
-| Feature | **LanRemote** | RustDesk | CrossDesk | Sunshine + Moonlight |
-| :--- | :--- | :--- | :--- | :--- |
-| **Target Workflow** | **macOS ↔ Ubuntu dev & office** | General cross-platform | Full ecosystem (Web/Mobile/Wall) | Game streaming |
-| **Self-Hosted Server Footprint** | **`< 2 MB` single binary, 2 UDP ports** | `hbbs` + `hbbr` (multiple TCP/UDP ports) | Server + SQLite + Coturn + port range | Not designed for WAN relay |
-| **Relay Privacy** | **E2E QUIC ciphertext only (blind relay)** | Encrypted relay | SRTP / TURN relay | N/A |
-| **Bypass Clash / TUN Proxy** | **Built-in per-socket NIC bind** | Manual routing / TUN rules | Manual routing / TUN rules | N/A |
-| **Built-in SSH / VS Code Tunnel** | **Native (`--ssh-proxy` / `--ssh-only`)** | No | No | No |
-| **Wayland + PipeWire + EIS** | **Native DMA-BUF + persistent Portal** | Partial / evolving | X11 + Portal | KMS / Wayland |
-| **Seamless Bi-Dir File Drag-Out** | **Native AppKit / XDND + target highlight** | File manager window | Dual-pane manager + FUSE clipboard | No |
-| **Remote Privacy + Crash Watchdog** | **Yes (independent watchdog process)** | Platform-dependent | Yes (Win virtual display) | No |
-| **Windows / Web / Mobile / Audio** | Not yet (focused on macOS + Ubuntu) | Yes | Yes | Moonlight clients + Audio |
-
----
-
 ## Architecture
 
 <div align="center">

@@ -42,22 +42,6 @@
 
 ---
 
-## 与主流开源远控对比
-
-| 维度 | **LanRemote** | RustDesk | CrossDesk | Sunshine + Moonlight |
-| :--- | :--- | :--- | :--- | :--- |
-| **核心定位** | **macOS ↔ Ubuntu 研发/办公** | 全平台通用远控 | 全生态远控（Web/移动端/桌面墙） | 游戏串流 |
-| **自建服务端成本** | **`< 2 MB` 单二进制，2 个 UDP 端口** | `hbbs` + `hbbr`（多 TCP/UDP 端口） | 服务端 + SQLite + Coturn + 端口池 | 非公网中继架构 |
-| **中继隐私安全** | **纯 QUIC 密文盲转发** | 加密中继 | SRTP / TURN 中继 | 不适用 |
-| **代理 TUN 兼容** | **内置单 Socket 直绑物理网卡** | 需手动配分流/路由 | 需手动配分流/路由 | 不适用 |
-| **内置 SSH / VS Code 隧道** | **原生支持（`--ssh-proxy` / `--ssh-only`）** | 无 | 无 | 无 |
-| **Wayland + PipeWire + EIS** | **原生 DMA-BUF + 持久 Portal** | 部分支持 | X11 + Portal | KMS / Wayland |
-| **双向原生拖入/拖出文件** | **原生 AppKit / XDND + 目标高亮** | 独立文件管理窗口 | 双栏文件管理 + FUSE 剪贴板 | 无 |
-| **隐私黑屏 + 崩溃看门狗** | **支持（独立子进程崩溃自动恢复）** | 视平台而定 | 支持（Win 虚拟屏） | 无 |
-| **Windows / Web / 移动端 / 音频** | 暂未覆盖（聚焦 macOS + Ubuntu） | 支持 | 支持 | Moonlight 客户端 + 音频 |
-
----
-
 ## 系统架构
 
 <div align="center">
