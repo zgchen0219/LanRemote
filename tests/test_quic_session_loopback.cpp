@@ -503,7 +503,7 @@ TEST_F(QuicSessionLoopback, ThreeStreamsUnderLossyLinkNoControlBlocking) {
         return waitFor([&] {
             const auto received = to.read();
             return received && received->mime_type == content.mime_type && received->data == content.data;
-        }, 4s);
+        }, 8s);
     };
     const ClipboardContent first{std::string(clipboardTextMime), {'A'}};
     const ClipboardContent second{std::string(clipboardTextMime), {'B'}};

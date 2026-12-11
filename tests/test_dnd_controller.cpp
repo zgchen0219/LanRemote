@@ -567,7 +567,7 @@ TEST(FileClipboardLoopback, PullsOnlyNegotiatedSmallManifestsAndKeepsVerifiedFil
     std::ofstream(small) << "file data";
     std::ofstream(other) << "second file";
     std::ofstream(big).put('a');
-    fs::resize_file(big, 50ULL * 1024 * 1024 + 1);
+    fs::resize_file(big, 200ULL * 1024 * 1024 + 1);
     FileClipboard leftClipboard;
     FileClipboard rightClipboard;
     auto leftControl = std::make_shared<MemoryChannel>();
@@ -608,7 +608,7 @@ TEST(FileClipboardLoopback, PullsOnlyNegotiatedSmallManifestsAndKeepsVerifiedFil
     EXPECT_TRUE(rightClipboard.received().empty());
     const auto first = decodeClipboardSync(rightControl->sent.front().payload);
     EXPECT_EQ(first.mime_type, clipboardFileListMime);
-    EXPECT_EQ(decodeClipboardFileList(first.data).files[0].size, 50ULL * 1024 * 1024 + 1);
+    EXPECT_EQ(decodeClipboardFileList(first.data).files[0].size, 200ULL * 1024 * 1024 + 1);
 
     leftClipboard.copy({small, other, temp.source});
     left->publishClipboard();
