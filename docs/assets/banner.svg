@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="240" viewBox="0 0 960 240" role="img" aria-label="LanRemote — E2E-Encrypted LAN &amp; WAN P2P Remote Desktop and SSH Tunnel for macOS and Ubuntu">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1b2a"/>
+      <stop offset="55%" stop-color="#13263c"/>
+      <stop offset="100%" stop-color="#17324a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="85%" cy="15%" r="55%">
+      <stop offset="0%" stop-color="#6ee7c8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#6ee7c8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="2" y="2" width="956" height="236" rx="22" fill="url(#bg)" stroke="#264761" stroke-width="2"/>
+  <rect x="2" y="2" width="956" height="236" rx="22" fill="url(#glow)"/>
+
+  <!-- Brand Icon (derived from packaging/assets/lanremote.svg) -->
+  <g transform="translate(46 44) scale(0.1484375)">
+    <rect x="80" y="80" width="864" height="864" rx="205" fill="#13263c" stroke="#2c5573" stroke-width="18"/>
+    <path d="M286 288h452a52 52 0 0 1 52 52v281a52 52 0 0 1-52 52H286a52 52 0 0 1-52-52V340a52 52 0 0 1 52-52Z" fill="#1d3f55" stroke="#e6f3fa" stroke-width="34"/>
+    <path d="M512 674v71m-108 0h216" fill="none" stroke="#e6f3fa" stroke-width="34" stroke-linecap="round"/>
+    <path d="M365 465h289m-66-66 66 66-66 66m-153-37-66 66 66 66" transform="translate(0 -28)" fill="none" stroke="#6ee7c8" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="228" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" fill="#f0f7fc" letter-spacing="-0.8">LanRemote</text>
+  <rect x="484" y="64" width="136" height="32" rx="16" fill="#173d4a" stroke="#6ee7c8" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="552" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" fill="#6ee7c8">C++20 · QUIC</text>
+
+  <text x="228" y="135" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" fill="#b7d3e6">E2E-Encrypted LAN &amp; WAN P2P Remote Desktop + SSH Tunnel for macOS &amp; Ubuntu</text>
+
+  <!-- Feature Pills -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">
+    <rect x="228" y="162" width="166" height="30" rx="8" fill="#19334b" stroke="#2d5674" stroke-width="1"/>
+    <text x="311" y="182" text-anchor="middle" fill="#dff2fb">Wayland &amp; Metal 60fps</text>
+
+    <rect x="406" y="162" width="150" height="30" rx="8" fill="#19334b" stroke="#2d5674" stroke-width="1"/>
+    <text x="481" y="182" text-anchor="middle" fill="#dff2fb">2 MB Blind Relay</text>
+
+    <rect x="568" y="162" width="160" height="30" rx="8" fill="#19334b" stroke="#2d5674" stroke-width="1"/>
+    <text x="648" y="182" text-anchor="middle" fill="#dff2fb">Bypass Clash / TUN</text>
+
+    <rect x="740" y="162" width="176" height="30" rx="8" fill="#19334b" stroke="#2d5674" stroke-width="1"/>
+    <text x="828" y="182" text-anchor="middle" fill="#6ee7c8">VS Code Remote-SSH</text>
+  </g>
+</svg>
