@@ -54,7 +54,8 @@ public:
     bool sendV6(const Endpoint& peer, std::span<const std::uint8_t> packet);
     bool send(const Endpoint& peer, std::span<const std::uint8_t> packet);
     Endpoint registerRelayRoute(const Endpoint& serverEndpoint, const signal::RelayId& sessionId,
-                                const signal::RelayToken& token);
+                                const signal::RelayToken& token, std::uint32_t maxKbps = 0);
+    std::uint32_t relayMaxKbps(const Endpoint& peer) const;
     void unregisterRelayRoute(const Endpoint& virtualEndpoint);
     bool isRelayEndpoint(const Endpoint& peer) const;
     bool sendRelayBind(const Endpoint& virtualEndpoint);

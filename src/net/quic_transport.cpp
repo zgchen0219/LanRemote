@@ -7,6 +7,7 @@
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -53,7 +54,14 @@ constexpr std::size_t queueLimit = 32 * 1024 * 1024;
 constexpr std::size_t receiveLimit = 32 * 1024 * 1024;
 constexpr std::size_t controlAndBulkLimit = 512 * 1024;
 constexpr std::size_t maxPackets = 32;
-constexpr std::size_t mediaMaxPackets = 4;
+constexpr std::size_t localUnsentLimit = 2;
+
+std::size_t mediaInFlightLimit(double rttMs) {
+    if (rttMs <= 0) return 8;
+    const auto frames = std::ceil(60.0 * std::clamp(rttMs, 20.0, 250.0) / 1000.0);
+    return std::clamp<std::size_t>(static_cast<std::size_t>(frames) + 4, 6, 20);
+}
+
 constexpr std::uint8_t bulkOpening = 0;
 constexpr std::uint64_t protocolError = 1;
 
@@ -91,6 +99,7 @@ struct Lane {
     std::deque<std::uint64_t> unacked;
     std::size_t queuedBytes{};
     std::uint64_t submitted{};
+    std::uint64_t sentOffset{};
     std::uint64_t acknowledged{};
     std::array<std::uint8_t, packetHeaderSize> inputHeader{};
     std::size_t headerUsed{};
@@ -99,6 +108,15 @@ struct Lane {
     std::size_t inboundBytes{};
     IChannel::PacketHandler handler;
     IChannel::CloseHandler closeHandler;
+
+    std::size_t localUnsentBytes() const {
+        return queuedBytes + static_cast<std::size_t>(submitted - sentOffset);
+    }
+
+    std::size_t localUnsentPackets() const {
+        return outgoing.size() + std::count_if(unacked.begin(), unacked.end(),
+            [this](auto end) { return end > sentOffset; });
+    }
 
     std::size_t pending() const {
         return queuedBytes + static_cast<std::size_t>(submitted - acknowledged);
@@ -168,7 +186,7 @@ struct Connection {
     }
 
     std::size_t mediaWatermark() const {
-        const double rttSec = std::clamp(quality.smoothed_rtt_ms, 20.0, 200.0) / 1000.0;
+        const double rttSec = std::clamp(quality.smoothed_rtt_ms, 20.0, 250.0) / 1000.0;
         const auto bdpBytes = static_cast<std::size_t>((static_cast<double>(quality.pacing_rate_bps) / 8.0) * rttSec * 2.0);
         return std::clamp(bdpBytes, mediaFloor, std::size_t{2 * 1024 * 1024});
     }
@@ -192,9 +210,8 @@ public:
         auto frame = makeFrame(packet);
         std::unique_lock lock(c.mutex);
         auto& lane = c.lanes[lane_];
-        const auto packetLimit = lane_ == mediaLane ? mediaMaxPackets : maxPackets;
         c.changed.wait(lock, [&] {
-            return !c.writable() || (lane.pending() <= c.watermark(lane_) && hasRoom(lane, frame, packetLimit));
+            return !c.writable() || hasRoom(c, lane, frame, maxPackets);
         });
         if (!c.writable()) throw std::runtime_error("QUIC channel is closed");
         add(lane, std::move(frame));
@@ -209,9 +226,7 @@ public:
         {
             std::lock_guard lock(c.mutex);
             auto& lane = c.lanes[lane_];
-            const auto packetLimit = lane_ == mediaLane ? mediaMaxPackets : maxPackets;
-            if (!c.writable() || lane.pending() > c.watermark(lane_) ||
-                !hasRoom(lane, frame, std::min(packetLimit, max_pending))) return false;
+            if (!c.writable() || !hasRoom(c, lane, frame, max_pending)) return false;
             add(lane, std::move(frame));
         }
         c.wake();
@@ -244,7 +259,11 @@ public:
     TransportMetrics metrics() const override {
         std::lock_guard lock(connection_->mutex);
         auto report = connection_->quality;
-        report.queued_bytes = connection_->lanes[lane_].pending();
+        const auto& lane = connection_->lanes[lane_];
+        report.queued_bytes = lane.pending();
+        report.local_unsent_bytes = lane.localUnsentBytes();
+        report.local_unsent_packets = lane.localUnsentPackets();
+        report.in_flight_packets = lane.outgoing.size() + lane.unacked.size() - report.local_unsent_packets;
         report.max_queued_bytes = connection_->watermark(lane_);
         return report;
     }
@@ -284,8 +303,15 @@ private:
         return {encodeHeader(packet.header), std::move(packet.payload)};
     }
 
-    static bool hasRoom(const Lane& lane, const Lane::Frame& frame, std::size_t limit) {
-        return lane.outgoing.size() + lane.unacked.size() < limit && frame.size() <= queueLimit - lane.pending();
+    bool hasRoom(const Connection& c, const Lane& lane, const Lane::Frame& frame, std::size_t limit) const {
+        const auto pending = lane.pending();
+        if (frame.size() > queueLimit - pending || !limit) return false;
+        if (lane_ == mediaLane) {
+            if (!pending) return true; // A single IDR may exceed the watermark.
+            if (lane.localUnsentPackets() >= localUnsentLimit) return false;
+            limit = std::min(limit, mediaInFlightLimit(c.quality.smoothed_rtt_ms));
+        }
+        return pending <= c.watermark(lane_) && lane.outgoing.size() + lane.unacked.size() < std::min(limit, maxPackets);
     }
 
     static void add(Lane& lane, Lane::Frame frame) {
@@ -402,9 +428,11 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
 
     std::shared_ptr<Connection> makeConnection(Endpoint peer, bool client) {
         const bool relayed = mux.isRelayEndpoint(peer);
-        return std::make_shared<Connection>(io, peer, relayed, client, [weak = weak_from_this()] {
+        auto connection = std::make_shared<Connection>(io, peer, relayed, client, [weak = weak_from_this()] {
             if (const auto self = weak.lock()) self->wake();
         });
+        connection->quality.relay_max_kbps = mux.relayMaxKbps(peer);
+        return connection;
     }
 
     static Endpoint peerOf(picoquic_cnx_t* cnx) {
@@ -588,6 +616,12 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         return true;
     }
 
+    static bool updateSentOffset(Lane& lane, const picoquic_stream_head_t* stream) {
+        const auto previous = lane.sentOffset;
+        lane.sentOffset = std::max(lane.sentOffset, std::min(lane.submitted, stream->sent_offset));
+        return lane.sentOffset > previous;
+    }
+
     static bool refresh(picoquic_cnx_t* cnx, Connection& session) {
         picoquic_path_quality_t path{};
         picoquic_get_default_path_quality(cnx, &path);
@@ -611,6 +645,7 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
         for (unsigned i = 0; i < streamIds.size(); ++i) {
             auto& lane = session.lanes[i];
             if (auto* stream = picoquic_find_stream(cnx, streamIds[i])) {
+                updateSentOffset(lane, stream);
                 auto* first = picoquic_sack_first_item(&stream->sack_list);
                 if (first && first->start_of_sack_range == 0) {
                     lane.acknowledged = std::min(lane.submitted, first->end_of_sack_range + 1);
@@ -715,7 +750,21 @@ struct QuicEndpoint::Impl : std::enable_shared_from_this<Impl> {
             auto live = picoquic_get_first_cnx(engine.get());
             while (live && live != it->first) live = picoquic_get_next_cnx(live);
             auto& session = it->second;
-            if (!live) disconnect(*session, "QUIC connection ended");
+            if (!live) {
+                disconnect(*session, "QUIC connection ended");
+            } else if (sent > 0) {
+                // Packet preparation advances stream offsets after the pre-send refresh.
+                bool advanced = false;
+                {
+                    std::lock_guard lock(session->mutex);
+                    for (unsigned i = 0; i < streamIds.size(); ++i) {
+                        if (auto* stream = picoquic_find_stream(live, streamIds[i])) {
+                            advanced |= updateSentOffset(session->lanes[i], stream);
+                        }
+                    }
+                }
+                if (advanced) session->changed.notify_all();
+            }
             try {
                 publish(session);
                 dispatch(*session);

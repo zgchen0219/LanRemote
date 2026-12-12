@@ -34,6 +34,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <random>
@@ -148,8 +149,14 @@ TEST(QuicSecurity, RejectsWrongFingerprintAndForgedCertificateSignature) {
 
 class LossyLink {
 public:
-    LossyLink(asio::io_context& io, udp::endpoint a, udp::endpoint b, bool weak)
-        : socket_(io, {a.protocol(), 0}), io_(io), left_(a), right_(b), weak_(weak) {
+    struct Config {
+        std::chrono::microseconds delay{20ms};
+        std::chrono::microseconds spacing{400us};
+        double loss{0.02};
+        std::size_t mtu{1200};
+    };
+    LossyLink(asio::io_context& io, udp::endpoint a, udp::endpoint b, Config config)
+        : socket_(io, {a.protocol(), 0}), io_(io), left_(a), right_(b), config_(config), drop_(config.loss) {
         read();
     }
     udp::endpoint endpoint() const {
@@ -166,13 +173,13 @@ private:
             if (error) return;
             if (source_ == left_ || source_ == right_) {
                 const unsigned direction = source_ == left_ ? 0 : 1;
-                if (weak_ && bytes > 1200) ++oversize_;
-                else if (weak_ && drop_(random_)) ++lost_;
-                else if (!weak_) send(std::span(wire_).first(bytes), direction);
+                if (bytes > config_.mtu) ++oversize_;
+                else if (drop_(random_)) ++lost_;
+                else if (config_.delay == 0us && config_.spacing == 0us) send(std::span(wire_).first(bytes), direction);
                 else {
                     auto timer = std::make_shared<asio::steady_timer>(io_);
                     auto packet = std::vector<std::uint8_t>(wire_.begin(), wire_.begin() + bytes);
-                    due_[direction] = std::max(Clock::now() + 20ms, due_[direction] + 400us);
+                    due_[direction] = std::max(Clock::now() + config_.delay, due_[direction] + config_.spacing);
                     timer->expires_at(due_[direction]);
                     timer->async_wait([this, timer, packet = std::move(packet), direction](auto err) {
                         if (!err) send(packet, direction);
@@ -194,12 +201,12 @@ private:
     udp::socket socket_;
     asio::io_context& io_;
     udp::endpoint left_, right_;
-    bool weak_{};
+    Config config_;
     udp::endpoint source_;
     std::array<std::uint8_t, 2048> wire_{};
     std::array<Clock::time_point, 2> due_{};
     std::mt19937 random_{0x714};
-    std::bernoulli_distribution drop_{0.02};
+    std::bernoulli_distribution drop_;
     std::atomic<unsigned> lost_{}, oversize_{}, unmatched_{};
     std::array<std::atomic<unsigned>, 2> forwarded_{};
 };
@@ -336,6 +343,28 @@ protected:
     SessionHost host{capture, input, hostIdentity, hostTrust};
     std::atomic<unsigned> accepted{};
 
+    template<class Run>
+    void withLink(LossyLink::Config config, Run run) {
+        asio::io_context io;
+        WanUdpMux hostMux(io), viewerMux(io);
+        LossyLink proxy(io, loopback(viewerMux), loopback(hostMux), config);
+        std::promise<PreboundChannels> connected;
+        auto future = connected.get_future();
+        QuicEndpoint server(io, hostMux, hostIdentity, {
+            [&](PreboundChannels channels) { connected.set_value(std::move(channels)); },
+            [&](const auto&) { return std::optional{viewerIdentity.getCertFingerprintSha256()}; }
+        });
+        QuicEndpoint client(io, viewerMux, viewerIdentity);
+        LoopThread loop(io);
+        auto viewer = connectQuic(client, proxy.endpoint(), hostIdentity.getCertFingerprintSha256());
+        ASSERT_TRUE(viewer.channels.media) << viewer.error;
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        auto sender = future.get();
+        run(sender, viewer.channels);
+        sender.cancel();
+        viewer.channels.cancel();
+    }
+
     QuicEndpoint::Listener inbound() {
         return {[&](PreboundChannels channels) {
             if (host.acceptPreboundSession(std::move(channels))) ++accepted;
@@ -379,6 +408,77 @@ TEST(WanFoundation, ReadyQuicDatagramsAreDrainedInBoundedBatches) {
         EXPECT_LE(batch, 64U);
         previous = boundary;
     }
+}
+
+TEST_F(QuicSessionLoopback, HighRttSustains60Fps) {
+    withLink({50ms, 50us, 0, 1500}, [](auto& sender, auto& viewer) {
+        constexpr unsigned count = 120;
+        constexpr std::size_t bytes = 16 * 1024;
+        const auto start = Clock::now();
+        auto producer = std::async(std::launch::async, [&] {
+            std::size_t peak{};
+            for (unsigned i = 0; i < count; ++i) {
+                std::this_thread::sleep_until(start + std::chrono::microseconds(i * 1000000 / 60));
+                sender.media->sendPacket(makePacket(MsgType::VideoFrame, i, std::vector<std::uint8_t>(bytes)));
+                peak = std::max(peak, sender.media->metrics().local_unsent_packets);
+            }
+            return peak;
+        });
+        unsigned received{};
+        while (received < count && Clock::now() < start + 4s) {
+            auto packet = viewer.media->recvPacket(1s);
+            if (!packet) break;
+            EXPECT_EQ(packet->header.seq_or_ts, received);
+            EXPECT_EQ(packet->payload.size(), bytes);
+            ++received;
+        }
+        const auto seconds = std::chrono::duration<double>(Clock::now() - start).count();
+        if (received != count) sender.cancel();
+        ASSERT_EQ(received, count);
+        const auto peak = producer.get();
+        const auto fps = received / seconds;
+        std::cout << "100 ms RTT: " << received << " frames in " << seconds << " s, " << fps
+                  << " FPS, peak local unsent " << peak << std::endl;
+        EXPECT_GE(fps, 50.0);
+        EXPECT_LE(peak, 2u);
+    });
+}
+
+TEST_F(QuicSessionLoopback, EmptyLaneAllowsFrameLargerThanWatermark) {
+    withLink({10ms, 50us, 0, 1500}, [](auto& sender, auto& viewer) {
+        const auto bytes = sender.media->metrics().max_queued_bytes + 1024;
+        ASSERT_TRUE(sender.media->trySendPacket(makePacket(MsgType::VideoFrame, 0,
+            std::vector<std::uint8_t>(bytes, 42))));
+        const auto packet = viewer.media->recvPacket(4s);
+        ASSERT_TRUE(packet);
+        EXPECT_EQ(packet->payload.size(), bytes);
+    });
+}
+
+TEST_F(QuicSessionLoopback, LocalBackpressureKeepsControlResponsive) {
+    withLink({20ms, 5ms, .02, 1200}, [](auto& sender, auto& viewer) {
+        // Small frames exercise the local packet limit below the byte watermark.
+        ASSERT_TRUE(sender.media->trySendPacket(makePacket(MsgType::VideoFrame, 0,
+            std::vector<std::uint8_t>(16 * 1024))));
+        unsigned blocked{};
+        std::size_t peak{};
+        for (unsigned i = 1; i <= 100; ++i) {
+            if (!sender.media->trySendPacket(makePacket(MsgType::VideoFrame, i,
+                    std::vector<std::uint8_t>(16 * 1024)))) ++blocked;
+            peak = std::max(peak, sender.media->metrics().local_unsent_packets);
+            std::this_thread::sleep_for(2ms);
+        }
+        EXPECT_GT(blocked, 0u);
+        EXPECT_EQ(peak, 2u);
+        EXPECT_GT(sender.media->metrics().local_unsent_bytes, 0u);
+        const auto start = Clock::now();
+        ASSERT_TRUE(sender.control->trySendPacket(makePacket(MsgType::Pong, 42, {})));
+        auto pong = viewer.control->recvPacket(800ms);
+        ASSERT_TRUE(pong);
+        EXPECT_EQ(pong->header.type, MsgType::Pong);
+        EXPECT_EQ(pong->header.seq_or_ts, 42u);
+        EXPECT_LT(Clock::now() - start, 800ms);
+    });
 }
 
 TEST_F(QuicSessionLoopback, SendsTenLargeMediaFramesInOrder) {
@@ -439,7 +539,7 @@ TEST_F(QuicSessionLoopback, ThreeStreamsUnderLossyLinkNoControlBlocking) {
     asio::io_context io;
     WanUdpMux hostMux(io), viewerMux(io);
     ASSERT_NE(hostMux.localPortV6(), 0u);
-    LossyLink proxy(io, loopback(viewerMux, true), loopback(hostMux, true), true);
+    LossyLink proxy(io, loopback(viewerMux, true), loopback(hostMux, true), {});
     Clipboard clipboardHost, clipboardViewer;
     host.setClipboard(&clipboardHost);
     host.setDownloadDirectory(tmp.path / "downloads");
@@ -917,7 +1017,7 @@ TEST(ConnectionArbiter, FallsBackToEncryptedRelayWhenPunchBlocked) {
     hostSignal.setCommandHandler([](const auto&) {});
     hostSignal.setRelayHandler([&](const WanUdpMux::Endpoint& server, const signal::RelayGrant& grant) {
         if (grant.role != 2) return;
-        const auto virtualPeer = hostMux.registerRelayRoute(server, grant.sessionId, grant.token);
+        const auto virtualPeer = hostMux.registerRelayRoute(server, grant.sessionId, grant.token, grant.maxKbps);
         hostMux.sendRelayBind(virtualPeer);
     });
 
@@ -941,6 +1041,7 @@ TEST(ConnectionArbiter, FallsBackToEncryptedRelayWhenPunchBlocked) {
     ASSERT_TRUE(selected.channels.control);
     EXPECT_EQ(selected.channels.control->transportKind(), TransportKind::WanQuicRelay);
     EXPECT_EQ(selected.channels.control->remoteEndpoint(), "wan-relay");
+    EXPECT_EQ(selected.channels.media->metrics().relay_max_kbps, 8000u);
 
     std::atomic<unsigned> connected{};
     std::atomic<unsigned> frames{};

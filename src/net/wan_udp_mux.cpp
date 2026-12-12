@@ -183,6 +183,7 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
         Endpoint server;
         signal::RelayId sessionId{};
         signal::RelayToken token{};
+        std::uint32_t maxKbps{};
         std::chrono::steady_clock::time_point lastUsed{};
     };
 
@@ -204,13 +205,14 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
     }
 
     Endpoint registerRelay(const Endpoint& serverEndpoint, const signal::RelayId& sessionId,
-                           const signal::RelayToken& token) {
+                           const signal::RelayToken& token, std::uint32_t maxKbps) {
         pruneRelays();
         const auto now = std::chrono::steady_clock::now();
         for (auto& route : relayRoutes) {
             if (CRYPTO_memcmp(route.sessionId.data(), sessionId.data(), sessionId.size()) == 0) {
                 route.server = serverEndpoint;
                 route.token = token;
+                route.maxKbps = maxKbps;
                 route.lastUsed = now;
                 return route.virtualPeer;
             }
@@ -232,7 +234,7 @@ struct WanUdpMux::Impl : std::enable_shared_from_this<Impl> {
                 break;
             }
         }
-        relayRoutes.push_back({virtualPeer, serverEndpoint, sessionId, token, now});
+        relayRoutes.push_back({virtualPeer, serverEndpoint, sessionId, token, maxKbps, now});
         return virtualPeer;
     }
 
@@ -334,8 +336,13 @@ bool WanUdpMux::send(const Endpoint& peer, std::span<const std::uint8_t> packet)
 
 WanUdpMux::Endpoint WanUdpMux::registerRelayRoute(const Endpoint& serverEndpoint,
                                                   const signal::RelayId& sessionId,
-                                                  const signal::RelayToken& token) {
-    return impl_->registerRelay(serverEndpoint, sessionId, token);
+                                                  const signal::RelayToken& token, std::uint32_t maxKbps) {
+    return impl_->registerRelay(serverEndpoint, sessionId, token, maxKbps);
+}
+
+std::uint32_t WanUdpMux::relayMaxKbps(const Endpoint& peer) const {
+    const auto* route = impl_->findRelayByVirtual(peer);
+    return route ? route->maxKbps : 0;
 }
 
 void WanUdpMux::unregisterRelayRoute(const Endpoint& virtualEndpoint) {

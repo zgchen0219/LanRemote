@@ -650,6 +650,8 @@ private:
         HostIdleScheduler idle(idleConfig_);
         const bool relay = kind == TransportKind::WanQuicRelay;
         WanAbrConfig abrConfig;
+        abrConfig.sample_interval = 200ms;
+        abrConfig.drop_hold = 1000ms;
         abrConfig.initial_bitrate_kbps = relay ? 8000 : 10000;
         abrConfig.min_bitrate_kbps = relay ? 1200 : 1500;
         abrConfig.max_bitrate_kbps = 15000;
@@ -658,12 +660,15 @@ private:
             abrConfig.upscale_threshold_kbps = 4000;
             abrConfig.ramp_hold = 4000ms;
         }
-        WanAbrController abr(abrConfig);
         std::shared_ptr<IChannel> mediaChannel;
         {
             std::lock_guard lock(stateMutex_);
             mediaChannel = media_;
         }
+        const auto initialTransport = relay && mediaChannel ? mediaChannel->metrics() : TransportMetrics{};
+        abrConfig.max_bitrate_kbps = relayBitrateLimit(initialTransport, abrConfig.max_bitrate_kbps);
+        abrConfig.initial_bitrate_kbps = std::min(abrConfig.initial_bitrate_kbps, abrConfig.max_bitrate_kbps);
+        WanAbrController abr(abrConfig);
         auto nextAbrCheck = HostIdleScheduler::Clock::now() + abr.sampleInterval();
         auto throughputStart = HostIdleScheduler::Clock::now();
         std::uint64_t encodedBits{};
@@ -691,6 +696,8 @@ private:
         int width{};
         int height{};
         int encoderFps{};
+        int clarityFps{};
+        HostIdleScheduler::Clock::time_point lastFpsChange{};
         bool encoderPreferSpeed{};
         auto format = PixelFormat::BGRA;
         auto matrix = ColorMatrix::Unknown;
@@ -738,7 +745,8 @@ private:
                 int effectiveFps = requested.fps;
                 if (wanMode) {
                     abr.setQualityMode(requested.quality, requested.fps);
-                    abr.setMaxBitrateKbps(std::clamp(requested.bitrate, relay ? 3000 : 4000, relay ? 25000 : 30000));
+                    const int userMax = std::clamp(requested.bitrate, relay ? 3000 : 4000, relay ? 25000 : 30000);
+                    abr.setMaxBitrateKbps(relayBitrateLimit(initialTransport, userMax));
                     const auto abrNow = HostIdleScheduler::Clock::now();
                     if (abrNow - throughputStart >= 1s) {
                         actualBps = static_cast<double>(encodedBits) /
@@ -748,7 +756,9 @@ private:
                     }
                     if (mediaChannel && abrNow >= nextAbrCheck) {
                         const auto transport = mediaChannel->metrics();
-                        const bool queueDrained = transport.queued_bytes <= transport.max_queued_bytes / 8;
+                        const bool queueDrained = transport.in_flight_packets > 0
+                            ? transport.local_unsent_bytes == 0 && transport.local_unsent_packets == 0
+                            : transport.queued_bytes <= transport.max_queued_bytes / 8;
                         const bool appLimited = queueDrained && (idle.isIdle() ||
                             (actualBps && *actualBps < abr.targetBitrateKbps() * 450.0));
                         const auto decision = abr.sample(transport, appLimited);
@@ -761,6 +771,16 @@ private:
                     }
                     requested.bitrate = abr.bitrateKbps();
                     effectiveFps = std::min(requested.fps, abr.recommendedMaxFps());
+                    if (requested.quality == VideoQualityMode::Clarity) {
+                        if (!current || current->quality != requested.quality || current->fps != requested.fps) {
+                            clarityFps = effectiveFps;
+                            lastFpsChange = abrNow;
+                        } else if (effectiveFps != clarityFps && abrNow - lastFpsChange >= 3s) {
+                            clarityFps = effectiveFps;
+                            lastFpsChange = abrNow;
+                        }
+                        effectiveFps = clarityFps;
+                    }
                     if (abr.isDownscaled()) {
                         if (requested.maxWidth == 0 || requested.maxWidth > 1920) {
                             requested.maxWidth = 1920;
@@ -889,8 +909,12 @@ private:
                 const auto encodeStart = diagnostics_ ? HostIdleScheduler::Clock::now() : now;
                 std::vector<EncodedVideoPacket> packets;
                 try {
-                    packets = action == IdleFrameAction::Refresh
-                        ? encoder->encodeStaticFrame(frame) : encoder->encode(frame, force);
+                    bool refresh = action == IdleFrameAction::Refresh;
+                    if (refresh && wanMode && mediaChannel) {
+                        const auto transport = mediaChannel->metrics();
+                        refresh = transport.local_unsent_bytes <= 64 * 1024 && transport.loss_rate <= 0.02;
+                    }
+                    packets = refresh ? encoder->encodeStaticFrame(frame) : encoder->encode(frame, force);
                 } catch (const std::exception& error) {
                     if (!native || !capture_.disableHardwareCapture()) {
                         throw;

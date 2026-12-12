@@ -3,6 +3,7 @@
 #include "core/office_keys.hpp"
 #include "core/cursor_visibility.hpp"
 #include "core/frame_pacer.hpp"
+#include "ui/presentation_stats.hpp"
 #include <QCursor>
 #include "core/mouse_coalescer.hpp"
 #include <QTimer>
@@ -134,6 +135,7 @@ private:
 
     std::optional<RawVideoFrame> frame_;
     VideoFramePacer pacer_;
+    PresentationStats presentation_;
     QTimer present_timer_;
     QMetaObject::Connection window_state_changed_;
     std::unique_ptr<QOpenGLShaderProgram> program_;

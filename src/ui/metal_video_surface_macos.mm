@@ -1,6 +1,7 @@
 #include "ui/metal_video_surface_macos.hpp"
 #include "platform/macos/pixel_buffer.hpp"
 #include "ui/video_mailbox.hpp"
+#include "ui/presentation_stats.hpp"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -80,6 +81,8 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
     dispatch_semaphore_t inFlight = dispatch_semaphore_create(2);
 
     std::mutex mailboxMutex;
+    std::mutex statsMutex;
+    PresentationStats stats;
     VideoMailbox<PendingFrame> mailbox;
     std::atomic_bool renderQueued{false};
     std::atomic_bool idleStopQueued{false};
@@ -366,7 +369,13 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
             dispatch_semaphore_signal(permit);
             if (const auto self = weak.lock()) {
                 if (completed.status == MTLCommandBufferStatusError) self->fail();
-                else if (!self->linkRunning.load()) self->scheduleRender();
+                else {
+                    if (self->stats.enabled && completed.status == MTLCommandBufferStatusCompleted) {
+                        const std::lock_guard lock(self->statsMutex);
+                        self->stats.presented("Metal", "mailbox_dropped", Clock::now());
+                    }
+                    if (!self->linkRunning.load()) self->scheduleRender();
+                }
             }
         }];
         [command presentDrawable:drawable];
@@ -425,6 +434,10 @@ MetalDrawResult MetalVideoSurface::submit(const RawVideoFrame& frame, const QRec
     {
         const std::lock_guard lock(s.mailboxMutex);
         replaced = s.mailbox.submit({frame, size}, Impl::Clock::now());
+    }
+    if (s.stats.enabled && replaced) {
+        const std::lock_guard lock(s.statsMutex);
+        ++s.stats.dropped;
     }
     s.startOrRender();
     return MetalDrawResult::Submitted;

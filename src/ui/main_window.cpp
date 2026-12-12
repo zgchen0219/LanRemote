@@ -72,7 +72,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstdlib>
+#include <spdlog/spdlog.h>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -284,7 +285,9 @@ struct MainWindow::ViewerUiState {
     std::optional<bool> accepted;
     bool remember{};
     bool cancelled{};
-    std::deque<RawVideoFrame> pending_frames;
+    std::optional<RawVideoFrame> pending_frame;
+    const bool diagnostics = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
+    std::size_t ui_dropped{};
     std::optional<CursorShape> cursor;
     bool cursor_offload{};
     bool cursor_embedded{true};
@@ -2472,8 +2475,8 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
         {
             std::lock_guard lock(state->mutex);
             if (state->cancelled) return;
-            while (state->pending_frames.size() >= 2) state->pending_frames.pop_front();
-            state->pending_frames.push_back(std::move(frame));
+            if (state->diagnostics && state->pending_frame) ++state->ui_dropped;
+            state->pending_frame = std::move(frame);
             if (state->frame_posted) return;
             state->frame_posted = true;
         }
@@ -2483,15 +2486,13 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
                 state->frame_posted = false;
                 return;
             }
-            std::deque<RawVideoFrame> batch;
+            std::optional<RawVideoFrame> latest;
             {
                 std::lock_guard lock(state->mutex);
-                batch.swap(state->pending_frames);
+                latest.swap(state->pending_frame);
                 state->frame_posted = false;
             }
-            for (auto& frame : batch) {
-                viewer_window_->setFrame(std::move(frame));
-            }
+            if (latest) viewer_window_->setFrame(std::move(*latest));
         }, Qt::QueuedConnection);
     };
 
@@ -2566,21 +2567,19 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
             std::optional<CursorShape> cursor;
             bool cursorOffload;
             bool cursorEmbedded;
-            std::deque<RawVideoFrame> pending;
+            std::optional<RawVideoFrame> pending;
             std::map<std::string, FileTransferProgress> transfers;
             {
                 std::lock_guard lock(state->mutex);
                 cursor = state->cursor;
                 cursorOffload = state->cursor_offload;
                 cursorEmbedded = state->cursor_embedded;
-                pending.swap(state->pending_frames);
+                pending.swap(state->pending_frame);
                 transfers.swap(state->pending_progress);
             }
             viewer_window_->setCursorOffload(cursorOffload, cursorEmbedded);
             if (cursor) viewer_window_->setCursorShape(*cursor);
-            for (auto& frame : pending) {
-                viewer_window_->setFrame(std::move(frame));
-            }
+            if (pending) viewer_window_->setFrame(std::move(*pending));
             for (const auto& [id, progress] : transfers) {
                 viewer_window_->setTransferProgress(progress);
             }
@@ -2622,6 +2621,14 @@ void MainWindow::connectTarget(ConnectionTarget target, PendingConnectMeta meta,
         }, Qt::QueuedConnection);
     };
     callbacks.onStats = [this, state](ViewerStats stats) {
+        if (state->diagnostics) {
+            std::size_t dropped;
+            {
+                std::lock_guard lock(state->mutex);
+                dropped = std::exchange(state->ui_dropped, 0);
+            }
+            spdlog::info("Viewer ui_dropped={}", dropped);
+        }
         QMetaObject::invokeMethod(this, [this, state, stats = std::move(stats)] {
             if (viewer_state_ == state && viewer_window_) viewer_window_->setStats(stats);
         }, Qt::QueuedConnection);
@@ -2801,7 +2808,7 @@ void MainWindow::stopViewer(QString reason) {
         {
             std::lock_guard lock(state->mutex);
             state->cancelled = true;
-            state->pending_frames.clear();
+            state->pending_frame.reset();
             state->pending_progress.clear();
         }
         state->decided.notify_all();

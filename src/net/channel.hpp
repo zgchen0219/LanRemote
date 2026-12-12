@@ -18,6 +18,10 @@ struct TransportMetrics {
     std::uint64_t pacing_rate_bps{};
     std::size_t queued_bytes{};
     std::size_t max_queued_bytes{};
+    std::size_t local_unsent_bytes{};
+    std::size_t local_unsent_packets{};
+    std::size_t in_flight_packets{};
+    std::uint32_t relay_max_kbps{};
 };
 
 class IChannel {

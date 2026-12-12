@@ -568,7 +568,7 @@ private:
                 return;
             }
             bytesReceived_ += packet.payload.size();
-            constexpr std::size_t queueLimit = 12;
+            constexpr std::size_t queueLimit = 8;
             const bool key = packet.payload.size() >= 18 && packet.payload[16] == 1;
             if (key || mediaQueue_.size() >= queueLimit ||
                 (nextVideoSequence_ && *nextVideoSequence_ != packet.header.seq_or_ts)) {
@@ -578,7 +578,7 @@ private:
             }
             nextVideoSequence_ = packet.header.seq_or_ts + 1;
             if (!awaitingKey_) {
-                mediaQueue_.push_back(std::move(packet));
+                mediaQueue_.push_back({std::move(packet), Clock::now()});
                 maxQueueDepth_ = std::max(maxQueueDepth_, mediaQueue_.size());
             } else {
                 ++queueDrops_;
@@ -594,7 +594,7 @@ private:
     // Called with mutex_ held so queue drops and decode failures share one retry limit.
     bool shouldRequestKey() {
         const auto now = Clock::now();
-        if (lastKeyRequest_ && now - *lastKeyRequest_ < 250ms) {
+        if (lastKeyRequest_ && now - *lastKeyRequest_ < 400ms) {
             return false;
         }
         lastKeyRequest_ = now;
@@ -610,14 +610,15 @@ private:
         int videoWidth{};
         int videoHeight{};
         const bool diagnostics = std::getenv("LANREMOTE_VIDEO_DIAGNOSTICS") != nullptr;
-        std::optional<Clock::time_point> previousFrame;
-        std::vector<double> frameIntervals;
+        ActiveFrameIntervals intervals;
+        std::vector<double> queueWaits;
         Clock::duration decodeTime{};
         std::size_t decodeCount{};
         while (!stop.stop_requested()) {
             std::optional<Packet> packet;
             std::optional<ViewerStats> stats;
-            bool ping{};
+            bool ping{}, needKey{}, emitOutput{true};
+            Clock::duration queueWait{};
             std::size_t queueDrops{}, maxQueueDepth{};
             {
                 std::unique_lock lock(mutex_);
@@ -643,10 +644,23 @@ private:
                     nextPing = now + 1s;
                 }
                 if (!mediaQueue_.empty()) {
-                    packet = std::move(mediaQueue_.front());
-                    mediaQueue_.pop_front();
+                    // A new IDR clears its predecessors, so only the head can be a keyframe.
+                    if (mediaQueue_.size() >= 3 && now - mediaQueue_.front().received_at > 150ms &&
+                        !mediaQueue_.front().isKey()) {
+                        queueDrops_ += mediaQueue_.size();
+                        mediaQueue_.clear();
+                        awaitingKey_ = true;
+                        needKey = shouldRequestKey();
+                    } else {
+                        queueWait = now - mediaQueue_.front().received_at;
+                        // Any newer packet implies original depth >= 2, even before 35 ms.
+                        packet = std::move(mediaQueue_.front().packet);
+                        mediaQueue_.pop_front();
+                        emitOutput = mediaQueue_.empty();
+                    }
                 }
             }
+            if (needKey) send(makePacket(MsgType::RequestIdr, 0, {}));
             if (ping) {
                 sendPing();
             }
@@ -659,12 +673,16 @@ private:
                 }
             }
             if (stats && diagnostics) {
-                const auto [p50, p95, p99, maximum] = summarizeFrameIntervals(frameIntervals);
+                const auto [p50, p95, p99, maximum] = summarizeFrameIntervals(intervals.samples);
                 const double avgDecodeMs = decodeCount ? std::chrono::duration<double, std::milli>(decodeTime).count() / decodeCount : 0;
                 spdlog::info("Receiver {:.1f} fps RTT {:.2f} ms frame intervals P50 {:.2f} P95 {:.2f} P99 {:.2f} Max {:.2f} ms "
-                             "avg decode ms {:.2f} queue drops {} max queue depth {}",
-                             stats->fps, stats->rtt_ms, p50, p95, p99, maximum, avgDecodeMs, queueDrops, maxQueueDepth);
-                frameIntervals.clear();
+                             "avg decode ms {:.2f} queue drops {} max queue depth {} active_intervals={} "
+                             "over_50ms_pct={:.2f} queue_wait_p95_ms={:.2f} catchup_skipped={}",
+                             stats->fps, stats->rtt_ms, p50, p95, p99, maximum, avgDecodeMs, queueDrops, maxQueueDepth,
+                             intervals.samples.size(), intervals.slowPercent(), summarizeFrameIntervals(queueWaits)[1],
+                             std::exchange(catchupSkipped_, 0));
+                intervals.samples.clear();
+                queueWaits.clear();
                 decodeTime = {};
                 decodeCount = 0;
             }
@@ -675,23 +693,19 @@ private:
                 try {
                     const auto encoded = decodeVideoFrame(packet->payload);
                     const auto start = diagnostics ? Clock::now() : Clock::time_point{};
-                    auto frames = decoder.decode(encoded);
+                    auto frames = decoder.decode(encoded, emitOutput);
                     if (diagnostics) {
                         decodeTime += Clock::now() - start;
                         ++decodeCount;
+                        queueWaits.push_back(std::chrono::duration<double, std::milli>(queueWait).count());
+                        if (!emitOutput) ++catchupSkipped_;
                     }
                     for (auto& frame : frames) {
                         if (loggedDecoder != decoder.backendName()) {
                             loggedDecoder = decoder.backendName();
                             spdlog::info("H.264 decoder backend: {}", loggedDecoder);
                         }
-                        if (diagnostics) {
-                            const auto now = Clock::now();
-                            if (previousFrame) {
-                                frameIntervals.push_back(std::chrono::duration<double, std::milli>(now - *previousFrame).count());
-                            }
-                            previousFrame = now;
-                        }
+                        if (diagnostics) intervals.record(Clock::now());
                         videoWidth = frame.width;
                         videoHeight = frame.height;
                         ++rendered;
@@ -704,8 +718,7 @@ private:
                     bool request;
                     {
                         std::lock_guard lock(mutex_);
-                        while (!mediaQueue_.empty() && (mediaQueue_.front().payload.size() < 18 ||
-                                                        mediaQueue_.front().payload[16] != 1)) {
+                        while (!mediaQueue_.empty() && !mediaQueue_.front().isKey()) {
                             mediaQueue_.pop_front();
                             ++queueDrops_;
                         }
@@ -749,7 +762,13 @@ private:
     std::condition_variable_any ready_;
     Connection control_;
     Connection media_;
-    std::deque<Packet> mediaQueue_;
+    struct QueuedVideo {
+        Packet packet;
+        Clock::time_point received_at;
+        bool isKey() const { return packet.payload.size() >= 18 && packet.payload[16] == 1; }
+    };
+    std::deque<QueuedVideo> mediaQueue_;
+    std::size_t catchupSkipped_{};
     std::size_t queueDrops_{};
     std::size_t maxQueueDepth_{};
     std::optional<std::uint32_t> nextVideoSequence_;

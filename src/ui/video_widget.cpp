@@ -456,10 +456,12 @@ void VideoWidget::setFrame(RawVideoFrame frame) {
     }
 #endif
     pacer_.setRefreshInterval(displayRefreshInterval());
+    const auto before = presentation_.enabled ? pacer_.pendingCount() : 0;
     if (auto ready = pacer_.push(std::move(frame), now, gl_present_pending_)) {
         applyFrame(std::move(*ready), now);
-    } else if (gl_present_pending_) {
-        update();
+    } else {
+        if (presentation_.enabled) presentation_.dropped += before + 1 - pacer_.pendingCount();
+        if (gl_present_pending_) update();
     }
     schedulePacedPresent(now);
 }
@@ -928,6 +930,8 @@ void VideoWidget::cleanup() {
 }
 
 void VideoWidget::uploadFrame() {
+    using Clock = PresentationStats::Clock;
+    const auto start = presentation_.enabled ? Clock::now() : Clock::time_point{};
     const auto& frame = *frame_;
     const bool resize = texture_width_ != frame.width || texture_height_ != frame.height ||
                         texture_format_ != frame.format;
@@ -983,6 +987,10 @@ void VideoWidget::uploadFrame() {
     texture_width_ = frame.width;
     texture_height_ = frame.height;
     texture_format_ = frame.format;
+    if (presentation_.enabled) {
+        presentation_.uploadMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        ++presentation_.uploads;
+    }
     pending_upload_ = false;
 }
 
@@ -1035,6 +1043,7 @@ void VideoWidget::paintGL() {
     program_->release();
     if (std::exchange(gl_present_pending_, false)) {
         const auto now = VideoFramePacer::Clock::now();
+        if (presentation_.enabled) presentation_.presented("OpenGL", "pacer_dropped", now);
         pacer_.markPresented(now);
         schedulePacedPresent(now);
     }

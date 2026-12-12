@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -174,17 +175,21 @@ RawVideoFrame copyImage(XImage& image, Clock::time_point captured, FrameBufferPo
         auto* destination = frame.data.data() + static_cast<std::size_t>(y) * width * 4;
         const auto* line = reinterpret_cast<const std::uint8_t*>(image.data) +
             static_cast<std::size_t>(y) * image.bytes_per_line;
-        for (int x = 0; x < width; ++x) {
-            if (nativeBgr) {
-                destination[0] = line[4 * x];
-                destination[1] = line[4 * x + 1];
-                destination[2] = line[4 * x + 2];
-            } else {
-                const auto pixel = XGetPixel(&image, x, y);
-                destination[0] = component(pixel, image.blue_mask);
-                destination[1] = component(pixel, image.green_mask);
-                destination[2] = component(pixel, image.red_mask);
+        if (nativeBgr) {
+            constexpr std::uint32_t alpha = std::endian::native == std::endian::little ? 0xff000000u : 0xffu;
+            for (int x = 0; x < width; ++x) {
+                std::uint32_t pixel;
+                std::memcpy(&pixel, line + 4 * x, sizeof(pixel));
+                pixel |= alpha;
+                std::memcpy(destination + 4 * x, &pixel, sizeof(pixel));
             }
+            continue;
+        }
+        for (int x = 0; x < width; ++x) {
+            const auto pixel = XGetPixel(&image, x, y);
+            destination[0] = component(pixel, image.blue_mask);
+            destination[1] = component(pixel, image.green_mask);
+            destination[2] = component(pixel, image.red_mask);
             destination[3] = 255;
             destination += 4;
         }

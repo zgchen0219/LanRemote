@@ -1,5 +1,6 @@
 #include "codec/decoder.hpp"
 #include "codec/encoder.hpp"
+#include "core/frame_pacing.hpp"
 
 #ifdef __APPLE__
 #include "platform/macos/pixel_buffer.hpp"
@@ -319,6 +320,47 @@ public:
 private:
     std::optional<std::string> previous_;
 };
+
+TEST(FramePacing, ActiveIntervalsExcludeIdleKeepalives) {
+    using namespace std::chrono_literals;
+    ActiveFrameIntervals intervals;
+    const auto start = ActiveFrameIntervals::Clock::time_point{};
+    for (auto offset : {0ms, 50ms, 1050ms, 1300ms, 1551ms}) intervals.record(start + offset);
+    EXPECT_EQ(intervals.samples, (std::vector<double>{50, 250}));
+    EXPECT_DOUBLE_EQ(intervals.slowPercent(), 50);
+}
+
+TEST(CodecLoopback, SkippedOutputPreservesPFrameReferencesAndBackend) {
+    Encoder encoder({width, height, 30, 4000, PixelFormat::NV12, ColorMatrix::Unknown, 0, 0, false, "libx264"});
+    Decoder reference, catchingUp;
+    std::vector<EncodedVideoPacket> packets;
+    for (int i = 0; i < 6; ++i) {
+        auto encoded = encoder.encode(colorBars(PixelFormat::NV12, i), i == 0);
+        std::ranges::move(encoded, std::back_inserter(packets));
+    }
+    auto tail = encoder.flush();
+    std::ranges::move(tail, std::back_inserter(packets));
+    ASSERT_EQ(packets.size(), 6u);
+    std::string backend;
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        ASSERT_EQ(packets[i].is_keyframe, i == 0);
+        const bool emitOutput = i == 0 || i + 1 == packets.size();
+        const auto expected = reference.decode(packets[i]);
+        const auto actual = catchingUp.decode(packets[i], emitOutput);
+        if (i == 0) backend = catchingUp.backendName();
+        EXPECT_EQ(catchingUp.backendName(), backend);
+        ASSERT_EQ(expected.size(), 1u);
+        if (!emitOutput) {
+            EXPECT_TRUE(actual.empty());
+            continue;
+        }
+        ASSERT_EQ(actual.size(), 1u);
+        EXPECT_EQ(actual.front().pts_us, packets[i].pts_us);
+        ASSERT_FALSE(actual.front().data.empty());
+        EXPECT_TRUE(std::ranges::equal(actual.front().data, expected.front().data));
+    }
+    EXPECT_TRUE(catchingUp.flush().empty());
+}
 
 TEST(CodecLoopback, DefaultDecoderHasNoFrameDelay) {
     const ScopedDecoderSetting restore;

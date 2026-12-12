@@ -119,12 +119,22 @@ struct Decoder::Impl {
         backend_name = softwareBackend;
     }
 
-    std::vector<RawVideoFrame> receive() {
+    std::vector<RawVideoFrame> receive(bool emit_output) {
         std::vector<RawVideoFrame> output;
         int result;
         while ((result = avcodec_receive_frame(context.get(), frame.get())) == 0) {
             const auto* source = frame.get();
             const bool hardware = frame->hw_frames_ctx != nullptr || frame->format == AV_PIX_FMT_VIDEOTOOLBOX;
+            if (!hardware && hardware_backend) {
+                // Probe failures must trigger fallback even when skipping output.
+                throw std::runtime_error("Decoder returned a software frame during hardware probing");
+            }
+            received_frame = true;
+            backend_name = hardware ? hardware_backend : softwareBackend;
+            if (!emit_output) {
+                av_frame_unref(frame.get());
+                continue;
+            }
             if (hardware) {
 #ifdef __APPLE__
                 auto pb = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
@@ -136,7 +146,6 @@ struct Decoder::Impl {
                     if (allow_zero_copy_output) raw.macos_pixel_buffer = macos::retainPixelBuffer(pb);
                     if (raw.macos_pixel_buffer || macos::copyNv12(pb, raw, buffers)) {
                         output.push_back(std::move(raw));
-                        backend_name = hardware_backend;
                         av_frame_unref(frame.get());
                         continue;
                     }
@@ -151,9 +160,6 @@ struct Decoder::Impl {
                     check(av_hwframe_transfer_data(downloaded.get(), frame.get(), 0), "Download H.264 hardware frame");
                 }
                 source = downloaded.get();
-            } else if (hardware_backend) {
-                // Give the packet to our software context so its slice threading also covers the fallback.
-                throw std::runtime_error("Decoder returned a software frame during hardware probing");
             }
             const auto format = forced_format.value_or(source->format == AV_PIX_FMT_NV12
                                                        ? PixelFormat::NV12 : PixelFormat::YUV420P);
@@ -175,7 +181,6 @@ struct Decoder::Impl {
                                           target, raw.width, raw.height, 1),
                   "Copy decoded image planes");
             output.push_back(std::move(raw));
-            backend_name = hardware ? hardware_backend : softwareBackend;
             av_frame_unref(frame.get());
             av_frame_unref(downloaded.get());
         }
@@ -185,11 +190,13 @@ struct Decoder::Impl {
         return output;
     }
 
-    std::vector<RawVideoFrame> submit(AVPacket* input) {
+    std::vector<RawVideoFrame> submit(AVPacket* input, bool emit_output = true) {
+        received_frame = false;
         check(avcodec_send_packet(context.get(), input), "Send H.264 decoder packet");
-        return receive();
+        return receive(emit_output);
     }
 
+    bool received_frame{};
     bool hw_map_unsupported{};
     unsigned consecutive_hw_empty{};
     [[maybe_unused]] bool allow_zero_copy_output;
@@ -214,7 +221,7 @@ Decoder::~Decoder() = default;
 
 std::string_view Decoder::backendName() const noexcept { return impl_->backend_name; }
 
-std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
+std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded, bool emit_output) {
     if (impl_->flushed) {
         throw std::logic_error("Decoder has already been flushed");
     }
@@ -227,8 +234,8 @@ std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
     std::ranges::copy(encoded.data, packet->data);
     packet->pts = encoded.pts_us;
     try {
-        auto frames = impl_->submit(packet);
-        if (impl_->hardware_backend && detail::hardwareDecodeStalled(impl_->consecutive_hw_empty, frames.empty())) {
+        auto frames = impl_->submit(packet, emit_output);
+        if (impl_->hardware_backend && detail::hardwareDecodeStalled(impl_->consecutive_hw_empty, !impl_->received_frame)) {
             throw std::runtime_error("Hardware decoder buffered a low-delay H.264 packet");
         }
         return frames;
@@ -243,7 +250,7 @@ std::vector<RawVideoFrame> Decoder::decode(const EncodedVideoPacket& encoded) {
         if (!encoded.is_keyframe) {
             throw; // The caller requests an IDR to restart decoding from independent data.
         }
-        return impl_->submit(packet);
+        return impl_->submit(packet, emit_output);
     }
 }
 

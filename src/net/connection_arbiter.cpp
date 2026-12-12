@@ -177,7 +177,7 @@ private:
             (target_.kind == signal::Target::Kind::Short && target_.shortId != signal::shortId(grant.peer))) return;
         timer_.cancel();
         relayConnecting_ = true;
-        relayVirtualPeer_ = client_.mux().registerRelayRoute(server, grant.sessionId, grant.token);
+        relayVirtualPeer_ = client_.mux().registerRelayRoute(server, grant.sessionId, grant.token, grant.maxKbps);
         client_.mux().sendRelayBind(*relayVirtualPeer_);
         const auto fingerprint = fingerprintHex(grant.peer);
         cancelQuic_ = endpoint_.connect(*relayVirtualPeer_, fingerprint,

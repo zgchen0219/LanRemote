@@ -24,7 +24,7 @@ public:
 
     std::string_view backendName() const noexcept;
 
-    std::vector<RawVideoFrame> decode(const EncodedVideoPacket& packet);
+    std::vector<RawVideoFrame> decode(const EncodedVideoPacket& packet, bool emit_output = true);
     std::vector<RawVideoFrame> flush();
 
 private:

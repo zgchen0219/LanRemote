@@ -123,6 +123,82 @@ RawVideoFrame makeHighEntropyAnimatedFrame(int width, int height, int index) {
     return frame;
 }
 
+TEST(WanAbrController, HighRttInFlightBytesAllowBitrateRecovery) {
+    Clock::time_point now{};
+    WanAbrConfig config;
+    WanAbrController abr(config, [&] { return now; });
+    TransportMetrics metrics{TransportKind::WanQuicIpv4, 150.0, 0.05, 20'000'000, 192 * 1024, 256 * 1024};
+    abr.sample(metrics);
+    now += config.drop_hold;
+    const auto reduced = abr.sample(metrics).bitrate_kbps;
+    ASSERT_LT(reduced, config.initial_bitrate_kbps);
+
+    metrics.loss_rate = 0;
+    now += config.sample_interval;
+    abr.sample(metrics);
+    now += config.ramp_hold;
+    EXPECT_EQ(abr.sample(metrics).bitrate_kbps, reduced); // Legacy queue is over half full.
+
+    metrics.in_flight_packets = 9;
+    now += config.sample_interval;
+    EXPECT_EQ(abr.sample(metrics).bitrate_kbps, reduced);
+    now += config.ramp_hold;
+    EXPECT_GT(abr.sample(metrics).bitrate_kbps, reduced);
+}
+
+TEST(WanAbrController, LocalQueueRequiresContinuousPressure) {
+    Clock::time_point now{};
+    WanAbrConfig config;
+    config.sample_interval = 200ms;
+    WanAbrController abr(config, [&] { return now; });
+    TransportMetrics metrics{TransportKind::WanQuicIpv4};
+    metrics.local_unsent_packets = 2;
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_FALSE(abr.sample(metrics).bitrate_changed); // No byte metric.
+        now += 200ms;
+    }
+    metrics.local_unsent_packets = 1;
+    metrics.local_unsent_bytes = config.local_queue_drop_bytes + 1;
+    EXPECT_FALSE(abr.sample(metrics).bitrate_changed);
+    now += 400ms;
+    metrics.local_unsent_bytes = 0;
+    EXPECT_FALSE(abr.sample(metrics).bitrate_changed);
+    now += 200ms;
+    metrics.local_unsent_bytes = config.local_queue_drop_bytes + 1;
+    for (auto elapsed = 0ms; elapsed < config.queue_drop_hold; elapsed += 200ms) {
+        EXPECT_FALSE(abr.sample(metrics).bitrate_changed);
+        now += 200ms;
+    }
+    EXPECT_TRUE(abr.sample(metrics).bitrate_changed);
+    EXPECT_LT(abr.bitrateKbps(), config.initial_bitrate_kbps);
+    metrics.local_unsent_packets = 2;
+    metrics.local_unsent_bytes = 1;
+    now += config.queue_drop_hold;
+    EXPECT_TRUE(abr.sample(metrics).bitrate_changed);
+}
+
+TEST(WanAbrController, RelayGrantBoundsStartupAndProbes) {
+    TransportMetrics metrics{TransportKind::WanQuicRelay};
+    EXPECT_EQ(relayBitrateLimit(metrics, 25000), 25000);
+    metrics.relay_max_kbps = 8000;
+    EXPECT_EQ(relayBitrateLimit(metrics, 4000), 4000);
+    Clock::time_point now{};
+    WanAbrConfig config;
+    config.min_bitrate_kbps = 1200;
+    config.max_bitrate_kbps = relayBitrateLimit(metrics, 15000);
+    WanAbrController abr(config, [&] { return now; });
+    EXPECT_EQ(abr.bitrateKbps(), 6800);
+    abr.setMaxBitrateKbps(relayBitrateLimit(metrics, 25000));
+    for (int i = 0; i < 5; ++i) {
+        now += config.ramp_hold;
+        EXPECT_EQ(abr.sample(metrics).bitrate_kbps, 6800);
+    }
+    metrics.relay_max_kbps = 1000;
+    EXPECT_EQ(relayBitrateLimit(metrics, 25000), 1200);
+    metrics.kind = TransportKind::WanQuicIpv4;
+    EXPECT_EQ(relayBitrateLimit(metrics, 25000), 25000);
+}
+
 TEST(WanAbrController, DropsFastRampsSlowAndRespectsCooldowns) {
     auto now = Clock::time_point{100s};
     WanAbrController abr({}, [&] { return now; });

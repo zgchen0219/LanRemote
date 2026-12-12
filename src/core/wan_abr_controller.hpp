@@ -16,6 +16,13 @@ namespace lanremote {
 
 enum class VideoQualityMode { Clarity, Smooth };
 
+inline int relayBitrateLimit(const TransportMetrics& transport, int userMax) {
+    if (transport.kind != TransportKind::WanQuicRelay || !transport.relay_max_kbps) return userMax;
+    // Reserve space for QUIC headers, ACKs and retransmissions.
+    const auto cap = std::max<std::uint64_t>(1200, transport.relay_max_kbps * 85ULL / 100);
+    return static_cast<int>(std::min<std::uint64_t>(userMax, cap));
+}
+
 struct WanAbrConfig {
     int initial_bitrate_kbps{8000};
     int min_bitrate_kbps{1500};
@@ -38,6 +45,8 @@ struct WanAbrConfig {
     std::chrono::milliseconds coarse_cooldown{10000};
     std::chrono::milliseconds base_rtt_window{30000};
     int smooth_downscale_threshold_kbps{3500};
+    std::size_t local_queue_drop_bytes{160 * 1024};
+    std::chrono::milliseconds queue_drop_hold{600};
 };
 
 struct WanAbrDecision {
@@ -118,6 +127,7 @@ public:
         base_rtt_ms_ = 0.0;
         rtt_window_.clear();
         last_sample_.reset();
+        queue_since_.reset();
         congested_since_.reset();
         healthy_since_.reset();
         below_downscale_since_.reset();
@@ -145,27 +155,40 @@ public:
             metrics.smoothed_rtt_ms > base_rtt_ms_ + config_.rtt_drop_delta_ms;
         const bool pacing_congested = !app_limited && metrics.pacing_rate_bps > 0 &&
             static_cast<double>(metrics.pacing_rate_bps) * config_.bandwidth_headroom < current_bps;
-        const bool congested = loss_congested || rtt_congested || pacing_congested;
+        const bool networkCongested = loss_congested || rtt_congested || pacing_congested;
+        const bool localQueueCongested = metrics.local_unsent_bytes > 0 &&
+            (metrics.local_unsent_bytes > config_.local_queue_drop_bytes || metrics.local_unsent_packets >= 2);
+        const bool congested = networkCongested || localQueueCongested;
 
         const bool low_loss = metrics.loss_rate < config_.loss_ramp_threshold;
         const bool rtt_stable = base_rtt_ms_ <= 0.0 ||
             metrics.smoothed_rtt_ms < base_rtt_ms_ + config_.rtt_ramp_delta_ms;
-        const bool queue_drained = metrics.max_queued_bytes == 0 ||
-            metrics.queued_bytes <= metrics.max_queued_bytes / 2;
+        const bool split_queue = metrics.in_flight_packets > 0 || metrics.local_unsent_bytes > 0 ||
+            metrics.local_unsent_packets > 0;
+        const bool queue_drained = split_queue
+            ? metrics.local_unsent_packets == 0 && metrics.local_unsent_bytes <= config_.local_queue_drop_bytes / 4 &&
+                (metrics.max_queued_bytes == 0 || metrics.queued_bytes <= metrics.max_queued_bytes)
+            : metrics.max_queued_bytes == 0 || metrics.queued_bytes <= metrics.max_queued_bytes / 2;
         const bool pacing_headroom = app_limited || metrics.pacing_rate_bps == 0 ||
             static_cast<double>(metrics.pacing_rate_bps) * config_.bandwidth_headroom >= current_bps;
         const bool healthy = !congested && low_loss && rtt_stable && queue_drained && pacing_headroom;
 
         if (congested) {
             healthy_since_.reset();
-            if (!congested_since_) {
-                congested_since_ = now;
-            } else if (now - *congested_since_ >= config_.drop_hold) {
+            // Independent holds prevent a brief queue spike inheriting an earlier loss episode.
+            if (!networkCongested) congested_since_.reset();
+            else if (!congested_since_) congested_since_ = now;
+            if (!localQueueCongested) queue_since_.reset();
+            else if (!queue_since_) queue_since_ = now;
+            if ((congested_since_ && now - *congested_since_ >= config_.drop_hold) ||
+                (queue_since_ && now - *queue_since_ >= config_.queue_drop_hold)) {
                 const int reduced = static_cast<int>(std::lround(static_cast<double>(target_bitrate_kbps_) * config_.drop_factor));
                 target_bitrate_kbps_ = std::clamp(reduced, config_.min_bitrate_kbps, config_.max_bitrate_kbps);
-                congested_since_ = now;
+                if (networkCongested) congested_since_ = now;
+                if (localQueueCongested) queue_since_ = now;
             }
         } else {
+            queue_since_.reset();
             congested_since_.reset();
             if (healthy) {
                 if (!healthy_since_) {
@@ -293,6 +316,7 @@ private:
     std::deque<std::pair<Clock::time_point, double>> rtt_window_;
     std::optional<Clock::time_point> last_sample_;
     std::optional<Clock::time_point> congested_since_;
+    std::optional<Clock::time_point> queue_since_;
     std::optional<Clock::time_point> healthy_since_;
     std::optional<Clock::time_point> below_downscale_since_;
     std::optional<Clock::time_point> above_upscale_since_;
