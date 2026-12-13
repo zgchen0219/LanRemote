@@ -9,6 +9,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <QuartzCore/CAShapeLayer.h>
+#import <QuartzCore/CATextLayer.h>
+#include <algorithm>
 #import <dispatch/dispatch.h>
 #include <QWidget>
 #include <atomic>
@@ -25,6 +28,12 @@
 @implementation LRMetalVideoView
 - (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)acceptsFirstResponder { return NO; }
+@end
+
+@interface LRDropOverlayView : LRMetalVideoView
+@end
+@implementation LRDropOverlayView
+- (BOOL)isFlipped { return YES; }
 @end
 
 namespace lanremote {
@@ -73,6 +82,142 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
     QWidget& host;
     std::function<void()> onFailure;
     LRMetalVideoView* view{};
+    LRDropOverlayView* overlayView{};
+    CAShapeLayer *selectionFillLayer{}, *selectionBorderLayer{}, *cornersLayer{}, *ringLayer{}, *dotLayer{};
+    CALayer* capsuleLayer{};
+    CATextLayer* textLayer{};
+    std::optional<MetalDropOverlay> scene;
+
+    void createOverlay() {
+        overlayView = [LRDropOverlayView new];
+        overlayView.wantsLayer = YES;
+        overlayView.layer.masksToBounds = YES;
+        auto shape = [&]() {
+            auto item = [CAShapeLayer layer];
+            item.fillColor = nil;
+            [overlayView.layer addSublayer:item];
+            return item;
+        };
+        selectionFillLayer = shape();
+        selectionBorderLayer = shape();
+        selectionBorderLayer.lineWidth = 2.5;
+        cornersLayer = shape();
+        cornersLayer.lineWidth = 4;
+        cornersLayer.lineCap = kCALineCapRound;
+        cornersLayer.lineJoin = kCALineJoinRound;
+        ringLayer = shape();
+        ringLayer.lineWidth = 2;
+        dotLayer = shape();
+        capsuleLayer = [CALayer layer];
+        capsuleLayer.cornerRadius = 15;
+        capsuleLayer.backgroundColor = [NSColor colorWithSRGBRed:17./255 green:29./255 blue:43./255 alpha:235./255].CGColor;
+        [overlayView.layer addSublayer:capsuleLayer];
+        textLayer = [CATextLayer layer];
+        textLayer.foregroundColor = NSColor.whiteColor.CGColor;
+        textLayer.alignmentMode = kCAAlignmentCenter;
+        textLayer.wrapped = YES;
+        textLayer.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:13];
+        textLayer.fontSize = 13;
+        [capsuleLayer addSublayer:textLayer];
+        [view.superview addSubview:overlayView positioned:NSWindowAbove relativeTo:view];
+    }
+
+    void layoutOverlay(const MetalDropOverlay& data, CGFloat scale) {
+        const auto rect = overlayView.bounds;
+        const CGFloat w = rect.size.width, h = rect.size.height;
+        overlayView.layer.contentsScale = scale;
+        for (CALayer* item in overlayView.layer.sublayers) {
+            item.contentsScale = scale;
+            if (item != capsuleLayer) {
+                item.frame = rect;
+                item.hidden = !data.normPoint;
+            }
+        }
+        textLayer.contentsScale = scale;
+        QRectF box;
+        if (data.normPoint) {
+            const auto c = data.argb;
+            NSColor* color = [NSColor colorWithSRGBRed:((c >> 16) & 255)/255. green:((c >> 8) & 255)/255.
+                                                 blue:(c & 255)/255. alpha:(c >> 24)/255.];
+            selectionFillLayer.fillColor = [color colorWithAlphaComponent:24./255].CGColor;
+            selectionBorderLayer.strokeColor = cornersLayer.strokeColor = ringLayer.strokeColor = color.CGColor;
+            dotLayer.fillColor = color.CGColor;
+            const CGFloat x = data.normPoint->x()*w, y = data.normPoint->y()*h;
+            const auto& b = data.normBounds;
+            box = b ? QRectF(b->x()*w, b->y()*h, b->width()*w, b->height()*h) : QRectF(x-54, y-38, 108, 76);
+            box = box.intersected(QRectF(3, 3, w-6, h-6));
+            const bool small = box.width() < 8 || box.height() < 8;
+            selectionFillLayer.hidden = selectionBorderLayer.hidden = cornersLayer.hidden = small;
+            if (!small) {
+                const CGFloat r = b ? 4 : 10;
+                auto outline = CGPathCreateWithRoundedRect(box.toCGRect(), r, r, nullptr);
+                selectionFillLayer.path = selectionBorderLayer.path = outline;
+                CGPathRelease(outline);
+                auto corners = CGPathCreateMutable();
+                const auto len = std::min({14., box.width()/3, box.height()/3});
+                for (int dx : {-1, 1}) for (int dy : {-1, 1}) {
+                    const auto u = dx > 0 ? box.left() : box.right();
+                    const auto v = dy > 0 ? box.top() : box.bottom();
+                    CGPathMoveToPoint(corners, nullptr, u + dx*len, v);
+                    CGPathAddLineToPoint(corners, nullptr, u, v);
+                    CGPathAddLineToPoint(corners, nullptr, u, v + dy*len);
+                }
+                cornersLayer.path = corners;
+                CGPathRelease(corners);
+            }
+            const auto circle = [&](CAShapeLayer* item, CGFloat r) {
+                auto path = CGPathCreateWithEllipseInRect(CGRectMake(x-r, y-r, 2*r, 2*r), nullptr);
+                item.path = path;
+                CGPathRelease(path);
+            };
+            circle(ringLayer, b ? 9 : 17);
+            circle(dotLayer, 3);
+        }
+        capsuleLayer.hidden = w < 56 || h < 38;
+        if (capsuleLayer.hidden) return;
+        NSString* label = data.label.toNSString();
+        auto attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:13]};
+        const auto cw = std::min(w-16, std::ceil([label sizeWithAttributes:attrs].width)+28);
+        const auto measured = [label boundingRectWithSize:NSMakeSize(cw-24, h)
+            options:NSStringDrawingUsesLineFragmentOrigin attributes:attrs];
+        const auto ch = std::min(h-16, std::max(30., std::ceil(measured.size.height)+12));
+        const auto center = data.normBounds && !box.isEmpty() ? box.center().x() : w/2;
+        const auto top = data.normBounds && box.top() > ch+10 ? box.top()-ch-6 : h-ch-8;
+        capsuleLayer.frame = CGRectMake(std::clamp(center-cw/2, 8., std::max(8., w-cw-8)), top, cw, ch);
+        textLayer.frame = CGRectMake(12, 5, cw-24, ch-10);
+        if (![label isEqual:textLayer.string]) textLayer.string = label;
+    }
+
+    void setDropOverlay(const MetalDropOverlay& data, NSRect target, CGFloat scale) {
+        NSCAssert(NSThread.isMainThread, @"Main thread only");
+        const bool resized = !overlayView || !NSEqualRects(overlayView.frame, target) ||
+                             overlayView.layer.contentsScale != scale;
+        if (!resized && !overlayView.hidden && scene == data) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!overlayView) createOverlay();
+        if (resized) overlayView.frame = target;
+        // Fading only changes the parent layer. Reuse the existing paths and text.
+        if (resized || !scene || scene->normPoint != data.normPoint || scene->normBounds != data.normBounds ||
+            scene->label != data.label || scene->argb != data.argb) {
+            layoutOverlay(data, scale);
+        }
+        overlayView.layer.opacity = static_cast<float>(data.opacity);
+        overlayView.hidden = NO;
+        scene = data;
+        [CATransaction commit];
+    }
+
+    void clearDropOverlay() {
+        NSCAssert(NSThread.isMainThread, @"Main thread only");
+        if (overlayView && !overlayView.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            overlayView.hidden = YES;
+            [CATransaction commit];
+        }
+    }
+
     CAMetalLayer* layer{};
     id<MTLCommandQueue> queue{};
     id<MTLRenderPipelineState> pipeline{};
@@ -167,6 +312,7 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void shutdown() {
+        clearDropOverlay();
         stopping.store(true);
         clearMailbox();
         stopLink();
@@ -188,6 +334,7 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
                 }
             });
             dispatch_async(dispatch_get_main_queue(), ^{
+                [self->overlayView removeFromSuperview];
                 [self->view removeFromSuperview];
             });
         });
@@ -203,6 +350,7 @@ struct MetalVideoSurface::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void hide() {
+        clearDropOverlay();
         clearMailbox();
         stopLink();
         if (!view || view.hidden) return;
@@ -427,6 +575,9 @@ MetalDrawResult MetalVideoSurface::submit(const RawVideoFrame& frame, const QRec
         if (scaleChanged) s.layer.contentsScale = scale;
         if (sizeChanged) s.layer.drawableSize = size;
         if (hiddenChanged) s.view.hidden = NO;
+        if ((frameChanged || scaleChanged) && s.scene && s.overlayView && !s.overlayView.hidden) {
+            s.setDropOverlay(*s.scene, targetFrame, scale);
+        }
         [CATransaction commit];
     }
 
@@ -445,10 +596,26 @@ MetalDrawResult MetalVideoSurface::submit(const RawVideoFrame& frame, const QRec
 
 void MetalVideoSurface::hide() { impl_->hide(); }
 
+void MetalVideoSurface::clearDropOverlay() { impl_->clearDropOverlay(); }
+
+void MetalVideoSurface::setDropOverlay(const MetalDropOverlay& data, const QRectF& rect) {
+    NSCAssert(NSThread.isMainThread, @"Main thread only");
+    if (!isValid() || rect.isEmpty()) return clearDropOverlay();
+    auto parent = impl_->view.superview;
+    const auto top = parent.isFlipped ? rect.top() : NSHeight(parent.bounds) - rect.bottom();
+    const auto scale = parent.window ? parent.window.backingScaleFactor : impl_->layer.contentsScale;
+    impl_->setDropOverlay(data, NSMakeRect(rect.left(), top, rect.width(), rect.height()), scale);
+}
+
 void MetalVideoSurface::raiseOverlay(QWidget& overlay) {
+    NSCAssert(NSThread.isMainThread, @"Main thread only");
     auto hint = (__bridge NSView*)reinterpret_cast<void*>(overlay.winId());
-    if (impl_->view && hint && hint.superview == impl_->view.superview)
-        [hint.superview addSubview:hint positioned:NSWindowAbove relativeTo:impl_->view];
+    if (!hint.superview || hint.superview != impl_->view.superview) return;
+    auto siblings = hint.superview.subviews;
+    const auto hintIndex = [siblings indexOfObjectIdenticalTo:hint];
+    const auto metalIndex = [siblings indexOfObjectIdenticalTo:impl_->view];
+    if (hintIndex != NSNotFound && metalIndex != NSNotFound && hintIndex > metalIndex) return;
+    [hint.superview addSubview:hint positioned:NSWindowAbove relativeTo:impl_->view];
 }
 
 } // namespace lanremote

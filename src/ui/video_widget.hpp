@@ -5,6 +5,9 @@
 #include "core/frame_pacer.hpp"
 #include "ui/presentation_stats.hpp"
 #include <QCursor>
+#include <QColor>
+#include <QElapsedTimer>
+#include <Qt>
 #include "core/mouse_coalescer.hpp"
 #include <QTimer>
 #include "core/protocol.hpp"
@@ -108,7 +111,9 @@ private:
     void drainPacedFrames();
     void schedulePacedPresent(VideoFramePacer::Clock::time_point now);
     std::chrono::microseconds displayRefreshInterval() const;
-    void raiseDropHint();
+    void renderDropOverlay();
+    void discardDropHint();
+    void reconcileModifiers(Qt::KeyboardModifiers actual, std::optional<std::uint16_t> ignoreUsage = std::nullopt);
 #ifdef Q_OS_MACOS
     void ensureMetalSurface();
     std::unique_ptr<MetalVideoSurface> metal_;
@@ -174,7 +179,18 @@ private:
     std::vector<std::filesystem::path> drag_paths_;
     std::optional<DragEnter> target_drag_;
     std::optional<DragTargetHint> target_hint_;
-    bool showing_drop_result_{};
+    struct DropScene {
+        QString label;
+        std::optional<QPointF> point;
+        std::optional<QRectF> bounds;
+        QColor color;
+        std::optional<DragResult> result;
+        double opacity{1.0};
+    };
+    std::optional<DropScene> drop_scene_;
+    QTimer drop_timer_;
+    QElapsedTimer drop_elapsed_;
+    std::chrono::steady_clock::time_point last_drop_hint_update_{};
     std::chrono::steady_clock::time_point last_drag_move_;
     QWidget* drop_hint_{};
     QTimer reverse_probe_timer_;

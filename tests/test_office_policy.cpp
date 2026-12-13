@@ -652,6 +652,42 @@ TEST(HostIdlePolicy, RealMediaSendsStaticIdrAndWakesOnDamageOrControlInput) {
     host.stop();
 }
 
+TEST(OfficeKeyPolicy, DeferredPrimaryModifierDoesNotLeakOnSecondaryModifierPress) {
+    OfficeKeyTracker tracker(OsType::MacOS, OsType::Linux, true);
+    const auto press = [&] {
+        EXPECT_TRUE(tracker.process({hid::LeftMeta, true, ModLeftMeta}).empty());
+        EXPECT_EQ(tracker.process({hid::LeftShift, true, ModLeftMeta | ModLeftShift}),
+                  (std::vector<KeyEvent>{{hid::LeftShift, true, ModLeftShift}}));
+    };
+    press();
+    EXPECT_EQ(tracker.reconcileModifiers(0), (std::vector<KeyEvent>{{hid::LeftShift, false, 0}}));
+    EXPECT_TRUE(tracker.releaseAll().empty());
+    press();
+    EXPECT_EQ(tracker.process({hid::Z, true, ModLeftMeta | ModLeftShift}),
+              (std::vector<KeyEvent>{{hid::Z, true, ModLeftCtrl | ModLeftShift}}));
+    EXPECT_TRUE(tracker.reconcileModifiers(ModLeftMeta | ModLeftShift).empty());
+    EXPECT_EQ(tracker.process({hid::Z, false, ModLeftMeta | ModLeftShift}),
+              (std::vector<KeyEvent>{{hid::Z, false, ModLeftCtrl | ModLeftShift},
+                                     {hid::LeftCtrl, false, ModLeftShift}}));
+    tracker.process({hid::LeftShift, false, ModLeftMeta});
+    tracker.process({hid::LeftMeta, false, 0});
+    EXPECT_TRUE(tracker.releaseAll().empty());
+}
+
+TEST(OfficeKeyPolicy, ReconcileModifiersReleasesStaleModifiersWithoutTouchingActiveKeys) {
+    OfficeKeyTracker tracker(OsType::Linux, OsType::MacOS, true);
+    EXPECT_TRUE(tracker.process({hid::RightCtrl, true, ModRightCtrl}).empty());
+    EXPECT_EQ(tracker.process({hid::RightShift, true, ModRightShift | ModRightCtrl}),
+              (std::vector<KeyEvent>{{hid::RightShift, true, ModRightShift}}));
+    tracker.process({hid::LeftAlt, true, ModRightShift | ModLeftAlt});
+    EXPECT_TRUE(tracker.reconcileModifiers(ModLeftAlt, hid::RightShift).empty());
+    EXPECT_EQ(tracker.reconcileModifiers(ModLeftAlt),
+              (std::vector<KeyEvent>{{hid::RightShift, false, ModLeftAlt}}));
+    EXPECT_TRUE(tracker.reconcileModifiers(ModLeftAlt).empty());
+    EXPECT_EQ(tracker.reconcileModifiers(0), (std::vector<KeyEvent>{{hid::LeftAlt, false, 0}}));
+    EXPECT_TRUE(tracker.releaseAll().empty());
+}
+
 TEST(OfficeKeyPolicy, KeyUpRetainsOriginalMappingAfterPhysicalModifierRelease) {
     OfficeKeyTracker tracker(OsType::MacOS, OsType::Linux, true);
     EXPECT_TRUE(tracker.process({hid::LeftMeta, true, ModLeftMeta}).empty());

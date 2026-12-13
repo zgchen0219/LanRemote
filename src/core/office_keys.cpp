@@ -28,14 +28,37 @@ std::vector<KeyEvent> OfficeKeyTracker::configure(OsType local, OsType remote, b
     return releases;
 }
 
+std::uint8_t OfficeKeyTracker::deferredModifierMask() const noexcept {
+    if (!smart_) return 0;
+    if (local_ == OsType::MacOS && remote_ == OsType::Linux) return ModLeftMeta | ModRightMeta;
+    if (local_ == OsType::Linux && remote_ == OsType::MacOS) return ModLeftCtrl | ModRightCtrl;
+    return 0;
+}
+
 bool OfficeKeyTracker::isDeferredModifier(std::uint16_t usage) const noexcept {
-    // Let the next chord determine the effective primary modifier. Forwarding
-    // standalone Super before a mapped chord can activate the Linux launcher.
-    return smart_ &&
-        ((local_ == OsType::MacOS && remote_ == OsType::Linux &&
-          (usage == hid::LeftMeta || usage == hid::RightMeta)) ||
-         (local_ == OsType::Linux && remote_ == OsType::MacOS &&
-          (usage == hid::LeftCtrl || usage == hid::RightCtrl)));
+    return (modifierBit(usage) & deferredModifierMask()) != 0;
+}
+
+std::vector<KeyEvent> OfficeKeyTracker::reconcileModifiers(std::uint8_t actual,
+                                                          std::optional<std::uint16_t> ignoreUsage) {
+    std::vector<KeyEvent> output;
+    if (ignoreUsage) actual |= modifierBit(*ignoreUsage);
+    for (std::uint16_t usage = hid::LeftCtrl; usage <= hid::RightMeta; ++usage) {
+        if (!(actual & modifierBit(usage)) && pressed_.contains(usage)) {
+            release(usage, output, true);
+        }
+    }
+    // Mapped chords can own a virtual Ctrl/Meta until the ordinary key goes up.
+    for (const auto& [usage, key] : pressed_) {
+        if (!modifierBit(usage)) actual |= key.modifiers;
+    }
+    for (std::uint16_t usage = hid::LeftCtrl; usage <= hid::RightMeta; ++usage) {
+        const auto bit = modifierBit(usage);
+        if ((effectiveModifiers_ & ~actual & bit) != 0) {
+            appendEvent({usage, false, static_cast<std::uint8_t>(effectiveModifiers_ & ~bit)}, output);
+        }
+    }
+    return output;
 }
 
 std::vector<KeyEvent> OfficeKeyTracker::process(KeyEvent physical) {
@@ -43,6 +66,10 @@ std::vector<KeyEvent> OfficeKeyTracker::process(KeyEvent physical) {
     if (!physical.down) {
         release(physical.hid_usage, output);
     } else if (!isDeferredModifier(physical.hid_usage)) {
+        // A global shortcut may consume the ordinary key and all later key-ups.
+        if (modifierBit(physical.hid_usage)) {
+            physical.modifiers = static_cast<std::uint8_t>(physical.modifiers & ~deferredModifierMask());
+        }
         const auto mapped = mapOfficeKeyEvent(physical, local_, remote_, smart_);
         const auto existing = pressed_.try_emplace(physical.hid_usage, mapped).first;
         appendEvent(existing->second, output);
@@ -60,17 +87,21 @@ std::vector<KeyEvent> OfficeKeyTracker::releaseAll() {
     return output;
 }
 
-void OfficeKeyTracker::release(std::uint16_t physical, std::vector<KeyEvent>& output) {
+void OfficeKeyTracker::release(std::uint16_t physical, std::vector<KeyEvent>& output, bool reconcile) {
     const auto found = pressed_.find(physical);
     if (found == pressed_.end()) {
         return;
     }
     auto up = found->second;
     pressed_.erase(found);
+    // A modifier's original mask may now include released keys or omit newer ones.
+    if (const auto bit = modifierBit(physical)) {
+        up.modifiers = static_cast<std::uint8_t>(reconcile ? effectiveModifiers_ & ~bit : effectiveModifiers_ | bit);
+    }
     up.down = false;
     appendEvent(up, output);
 
-    // A key's down/up pair carries the same mask. X11 synthesizes actual
+    // An ordinary key's down/up pair carries the same mask. X11 synthesizes actual
     // modifier presses from that mask, so release any it leaves with no owner.
     std::uint8_t owned{};
     for (const auto& [usage, held] : pressed_) {
